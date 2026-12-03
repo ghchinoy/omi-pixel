@@ -36,8 +36,12 @@ type Session struct {
 	DeviceID          string        `json:"device_id" firestore:"device_id"`
 	Title             string        `json:"title" firestore:"title"`
 	Summary           string        `json:"summary" firestore:"summary"`
-	AudioURL          string        `json:"audio_url,omitempty" firestore:"audio_url,omitempty"`
-	HasAudio          bool          `json:"has_audio" firestore:"-"`
+	AudioURL              string        `json:"audio_url,omitempty" firestore:"audio_url,omitempty"`
+	AudioSHA256           string        `json:"audio_sha256,omitempty" firestore:"audio_sha256,omitempty"`
+	AudioBytes            int64         `json:"audio_bytes,omitempty" firestore:"audio_bytes,omitempty"`
+	DuplicateOf           string        `json:"duplicate_of,omitempty" firestore:"duplicate_of,omitempty"`
+	DuplicateDismissedIDs []string      `json:"duplicate_dismissed_ids,omitempty" firestore:"duplicate_dismissed_ids,omitempty"`
+	HasAudio              bool          `json:"has_audio" firestore:"-"`
 	Status            SessionStatus `json:"status" firestore:"status"`
 	Language          string        `json:"language" firestore:"language"`
 	TranscriptionMode string        `json:"transcription_mode,omitempty" firestore:"transcription_mode,omitempty"`

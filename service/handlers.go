@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"html/template"
@@ -9,6 +11,7 @@ import (
 	"log"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -71,6 +74,7 @@ func (s *Server) Routes() http.Handler {
 	apiMux := http.NewServeMux()
 	apiMux.HandleFunc("POST /api/sessions", s.handleCreateSession)
 	apiMux.HandleFunc("GET /api/sessions", s.handleListSessions)
+	apiMux.HandleFunc("POST /api/sessions/resolve-duplicate", s.handleResolveDuplicate)
 	apiMux.HandleFunc("GET /api/sessions/{id}", s.handleGetSession)
 	apiMux.HandleFunc("DELETE /api/sessions/{id}", s.handleDeleteSession)
 	apiMux.HandleFunc("POST /api/sessions/{id}/audio", s.handleUploadAudio)
@@ -245,20 +249,7 @@ func (s *Server) handleUploadAudio(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxAudioBodyBytes)
 	ctx := r.Context()
 
-	// 1. Read existing session or create placeholder
-	session, err := s.store.GetSession(ctx, id)
-	if err != nil {
-		session = &Session{
-			ID:        id,
-			Status:    StatusProcessing,
-			StartedAt: time.Now().UTC(),
-		}
-	}
-
-	session.Status = StatusProcessing
-	_ = s.store.SaveSession(ctx, session)
-
-	// 2. Extract WAV audio bytes from request body
+	// 1. Extract WAV audio bytes from request body before mutating session state
 	var audioBytes []byte
 	contentType := r.Header.Get("Content-Type")
 
@@ -292,6 +283,54 @@ func (s *Server) handleUploadAudio(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "audio payload is too small to be a valid WAV", http.StatusBadRequest)
 		return
 	}
+
+	sum := sha256.Sum256(audioBytes)
+	audioHash := hex.EncodeToString(sum[:])
+
+	// 2. Read existing session or create placeholder; guard against duplicate uploads
+	session, err := s.store.GetSession(ctx, id)
+	if err != nil {
+		session = &Session{
+			ID:        id,
+			Status:    StatusProcessing,
+			StartedAt: time.Now().UTC(),
+		}
+	} else if session.Status == StatusCompleted && session.AudioSHA256 != "" {
+		if session.AudioSHA256 == audioHash {
+			// Exact duplicate retry: return existing completed session without re-uploading or re-diarizing
+			log.Printf("[handleUploadAudio] Idempotent hit: session %s already completed with identical audio (%s, %d bytes)", id, audioHash[:12], len(audioBytes))
+			segs, _ := s.store.GetSegments(ctx, id)
+			if segs == nil {
+				segs = []Segment{}
+			}
+			respondJSON(w, http.StatusOK, &SessionDetail{
+				Session:  *session,
+				Segments: segs,
+			})
+			return
+		}
+		if session.HasAudio || session.AudioURL != "" {
+			// Different audio uploaded for an already-completed session: preserve both as a linked sibling
+			dupID := buildDuplicateSessionID(id, audioHash)
+			log.Printf("[handleUploadAudio] Different audio uploaded for completed session %s (old=%dB new=%dB); preserving as sibling %s", id, session.AudioBytes, len(audioBytes), dupID)
+			id = dupID
+			session = &Session{
+				ID:                dupID,
+				DeviceID:          session.DeviceID,
+				Title:             session.Title,
+				Language:          session.Language,
+				TranscriptionMode: session.TranscriptionMode,
+				StartedAt:         session.StartedAt,
+				DuplicateOf:       session.ID,
+				Status:            StatusProcessing,
+			}
+		}
+	}
+
+	session.Status = StatusProcessing
+	session.AudioSHA256 = audioHash
+	session.AudioBytes = int64(len(audioBytes))
+	_ = s.store.SaveSession(ctx, session)
 
 	// 3. Check query params for summary preference, summary model, and transcription mode
 	generateSummary := true
@@ -569,6 +608,102 @@ func (s *Server) handleDownloadAudio(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.Copy(w, reader)
+}
+
+func buildDuplicateSessionID(baseID, audioHash string) string {
+	suffix := "_dup_" + audioHash[:6]
+	maxBase := 64 - len(suffix)
+	if len(baseID) > maxBase {
+		baseID = baseID[:maxBase]
+	}
+	return baseID + suffix
+}
+
+func (s *Server) handleResolveDuplicate(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
+
+	var req struct {
+		KeepIDs   []string `json:"keep_ids"`
+		DeleteIDs []string `json:"delete_ids"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid JSON payload", http.StatusBadRequest)
+		return
+	}
+	if len(req.KeepIDs) == 0 && len(req.DeleteIDs) == 0 {
+		http.Error(w, "keep_ids or delete_ids is required", http.StatusBadRequest)
+		return
+	}
+
+	deleteSet := make(map[string]bool, len(req.DeleteIDs))
+	for _, id := range req.DeleteIDs {
+		if !isValidSessionID(id) {
+			http.Error(w, "invalid session id in delete_ids", http.StatusBadRequest)
+			return
+		}
+		deleteSet[id] = true
+	}
+	for _, id := range req.KeepIDs {
+		if !isValidSessionID(id) {
+			http.Error(w, "invalid session id in keep_ids", http.StatusBadRequest)
+			return
+		}
+		if deleteSet[id] {
+			http.Error(w, "session id cannot appear in both keep_ids and delete_ids", http.StatusBadRequest)
+			return
+		}
+	}
+
+	ctx := r.Context()
+	deleted := make([]string, 0, len(req.DeleteIDs))
+	for _, id := range req.DeleteIDs {
+		if err := s.store.DeleteSession(ctx, id); err != nil {
+			http.Error(w, fmt.Sprintf("failed to delete session %s: %v", id, err), http.StatusInternalServerError)
+			return
+		}
+		if s.audioStore != nil {
+			if err := s.audioStore.DeleteWAV(ctx, id); err != nil {
+				log.Printf("[handleResolveDuplicate] Failed deleting audio for %s: %v", id, err)
+			}
+		}
+		deleted = append(deleted, id)
+	}
+
+	kept := make([]string, 0, len(req.KeepIDs))
+	for _, id := range req.KeepIDs {
+		session, err := s.store.GetSession(ctx, id)
+		if err != nil {
+			continue
+		}
+		changed := false
+		if session.DuplicateOf != "" && (deleteSet[session.DuplicateOf] || len(req.KeepIDs) > 1) {
+			session.DuplicateOf = ""
+			changed = true
+		}
+		if len(req.KeepIDs) > 1 {
+			for _, otherID := range req.KeepIDs {
+				if otherID == id {
+					continue
+				}
+				if !slices.Contains(session.DuplicateDismissedIDs, otherID) {
+					session.DuplicateDismissedIDs = append(session.DuplicateDismissedIDs, otherID)
+					changed = true
+				}
+			}
+		}
+		if changed {
+			if err := s.store.SaveSession(ctx, session); err != nil {
+				http.Error(w, fmt.Sprintf("failed to update session %s: %v", id, err), http.StatusInternalServerError)
+				return
+			}
+		}
+		kept = append(kept, id)
+	}
+
+	respondJSON(w, http.StatusOK, map[string]any{
+		"kept":    kept,
+		"deleted": deleted,
+	})
 }
 
 func (s *Server) handleWebSPA(w http.ResponseWriter, _ *http.Request) {

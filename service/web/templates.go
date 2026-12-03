@@ -114,6 +114,81 @@ const spaTemplate = `<!doctype html>
     .theme-switcher {
       min-width: 190px;
     }
+    .dup-banner-list {
+      display: flex;
+      flex-direction: column;
+      gap: var(--lustrous-space-s, 8px);
+    }
+    .dup-pair-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--lustrous-space-s, 8px);
+      padding-top: var(--lustrous-space-s, 8px);
+      border-top: 1px solid var(--lustrous-color-outline-variant, #334155);
+    }
+    .dup-pair-row:first-child {
+      border-top: 0;
+      padding-top: 0;
+    }
+    .dup-dialog {
+      width: min(880px, calc(100vw - 32px));
+      max-height: calc(100vh - 48px);
+      padding: 0;
+      border: 1px solid var(--lustrous-color-outline-variant, #334155);
+      border-radius: var(--lustrous-radius-xl, 16px);
+      background: var(--lustrous-color-surface-bright, #111827);
+      color: var(--lustrous-color-on-surface, #e2e8f0);
+      overflow-y: auto;
+    }
+    .dup-dialog::backdrop {
+      background: rgba(2, 6, 23, 0.72);
+      backdrop-filter: blur(4px);
+    }
+    .dup-dialog-inner {
+      padding: var(--lustrous-space-xl, 20px);
+      display: flex;
+      flex-direction: column;
+      gap: var(--lustrous-space-l, 16px);
+    }
+    .dup-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: var(--lustrous-space-m, 12px);
+    }
+    @media (max-width: 720px) {
+      .dup-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+    .dup-col {
+      border: 1px solid var(--lustrous-color-outline-variant, #334155);
+      border-radius: var(--lustrous-radius-l, 12px);
+      padding: var(--lustrous-space-m, 12px);
+      background: var(--lustrous-color-surface-container, #0f172a);
+      display: flex;
+      flex-direction: column;
+      gap: var(--lustrous-space-s, 8px);
+    }
+    .dup-snippet {
+      margin: 0;
+      padding: var(--lustrous-space-s, 8px);
+      border-radius: var(--lustrous-radius-s, 6px);
+      background: var(--lustrous-color-background, #0b0f17);
+      color: var(--lustrous-color-on-surface-variant, #94a3b8);
+      font-size: 0.82rem;
+      line-height: 1.4;
+      white-space: pre-wrap;
+    }
+    .dup-actions {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+      gap: var(--lustrous-space-s, 8px);
+      padding-top: var(--lustrous-space-s, 8px);
+      border-top: 1px solid var(--lustrous-color-outline-variant, #334155);
+    }
   </style>
 
   <!-- Firebase App & Auth SDKs (Compat) -->
@@ -148,6 +223,8 @@ const spaTemplate = `<!doctype html>
       </div>
     </main>
   </div>
+
+  <dialog id="dup-compare-dialog" class="dup-dialog" aria-labelledby="dup-dialog-title"></dialog>
 
   <script type="module">
     import {
@@ -409,6 +486,7 @@ const spaTemplate = `<!doctype html>
         '<lustrous-button id="refresh-list-btn" variant="outline" size="s" icon="refresh">Refresh</lustrous-button>' +
         '</lustrous-flex>' +
         '</lustrous-flex>' +
+        '<div id="duplicates-banner"></div>' +
         '<lustrous-flex id="sessions-cards" direction="column" gap="m"></lustrous-flex>' +
         '</lustrous-flex>';
 
@@ -449,6 +527,14 @@ const spaTemplate = `<!doctype html>
         countEl.textContent = filtered.length + " of " + cachedSessions.length + " session(s)";
       }
 
+      const dupPairs = findDuplicatePairs(cachedSessions);
+      const dupSessionIds = new Set();
+      for (const pair of dupPairs) {
+        dupSessionIds.add(pair.a.id);
+        dupSessionIds.add(pair.b.id);
+      }
+      renderDuplicatesBanner(dupPairs);
+
       let cardsHtml = "";
       if (cachedSessions.length === 0) {
         cardsHtml =
@@ -482,6 +568,7 @@ const spaTemplate = `<!doctype html>
             '<lustrous-flex align="center" justify="space-between" gap="m">' +
             '<lustrous-text variant="title-medium" max-lines="1">' + escapeHtml(s.title || "Untitled Conversation") + '</lustrous-text>' +
             '<lustrous-flex align="center" gap="xs">' +
+            (dupSessionIds.has(s.id) ? '<lustrous-badge tone="warning">DUPLICATE</lustrous-badge>' : "") +
             (isSmart ? '<lustrous-badge tone="cobalt">SMART</lustrous-badge>' : "") +
             '<lustrous-badge tone="' + tone + '">' + escapeHtml((s.status || "unknown").toUpperCase()) + '</lustrous-badge>' +
             '</lustrous-flex>' +
@@ -789,6 +876,274 @@ const spaTemplate = `<!doctype html>
       if (player) {
         player.currentTime = startTimeSec;
         player.play();
+      }
+    }
+
+    // 7. Duplicate Detection & Side-by-Side Resolution
+    let activeDupBlobUrls = [];
+
+    function cleanupDupBlobUrls() {
+      for (const url of activeDupBlobUrls) {
+        URL.revokeObjectURL(url);
+      }
+      activeDupBlobUrls = [];
+    }
+
+    function formatDurationShort(sec) {
+      if (!sec || sec <= 0) return "0s";
+      const s = Math.round(sec);
+      const mins = Math.floor(s / 60);
+      const rem = s % 60;
+      return mins > 0 ? mins + "m " + rem + "s" : rem + "s";
+    }
+
+    function formatBytesMb(bytes) {
+      if (!bytes || bytes <= 0) return "—";
+      if (bytes < 1024 * 1024) return Math.round(bytes / 1024) + " KB";
+      return (bytes / (1024 * 1024)).toFixed(2) + " MB";
+    }
+
+    function isDuplicatePairDismissed(a, b) {
+      const da = Array.isArray(a.duplicate_dismissed_ids) ? a.duplicate_dismissed_ids : [];
+      const db = Array.isArray(b.duplicate_dismissed_ids) ? b.duplicate_dismissed_ids : [];
+      return da.includes(b.id) || db.includes(a.id);
+    }
+
+    function findDuplicatePairs(sessions) {
+      const pairs = [];
+      for (let i = 0; i < sessions.length; i++) {
+        for (let j = i + 1; j < sessions.length; j++) {
+          const a = sessions[i];
+          const b = sessions[j];
+          if (isDuplicatePairDismissed(a, b)) continue;
+
+          if (a.audio_sha256 && b.audio_sha256 && a.audio_sha256 === b.audio_sha256) {
+            pairs.push({ a, b, reason: "Exact duplicate audio", tone: "warning" });
+            continue;
+          }
+          if (a.duplicate_of === b.id || b.duplicate_of === a.id) {
+            pairs.push({ a, b, reason: "Alternate upload for same session", tone: "warning" });
+            continue;
+          }
+
+          const startA = Date.parse(a.started_at || a.created_at || "");
+          const startB = Date.parse(b.started_at || b.created_at || "");
+          if (!Number.isFinite(startA) || !Number.isFinite(startB)) continue;
+
+          const endA = a.finished_at
+            ? Date.parse(a.finished_at)
+            : startA + Math.max(0, a.duration_seconds || 0) * 1000;
+          const endB = b.finished_at
+            ? Date.parse(b.finished_at)
+            : startB + Math.max(0, b.duration_seconds || 0) * 1000;
+
+          const overlaps =
+            (endA > startA && endB > startB && startA < endB && startB < endA) ||
+            Math.abs(startA - startB) <= 90 * 1000;
+
+          if (overlaps) {
+            pairs.push({ a, b, reason: "Overlapping recording window", tone: "cobalt" });
+          }
+        }
+      }
+      return pairs;
+    }
+
+    function renderDuplicatesBanner(pairs) {
+      const el = document.getElementById("duplicates-banner");
+      if (!el) return;
+      if (!pairs.length) {
+        el.innerHTML = "";
+        return;
+      }
+
+      let rowsHtml = "";
+      pairs.forEach((p, idx) => {
+        const diffSec = Math.round(Math.abs((p.a.duration_seconds || 0) - (p.b.duration_seconds || 0)));
+        const diffLabel = diffSec > 0 ? " · " + formatDurationShort(diffSec) + " length difference" : "";
+        rowsHtml +=
+          '<div class="dup-pair-row">' +
+          '<lustrous-flex direction="column" gap="xs">' +
+          '<lustrous-flex align="center" gap="xs" wrap="wrap">' +
+          '<lustrous-badge tone="' + escapeHtml(p.tone) + '">' + escapeHtml(p.reason) + '</lustrous-badge>' +
+          '<lustrous-text variant="body-small" muted>' +
+          escapeHtml(formatDurationShort(p.a.duration_seconds)) + ' vs ' + escapeHtml(formatDurationShort(p.b.duration_seconds)) + escapeHtml(diffLabel) +
+          '</lustrous-text>' +
+          '</lustrous-flex>' +
+          '<lustrous-text variant="body-medium">' +
+          escapeHtml(p.a.title || p.a.id) + '  ↔  ' + escapeHtml(p.b.title || p.b.id) +
+          '</lustrous-text>' +
+          '</lustrous-flex>' +
+          '<lustrous-button class="compare-dup-btn" data-pair-idx="' + idx + '" variant="outline" size="s">Compare &amp; Resolve</lustrous-button>' +
+          '</div>';
+      });
+
+      el.innerHTML =
+        '<lustrous-box background="surface-container" border border-radius="l" padding="l">' +
+        '<lustrous-flex direction="column" gap="s">' +
+        '<lustrous-flex align="center" gap="s">' +
+        '<lustrous-icon name="warning" tone="warning" size="m"></lustrous-icon>' +
+        '<lustrous-text variant="title-small" heading="3">' +
+        pairs.length + ' possible duplicate recording pair' + (pairs.length === 1 ? '' : 's') + ' detected' +
+        '</lustrous-text>' +
+        '</lustrous-flex>' +
+        '<div class="dup-banner-list">' + rowsHtml + '</div>' +
+        '</lustrous-flex>' +
+        '</lustrous-box>';
+
+      el.querySelectorAll(".compare-dup-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const idx = Number(btn.getAttribute("data-pair-idx"));
+          const pair = pairs[idx];
+          if (pair) openDuplicateCompareModal(pair.a.id, pair.b.id, pair.reason);
+        });
+      });
+    }
+
+    async function loadModalAudioPlayer(playerId, sessionId) {
+      const player = document.getElementById(playerId);
+      if (!player) return;
+      try {
+        const headers = {};
+        if (!AUTH_DISABLED && currentUser) {
+          const token = await currentUser.getIdToken();
+          headers["Authorization"] = "Bearer " + token;
+        }
+        const resp = await fetch("/api/sessions/" + sessionId + "/audio", { headers });
+        if (!resp.ok) return;
+        const blob = await resp.blob();
+        const url = URL.createObjectURL(blob);
+        activeDupBlobUrls.push(url);
+        player.src = url;
+      } catch (_) {}
+    }
+
+    function transcriptPreviewText(detail) {
+      const segs = Array.isArray(detail.segments) ? detail.segments : [];
+      if (!segs.length) return "(No transcript segments)";
+      const first = segs[0].speaker + ": " + segs[0].text;
+      if (segs.length === 1) return first;
+      const last = segs[segs.length - 1].speaker + ": " + segs[segs.length - 1].text;
+      return first + "\n…\n" + last;
+    }
+
+    async function openDuplicateCompareModal(idA, idB, reason) {
+      const dialog = document.getElementById("dup-compare-dialog");
+      if (!dialog) return;
+
+      cleanupDupBlobUrls();
+      dialog.innerHTML =
+        '<div class="dup-dialog-inner">' +
+        '<div class="centered-state">' +
+        '<lustrous-spinner size="l"></lustrous-spinner>' +
+        '<lustrous-text variant="body-medium" muted>Loading recording details for comparison…</lustrous-text>' +
+        '</div>' +
+        '</div>';
+
+      dialog.onclose = cleanupDupBlobUrls;
+      if (!dialog.open) dialog.showModal();
+
+      try {
+        const [a, b] = await Promise.all([
+          apiFetch("/api/sessions/" + idA),
+          apiFetch("/api/sessions/" + idB),
+        ]);
+        renderDuplicateCompareContent(dialog, a, b, reason);
+      } catch (e) {
+        dialog.innerHTML =
+          '<div class="dup-dialog-inner">' +
+          '<lustrous-banner variant="error" icon="warning">Failed to load comparison: ' + escapeHtml(e.message) + '</lustrous-banner>' +
+          '<div class="dup-actions"><lustrous-button id="dup-close-btn" variant="outline" size="s">Close</lustrous-button></div>' +
+          '</div>';
+        document.getElementById("dup-close-btn")?.addEventListener("click", () => dialog.close());
+      }
+    }
+
+    function renderDuplicateCompareContent(dialog, a, b, reason) {
+      const durA = a.duration_seconds || 0;
+      const durB = b.duration_seconds || 0;
+      const diffSec = Math.round(Math.abs(durA - durB));
+      const sameHash = Boolean(a.audio_sha256 && b.audio_sha256 && a.audio_sha256 === b.audio_sha256);
+
+      function renderCol(item, otherDur, label, playerId) {
+        const segCount = Array.isArray(item.segments) ? item.segments.length : 0;
+        const isLonger = diffSec > 0 && (item.duration_seconds || 0) > otherDur;
+        const ts = item.started_at || item.created_at;
+        const timeStr = ts ? new Date(ts).toLocaleString("en-US", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "—";
+        return (
+          '<div class="dup-col">' +
+          '<lustrous-flex align="center" justify="space-between" gap="xs" wrap="wrap">' +
+          '<lustrous-text variant="label-medium" muted>' + escapeHtml(label) + ' · ' + escapeHtml(item.id) + '</lustrous-text>' +
+          '<lustrous-flex align="center" gap="xs">' +
+          (isLonger ? '<lustrous-badge tone="success">+' + escapeHtml(formatDurationShort(diffSec)) + ' longer</lustrous-badge>' : '') +
+          '<lustrous-badge tone="' + statusBadgeTone(item.status) + '">' + escapeHtml((item.status || "unknown").toUpperCase()) + '</lustrous-badge>' +
+          '</lustrous-flex>' +
+          '</lustrous-flex>' +
+          '<lustrous-text variant="title-medium">' + escapeHtml(item.title || "Untitled Conversation") + '</lustrous-text>' +
+          '<div class="meta-row">' +
+          '<span class="meta-item">Duration: <strong>' + escapeHtml(formatDurationShort(item.duration_seconds)) + '</strong></span>' +
+          '<span class="meta-item">Size: <strong>' + escapeHtml(formatBytesMb(item.audio_bytes)) + '</strong></span>' +
+          '<span class="meta-item">Segments: <strong>' + segCount + '</strong></span>' +
+          '</div>' +
+          '<lustrous-text variant="body-small" muted>Started: ' + escapeHtml(timeStr) + ' · Mode: ' + escapeHtml(item.transcription_mode || "verbatim") + '</lustrous-text>' +
+          (item.has_audio ? '<audio id="' + playerId + '" controls preload="none"></audio>' : '<lustrous-text variant="body-small" muted>No audio file</lustrous-text>') +
+          '<pre class="dup-snippet">' + escapeHtml(transcriptPreviewText(item)) + '</pre>' +
+          '</div>'
+        );
+      }
+
+      dialog.innerHTML =
+        '<div class="dup-dialog-inner">' +
+        '<lustrous-flex align="center" justify="space-between" gap="s" wrap="wrap">' +
+        '<lustrous-flex direction="column" gap="xs">' +
+        '<lustrous-text id="dup-dialog-title" variant="title-large" heading="2">Compare Duplicate Recordings</lustrous-text>' +
+        '<lustrous-flex align="center" gap="xs" wrap="wrap">' +
+        '<lustrous-badge tone="warning">' + escapeHtml(reason) + '</lustrous-badge>' +
+        (sameHash
+          ? '<lustrous-badge tone="cobalt">Identical audio (SHA-256 match)</lustrous-badge>'
+          : '<lustrous-badge tone="neutral">Different audio payloads</lustrous-badge>') +
+        '</lustrous-flex>' +
+        '</lustrous-flex>' +
+        '<lustrous-button id="dup-close-btn" variant="ghost" size="s">Close</lustrous-button>' +
+        '</lustrous-flex>' +
+        '<div class="dup-grid">' +
+        renderCol(a, durB, "Recording A", "dup-audio-a") +
+        renderCol(b, durA, "Recording B", "dup-audio-b") +
+        '</div>' +
+        '<div class="dup-actions">' +
+        '<lustrous-button id="dup-keep-both-btn" variant="outline" size="s">Keep Both</lustrous-button>' +
+        '<lustrous-button id="dup-keep-a-btn" variant="primary" size="s">Keep A (Delete B)</lustrous-button>' +
+        '<lustrous-button id="dup-keep-b-btn" variant="primary" size="s">Keep B (Delete A)</lustrous-button>' +
+        '</div>' +
+        '</div>';
+
+      if (a.has_audio) loadModalAudioPlayer("dup-audio-a", a.id);
+      if (b.has_audio) loadModalAudioPlayer("dup-audio-b", b.id);
+
+      document.getElementById("dup-close-btn")?.addEventListener("click", () => dialog.close());
+      document.getElementById("dup-keep-a-btn")?.addEventListener("click", () =>
+        resolveDuplicatePair(dialog, [a.id], [b.id], "Kept Recording A and deleted Recording B.")
+      );
+      document.getElementById("dup-keep-b-btn")?.addEventListener("click", () =>
+        resolveDuplicatePair(dialog, [b.id], [a.id], "Kept Recording B and deleted Recording A.")
+      );
+      document.getElementById("dup-keep-both-btn")?.addEventListener("click", () =>
+        resolveDuplicatePair(dialog, [a.id, b.id], [], "Kept both recordings and dismissed duplicate warning.")
+      );
+    }
+
+    async function resolveDuplicatePair(dialog, keepIds, deleteIds, successMsg) {
+      try {
+        await apiRequest("/api/sessions/resolve-duplicate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ keep_ids: keepIds, delete_ids: deleteIds }),
+        });
+        dialog.close();
+        showSnack(successMsg);
+        await renderSessionList();
+      } catch (e) {
+        showSnack("Failed to resolve duplicate: " + e.message, { variant: "error" });
       }
     }
 

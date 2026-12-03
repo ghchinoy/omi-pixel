@@ -2,9 +2,13 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -523,5 +527,184 @@ func TestClientConfigEndpoint(t *testing.T) {
 	}
 	if got["project_id"] != "demo-proj" || got["api_key"] != "pub-api-key" || got["app_id"] != "1:123:web:abc" {
 		t.Errorf("GET /api/client-config = %v, want demo-proj/pub-api-key/1:123:web:abc", got)
+	}
+}
+
+func TestDuplicateUploadIdempotencyAndSiblingPreservation(t *testing.T) {
+	ctx := t.Context()
+	store := NewMemoryStore()
+	audioStore := &NoopAudioStore{}
+	auth, err := NewAuthenticator(ctx, "test-proj", store, true)
+	if err != nil {
+		t.Fatalf("NewAuthenticator failed: %v", err)
+	}
+	spaTmpl, err := web.ParseTemplates()
+	if err != nil {
+		t.Fatalf("ParseTemplates failed: %v", err)
+	}
+	server := NewServer(store, audioStore, nil, nil, auth, spaTmpl, web.DefaultWebConfig)
+	handler := server.Routes()
+
+	wavA := buildPCM16WAV(make([]byte, 3200), 16000, 1)
+	sumA := sha256.Sum256(wavA)
+	hashA := hex.EncodeToString(sumA[:])
+
+	// Seed an already-completed session with wavA
+	uriA, err := audioStore.UploadWAV(ctx, "sess_dup_base", wavA)
+	if err != nil {
+		t.Fatalf("UploadWAV failed: %v", err)
+	}
+	if err := store.SaveSession(ctx, &Session{
+		ID:              "sess_dup_base",
+		Title:           "Completed Talk",
+		Status:          StatusCompleted,
+		AudioURL:        uriA,
+		AudioSHA256:     hashA,
+		AudioBytes:      int64(len(wavA)),
+		HasAudio:        true,
+		DurationSeconds: 1.0,
+		StartedAt:       time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("SaveSession failed: %v", err)
+	}
+	if err := store.SaveSegments(ctx, "sess_dup_base", []Segment{
+		{Speaker: "Speaker 1", SpeakerID: 0, Text: "Original turn", Start: 0, End: 1},
+	}); err != nil {
+		t.Fatalf("SaveSegments failed: %v", err)
+	}
+
+	// 1. Re-uploading identical WAV hits idempotent fast-path (no Gemini needed, returns existing segments)
+	req1 := httptest.NewRequest(http.MethodPost, "/api/sessions/sess_dup_base/audio", bytes.NewReader(wavA))
+	rec1 := httptest.NewRecorder()
+	handler.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("idempotent upload status = %d, want %d (body: %s)", rec1.Code, http.StatusOK, rec1.Body.String())
+	}
+	var detail1 SessionDetail
+	if err := json.NewDecoder(rec1.Body).Decode(&detail1); err != nil {
+		t.Fatalf("decode idempotent response: %v", err)
+	}
+	if detail1.ID != "sess_dup_base" || len(detail1.Segments) != 1 || detail1.Segments[0].Text != "Original turn" {
+		t.Errorf("unexpected idempotent detail: %+v", detail1)
+	}
+
+	// 2. Uploading DIFFERENT WAV to the same completed session preserves both as a linked sibling
+	pcmB := bytes.Repeat([]byte{0x01, 0x02}, 3200)
+	wavB := buildPCM16WAV(pcmB, 16000, 1)
+	req2 := httptest.NewRequest(http.MethodPost, "/api/sessions/sess_dup_base/audio?async=true", bytes.NewReader(wavB))
+	rec2 := httptest.NewRecorder()
+	handler.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusAccepted {
+		t.Fatalf("sibling upload status = %d, want %d (body: %s)", rec2.Code, http.StatusAccepted, rec2.Body.String())
+	}
+	server.WaitForBackgroundJobs()
+
+	var detail2 SessionDetail
+	if err := json.NewDecoder(rec2.Body).Decode(&detail2); err != nil {
+		t.Fatalf("decode sibling response: %v", err)
+	}
+	if detail2.ID == "sess_dup_base" || !strings.HasPrefix(detail2.ID, "sess_dup_base_dup_") {
+		t.Errorf("sibling ID = %q, want prefix sess_dup_base_dup_", detail2.ID)
+	}
+	if detail2.DuplicateOf != "sess_dup_base" {
+		t.Errorf("sibling DuplicateOf = %q, want sess_dup_base", detail2.DuplicateOf)
+	}
+	if detail2.AudioBytes != int64(len(wavB)) {
+		t.Errorf("sibling AudioBytes = %d, want %d", detail2.AudioBytes, len(wavB))
+	}
+
+	// Original session audio must remain intact
+	orig, err := store.GetSession(ctx, "sess_dup_base")
+	if err != nil {
+		t.Fatalf("GetSession(sess_dup_base) failed: %v", err)
+	}
+	if orig.AudioSHA256 != hashA {
+		t.Errorf("original AudioSHA256 changed to %q, want %q", orig.AudioSHA256, hashA)
+	}
+}
+
+func TestResolveDuplicateEndpoint(t *testing.T) {
+	ctx := t.Context()
+	store := NewMemoryStore()
+	audioStore := &NoopAudioStore{}
+	auth, err := NewAuthenticator(ctx, "test-proj", store, true)
+	if err != nil {
+		t.Fatalf("NewAuthenticator failed: %v", err)
+	}
+	spaTmpl, err := web.ParseTemplates()
+	if err != nil {
+		t.Fatalf("ParseTemplates failed: %v", err)
+	}
+	server := NewServer(store, audioStore, nil, nil, auth, spaTmpl, web.DefaultWebConfig)
+	handler := server.Routes()
+
+	wav := buildPCM16WAV(make([]byte, 3200), 16000, 1)
+	_, _ = audioStore.UploadWAV(ctx, "sess_a", wav)
+	_, _ = audioStore.UploadWAV(ctx, "sess_b", wav)
+	_ = store.SaveSession(ctx, &Session{ID: "sess_a", Title: "Take A", Status: StatusCompleted, HasAudio: true})
+	_ = store.SaveSession(ctx, &Session{ID: "sess_b", Title: "Take B", Status: StatusCompleted, HasAudio: true, DuplicateOf: "sess_a"})
+
+	// 1. Keep Both -> dismisses duplicate pair on both sessions and clears DuplicateOf
+	keepBothBody := []byte(`{"keep_ids":["sess_a","sess_b"],"delete_ids":[]}`)
+	req1 := httptest.NewRequest(http.MethodPost, "/api/sessions/resolve-duplicate", bytes.NewReader(keepBothBody))
+	req1.Header.Set("Content-Type", "application/json")
+	rec1 := httptest.NewRecorder()
+	handler.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("resolve-duplicate keep-both status = %d, want %d (body: %s)", rec1.Code, http.StatusOK, rec1.Body.String())
+	}
+
+	sa, _ := store.GetSession(ctx, "sess_a")
+	sb, _ := store.GetSession(ctx, "sess_b")
+	if !slices.Contains(sa.DuplicateDismissedIDs, "sess_b") || !slices.Contains(sb.DuplicateDismissedIDs, "sess_a") {
+		t.Errorf("expected dismissed IDs recorded on both sessions, got a=%v b=%v", sa.DuplicateDismissedIDs, sb.DuplicateDismissedIDs)
+	}
+	if sb.DuplicateOf != "" {
+		t.Errorf("expected DuplicateOf cleared on sess_b, got %q", sb.DuplicateOf)
+	}
+
+	// 2. Keep B / Delete A -> deletes sess_a and its WAV
+	keepBBody := []byte(`{"keep_ids":["sess_b"],"delete_ids":["sess_a"]}`)
+	req2 := httptest.NewRequest(http.MethodPost, "/api/sessions/resolve-duplicate", bytes.NewReader(keepBBody))
+	req2.Header.Set("Content-Type", "application/json")
+	rec2 := httptest.NewRecorder()
+	handler.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("resolve-duplicate keep-b status = %d, want %d", rec2.Code, http.StatusOK)
+	}
+	if _, err := store.GetSession(ctx, "sess_a"); err == nil {
+		t.Errorf("expected sess_a deleted")
+	}
+	if _, _, err := audioStore.DownloadWAV(ctx, "sess_a"); err == nil {
+		t.Errorf("expected sess_a WAV deleted")
+	}
+	if _, err := store.GetSession(ctx, "sess_b"); err != nil {
+		t.Errorf("expected sess_b preserved, got err: %v", err)
+	}
+}
+
+func TestLiveProxyWaitAndRecoverOrphanedSession(t *testing.T) {
+	ctx := t.Context()
+	store := NewMemoryStore()
+	audioStore := &NoopAudioStore{}
+	lp := NewLiveProxy(nil, "test-proj", "global", "gemini-3.5-transcribe-live")
+	lp.SetPersistence(store, audioStore)
+	lp.orphanGracePeriod = 20 * time.Millisecond
+
+	_ = store.SaveSession(ctx, &Session{
+		ID:        "sess_sync_orphan",
+		Status:    StatusRecording,
+		StartedAt: time.Now().UTC(),
+	})
+
+	pcm := make([]byte, 32000) // 1s of 16kHz PCM
+	lp.waitAndRecoverOrphanedSession("sess_sync_orphan", pcm)
+
+	got, err := store.GetSession(ctx, "sess_sync_orphan")
+	if err != nil {
+		t.Fatalf("GetSession failed: %v", err)
+	}
+	if got.Status != StatusFailed || !got.HasAudio || got.AudioSHA256 == "" || got.AudioBytes != int64(44+len(pcm)) {
+		t.Errorf("unexpected recovered session: %+v", got)
 	}
 }

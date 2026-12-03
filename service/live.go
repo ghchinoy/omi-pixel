@@ -3,8 +3,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -345,24 +347,52 @@ func (lp *LiveProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 
 	log.Printf("[LiveProxy] Live session ended (session=%q, fallbackPCMBytes=%d).", clientSessionID, fallbackPCM.Len())
 
-	// 8. Schedule orphan-session fallback check if the client drops without uploading audio
+	// Close WebSocket connections immediately so the client is released, while
+	// keeping the HTTP request handler alive during orphan recovery so Cloud Run
+	// does not throttle CPU before the fallback WAV upload & Firestore save finish.
+	_ = clientConn.Close(websocket.StatusNormalClosure, "session ended")
+	_ = vertexConn.Close(websocket.StatusNormalClosure, "session ended")
+
+	// 8. Run orphan-session fallback check within the active request lifecycle
 	if clientSessionID != "" && lp.store != nil {
 		pcmCopy := append([]byte(nil), fallbackPCM.Bytes()...)
-		grace := lp.orphanGracePeriod
-		if grace <= 0 {
-			grace = defaultOrphanGrace
-		}
 		lp.bgWg.Add(1)
-		go func() {
-			defer lp.bgWg.Done()
-			timer := time.NewTimer(grace)
-			defer timer.Stop()
-			<-timer.C
-			bgCtx, bgCancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer bgCancel()
-			lp.recoverOrphanedSession(bgCtx, clientSessionID, pcmCopy)
-		}()
+		defer lp.bgWg.Done()
+		lp.waitAndRecoverOrphanedSession(clientSessionID, pcmCopy)
 	}
+}
+
+func (lp *LiveProxy) waitAndRecoverOrphanedSession(sessionID string, pcmBytes []byte) {
+	grace := lp.orphanGracePeriod
+	if grace <= 0 {
+		grace = defaultOrphanGrace
+	}
+
+	// Poll briefly during the grace window so normal client uploads exit early.
+	pollInterval := 2 * time.Second
+	if grace < pollInterval {
+		pollInterval = grace
+	}
+	deadline := time.Now().Add(grace)
+	for time.Now().Before(deadline) {
+		remaining := time.Until(deadline)
+		sleepDur := pollInterval
+		if remaining < sleepDur {
+			sleepDur = remaining
+		}
+		time.Sleep(sleepDur)
+
+		checkCtx, checkCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		session, err := lp.store.GetSession(checkCtx, sessionID)
+		checkCancel()
+		if err == nil && session.Status != StatusRecording {
+			return
+		}
+	}
+
+	bgCtx, bgCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer bgCancel()
+	lp.recoverOrphanedSession(bgCtx, sessionID, pcmBytes)
 }
 
 func (lp *LiveProxy) recoverOrphanedSession(ctx context.Context, sessionID string, pcmBytes []byte) {
@@ -384,11 +414,14 @@ func (lp *LiveProxy) recoverOrphanedSession(ctx context.Context, sessionID strin
 
 	if len(pcmBytes) > 0 && lp.audioStore != nil {
 		wavBytes := buildPCM16WAV(pcmBytes, 16000, 1)
+		sum := sha256.Sum256(wavBytes)
 		if uri, err := lp.audioStore.UploadWAV(ctx, sessionID, wavBytes); err != nil {
 			log.Printf("[LiveProxy] Failed uploading fallback WAV for orphaned session %s: %v", sessionID, err)
 			session.Summary = "Recording ended unexpectedly; fallback audio upload failed."
 		} else {
 			session.AudioURL = uri
+			session.AudioSHA256 = hex.EncodeToString(sum[:])
+			session.AudioBytes = int64(len(wavBytes))
 			session.HasAudio = true
 			session.DurationSeconds = float64(len(pcmBytes)) / float64(16000*2)
 			session.Summary = "Recording interrupted — audio recovered on server. Use Retry Diarization to process."
