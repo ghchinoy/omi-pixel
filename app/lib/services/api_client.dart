@@ -6,6 +6,7 @@ import 'package:http/http.dart' as http;
 import '../models/segment.dart';
 import '../models/session.dart';
 import 'auth_service.dart';
+import 'diagnostic_log_service.dart';
 import 'settings_service.dart';
 
 /// Result of uploading session WAV audio to Cloud Run for diarization.
@@ -156,25 +157,53 @@ class ApiClient {
       return doSend(req);
     }
 
+    final stopwatch = Stopwatch()..start();
+    int payloadBytes = wavBytes?.length ?? 0;
+    if (wavFile != null) {
+      try {
+        payloadBytes = await wavFile.length();
+      } catch (_) {}
+    }
+
+    DiagnosticLogService.instance.info(
+      'ApiClient',
+      'Upload started: session=$sessionId bytes=$payloadBytes mode=$selectedMode summary=$shouldSummarize',
+    );
+
     try {
       var resp = await attempt(forceRefresh: false);
       if (resp.statusCode == 401) {
-        debugPrint('[ApiClient] uploadAudio($sessionId) returned 401; refreshing Firebase token and retrying once.');
+        DiagnosticLogService.instance.warn(
+          'ApiClient',
+          'Upload HTTP 401 for $sessionId after ${stopwatch.elapsedMilliseconds}ms; refreshing Firebase token and retrying once.',
+        );
         resp = await attempt(forceRefresh: true);
       }
 
       if (resp.statusCode == 200 || resp.statusCode == 202) {
         final session = Session.fromJson(jsonDecode(resp.body) as Map<String, dynamic>);
+        DiagnosticLogService.instance.info(
+          'ApiClient',
+          'Upload succeeded: session=$sessionId status=${resp.statusCode} bytes=$payloadBytes elapsedMs=${stopwatch.elapsedMilliseconds}',
+        );
         return AudioUploadResult(session: session, statusCode: resp.statusCode);
       }
 
       final bodyPreview = resp.body.length > 200 ? '${resp.body.substring(0, 200)}...' : resp.body;
       final errMsg = 'Upload failed (HTTP ${resp.statusCode}): $bodyPreview';
-      debugPrint('[ApiClient] uploadAudio($sessionId): $errMsg');
+      DiagnosticLogService.instance.error(
+        'ApiClient',
+        'Upload failed: session=$sessionId status=${resp.statusCode} bytes=$payloadBytes elapsedMs=${stopwatch.elapsedMilliseconds} body=$bodyPreview',
+      );
       return AudioUploadResult(statusCode: resp.statusCode, error: errMsg);
-    } catch (e) {
+    } catch (e, st) {
       final errMsg = 'Upload error: $e';
-      debugPrint('[ApiClient] uploadAudio($sessionId): $errMsg');
+      DiagnosticLogService.instance.error(
+        'ApiClient',
+        'Upload exception: session=$sessionId bytes=$payloadBytes elapsedMs=${stopwatch.elapsedMilliseconds} type=${e.runtimeType}',
+        e,
+        st,
+      );
       return AudioUploadResult(error: errMsg);
     }
   }

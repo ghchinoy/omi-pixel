@@ -323,11 +323,15 @@ class SessionManager with WidgetsBindingObserver {
       );
       _pendingUploadsController.add(_pendingUploads);
       if (_pendingUploads.isNotEmpty && ApiClient.instance.isConfigured) {
-        debugPrint('[SessionManager] Found ${_pendingUploads.length} pending audio upload(s); retrying in background.');
+        DiagnosticLogService.instance.info(
+          'SessionManager',
+          'Found ${_pendingUploads.length} pending audio upload(s) on startup; retrying in background: '
+              '${_pendingUploads.map((u) => u.sessionId).join(",")}',
+        );
         unawaited(retryAllPendingUploads());
       }
-    } catch (e) {
-      debugPrint('[SessionManager] Error recovering pending uploads: $e');
+    } catch (e, st) {
+      DiagnosticLogService.instance.error('SessionManager', 'Error recovering pending uploads', e, st);
     }
   }
 
@@ -898,13 +902,25 @@ class SessionManager with WidgetsBindingObserver {
     File wavFile, {
     required Future<AudioUploadResult> Function(String sessionId, File wavFile) doUploadFile,
   }) async {
+    int fileBytes = 0;
+    try {
+      fileBytes = await wavFile.length();
+    } catch (_) {}
+    DiagnosticLogService.instance.info(
+      'SessionManager',
+      'Queued upload starting: session=$sessionId bytes=$fileBytes lifecycle=${_currentLifecycleName()} activeDiarizing=${_activeDiarizingSessions.length}',
+    );
     final result = await doUploadFile(sessionId, wavFile);
     if (result.isSuccess && result.session != null) {
       _lastUploadError = null;
       _saveSessionLocally(result.session!);
       _pendingUploads = await _fileStore.markUploadComplete(sessionId);
       _pendingUploadsController.add(_pendingUploads);
-      debugPrint('[SessionManager] Uploaded and cleaned up local WAV for $sessionId.');
+      DiagnosticLogService.instance.info(
+        'SessionManager',
+        'Uploaded and cleaned up local WAV: session=$sessionId status=${result.statusCode} remainingPending=${_pendingUploads.length}',
+      );
+      unawaited(DiagnosticLogService.instance.flush());
       return result;
     }
 
@@ -913,7 +929,11 @@ class SessionManager with WidgetsBindingObserver {
     _pendingUploads = await _fileStore.recordUploadFailure(sessionId, errMsg);
     _pendingUploadsController.add(_pendingUploads);
     _warningController.add(errMsg);
-    debugPrint('[SessionManager] Keeping local WAV for $sessionId after failure: $errMsg');
+    DiagnosticLogService.instance.warn(
+      'SessionManager',
+      'Keeping local WAV after upload failure: session=$sessionId status=${result.statusCode} lifecycle=${_currentLifecycleName()} err="$errMsg"',
+    );
+    unawaited(DiagnosticLogService.instance.flush());
     return result;
   }
 
@@ -926,10 +946,18 @@ class SessionManager with WidgetsBindingObserver {
     if (item == null) {
       return const AudioUploadResult(error: 'No pending upload found for this session.');
     }
+    DiagnosticLogService.instance.info(
+      'SessionManager',
+      'Retrying pending upload: session=$sessionId attempts=${item.attempts} inFlight=${_activeDiarizingSessions.contains(sessionId)} prevErr="${item.lastError ?? ""}"',
+    );
     final wavFile = File(item.wavPath);
     if (!await wavFile.exists()) {
       _pendingUploads = await _fileStore.markUploadComplete(sessionId);
       _pendingUploadsController.add(_pendingUploads);
+      DiagnosticLogService.instance.warn(
+        'SessionManager',
+        'Pending upload local file missing on disk: session=$sessionId path=${item.wavPath}',
+      );
       return const AudioUploadResult(error: 'Local audio file no longer exists on device.');
     }
     return _uploadQueuedItem(
