@@ -132,7 +132,7 @@ class ApiClient {
     final doSend = sendRequest ??
         (http.MultipartRequest req) async {
           final streamedResp = await req.send().timeout(const Duration(minutes: 3));
-          return http.Response.fromStream(streamedResp);
+          return http.Response.fromStream(streamedResp).timeout(const Duration(minutes: 3));
         };
 
     Future<http.Response> attempt({required bool forceRefresh}) async {

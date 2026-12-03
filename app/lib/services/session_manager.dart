@@ -120,6 +120,9 @@ class SessionManager with WidgetsBindingObserver {
   final Set<String> _activeDiarizingSessions = {};
   Set<String> get activeDiarizingSessions => Set.unmodifiable(_activeDiarizingSessions);
 
+  final Map<String, Future<AudioUploadResult>> _inFlightUploads = {};
+  bool isUploadInFlight(String sessionId) => _inFlightUploads.containsKey(sessionId);
+
   bool isDiarizing(String sessionId) => _activeDiarizingSessions.contains(sessionId);
 
   List<PendingAudioUpload> _pendingUploads = [];
@@ -902,46 +905,88 @@ class SessionManager with WidgetsBindingObserver {
     File wavFile, {
     required Future<AudioUploadResult> Function(String sessionId, File wavFile) doUploadFile,
   }) async {
-    int fileBytes = 0;
-    try {
-      fileBytes = await wavFile.length();
-    } catch (_) {}
-    DiagnosticLogService.instance.info(
-      'SessionManager',
-      'Queued upload starting: session=$sessionId bytes=$fileBytes lifecycle=${_currentLifecycleName()} activeDiarizing=${_activeDiarizingSessions.length}',
-    );
-    final result = await doUploadFile(sessionId, wavFile);
-    if (result.isSuccess && result.session != null) {
-      _lastUploadError = null;
-      _saveSessionLocally(result.session!);
-      _pendingUploads = await _fileStore.markUploadComplete(sessionId);
-      _pendingUploadsController.add(_pendingUploads);
+    final existing = _inFlightUploads[sessionId];
+    if (existing != null) {
       DiagnosticLogService.instance.info(
         'SessionManager',
-        'Uploaded and cleaned up local WAV: session=$sessionId status=${result.statusCode} remainingPending=${_pendingUploads.length}',
+        'Coalescing duplicate upload request for in-flight session=$sessionId',
+      );
+      return existing;
+    }
+
+    final addedToActive = _activeDiarizingSessions.add(sessionId);
+    if (addedToActive) {
+      _diarizingSessionsController.add(Set.unmodifiable(_activeDiarizingSessions));
+    }
+
+    final future = () async {
+      int fileBytes = 0;
+      try {
+        fileBytes = await wavFile.length();
+      } catch (_) {}
+      DiagnosticLogService.instance.info(
+        'SessionManager',
+        'Queued upload starting: session=$sessionId bytes=$fileBytes lifecycle=${_currentLifecycleName()} activeDiarizing=${_activeDiarizingSessions.length}',
+      );
+      final result = await doUploadFile(sessionId, wavFile);
+      if (result.isSuccess && result.session != null) {
+        _lastUploadError = null;
+        _saveSessionLocally(result.session!);
+        _pendingUploads = await _fileStore.markUploadComplete(sessionId);
+        _pendingUploadsController.add(_pendingUploads);
+        DiagnosticLogService.instance.info(
+          'SessionManager',
+          'Uploaded and cleaned up local WAV: session=$sessionId status=${result.statusCode} remainingPending=${_pendingUploads.length}',
+        );
+        unawaited(DiagnosticLogService.instance.flush());
+        return result;
+      }
+
+      final errMsg = result.error ?? 'Audio upload failed; saved on device for retry.';
+      _lastUploadError = errMsg;
+      _pendingUploads = await _fileStore.recordUploadFailure(sessionId, errMsg);
+      _pendingUploadsController.add(_pendingUploads);
+      _warningController.add(errMsg);
+      DiagnosticLogService.instance.warn(
+        'SessionManager',
+        'Keeping local WAV after upload failure: session=$sessionId status=${result.statusCode} lifecycle=${_currentLifecycleName()} err="$errMsg"',
       );
       unawaited(DiagnosticLogService.instance.flush());
       return result;
-    }
+    }();
 
-    final errMsg = result.error ?? 'Audio upload failed; saved on device for retry.';
-    _lastUploadError = errMsg;
-    _pendingUploads = await _fileStore.recordUploadFailure(sessionId, errMsg);
-    _pendingUploadsController.add(_pendingUploads);
-    _warningController.add(errMsg);
-    DiagnosticLogService.instance.warn(
-      'SessionManager',
-      'Keeping local WAV after upload failure: session=$sessionId status=${result.statusCode} lifecycle=${_currentLifecycleName()} err="$errMsg"',
-    );
-    unawaited(DiagnosticLogService.instance.flush());
-    return result;
+    _inFlightUploads[sessionId] = future;
+    try {
+      return await future;
+    } finally {
+      _inFlightUploads.remove(sessionId);
+      if (addedToActive) {
+        _activeDiarizingSessions.remove(sessionId);
+        _diarizingSessionsController.add(Set.unmodifiable(_activeDiarizingSessions));
+      }
+    }
   }
 
   /// Retries uploading a single pending session WAV from disk.
+  ///
+  /// Coalesces with any already in-flight upload for [sessionId] to prevent
+  /// duplicate concurrent uploads. When retrying after a prior failure or
+  /// timeout (`attempts > 0`), checks if the backend already completed
+  /// diarization for [sessionId] before re-uploading.
   Future<AudioUploadResult> retryPendingUpload(
     String sessionId, {
     Future<AudioUploadResult> Function(String sessionId, File wavFile)? uploadAudioFile,
+    Future<Session?> Function(String sessionId)? fetchSession,
   }) async {
+    final existing = _inFlightUploads[sessionId];
+    if (existing != null) {
+      DiagnosticLogService.instance.info(
+        'SessionManager',
+        'Retry coalesced with already in-flight upload: session=$sessionId',
+      );
+      return existing;
+    }
+
     final item = pendingUploadFor(sessionId);
     if (item == null) {
       return const AudioUploadResult(error: 'No pending upload found for this session.');
@@ -950,6 +995,41 @@ class SessionManager with WidgetsBindingObserver {
       'SessionManager',
       'Retrying pending upload: session=$sessionId attempts=${item.attempts} inFlight=${_activeDiarizingSessions.contains(sessionId)} prevErr="${item.lastError ?? ""}"',
     );
+
+    // If a prior upload timed out on the client after the server already
+    // finished diarizing, reconcile with the completed server session instead
+    // of uploading a duplicate copy.
+    final checkRemote = fetchSession ??
+        (uploadAudioFile == null && ApiClient.instance.isConfigured
+            ? ApiClient.instance.getSession
+            : null);
+    if (item.attempts > 0 && checkRemote != null) {
+      try {
+        final remote = await checkRemote(sessionId);
+        if (remote != null &&
+            remote.status == SessionStatus.completed &&
+            remote.hasAudio &&
+            remote.segments.isNotEmpty) {
+          _lastUploadError = null;
+          _saveSessionLocally(remote);
+          _pendingUploads = await _fileStore.markUploadComplete(sessionId);
+          _pendingUploadsController.add(_pendingUploads);
+          _diarizationCompletedController.add(remote);
+          DiagnosticLogService.instance.info(
+            'SessionManager',
+            'Reconciled already-completed backend session on retry (skipped duplicate upload): session=$sessionId segments=${remote.segments.length}',
+          );
+          unawaited(DiagnosticLogService.instance.flush());
+          return AudioUploadResult(session: remote, statusCode: 200);
+        }
+      } catch (e) {
+        DiagnosticLogService.instance.warn(
+          'SessionManager',
+          'Pre-retry backend status check failed for session=$sessionId: $e',
+        );
+      }
+    }
+
     final wavFile = File(item.wavPath);
     if (!await wavFile.exists()) {
       _pendingUploads = await _fileStore.markUploadComplete(sessionId);
@@ -970,6 +1050,7 @@ class SessionManager with WidgetsBindingObserver {
   /// Retries all pending on-device WAV uploads sequentially.
   Future<int> retryAllPendingUploads({
     Future<AudioUploadResult> Function(String sessionId, File wavFile)? uploadAudioFile,
+    Future<Session?> Function(String sessionId)? fetchSession,
   }) async {
     if (_retryingPendingUploads) return 0;
     _retryingPendingUploads = true;
@@ -980,6 +1061,7 @@ class SessionManager with WidgetsBindingObserver {
         final res = await retryPendingUpload(
           item.sessionId,
           uploadAudioFile: uploadAudioFile,
+          fetchSession: fetchSession,
         );
         if (res.isSuccess) {
           succeeded++;

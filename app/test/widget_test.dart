@@ -968,5 +968,143 @@ void main() {
       expect(find.textContaining('Diagnostic Logs (1)'), findsOneWidget);
       expect(find.textContaining('Stall telemetry sample'), findsOneWidget);
     });
+
+    test('retryPendingUpload coalesces with in-flight background upload to prevent duplicate uploads', () async {
+      SharedPreferences.setMockInitialValues({});
+      final tempDir = await Directory.systemTemp.createTemp('omi_pixel_coalesce_test_');
+      addTearDown(() async {
+        SessionManager.instance.setFileStoreForTesting(RecordingFileStore());
+        await tempDir.delete(recursive: true);
+      });
+
+      final store = RecordingFileStore(baseDirProvider: () async => tempDir);
+      SessionManager.instance.setFileStoreForTesting(store);
+
+      const sessionId = 'sess_coalesce_1';
+      await store.startPcmStream(sessionId);
+      store.appendPcmChunk(Uint8List(1024));
+      final wavFile = await store.finalizeActiveToWav(sessionId);
+      expect(wavFile, isNotNull);
+
+      final now = DateTime.utc(2026, 12, 3, 21, 0, 0);
+      final session = Session(
+        id: sessionId,
+        deviceId: 'omi-1',
+        title: 'Coalesce Test',
+        status: SessionStatus.recording,
+        startedAt: now,
+        createdAt: now,
+      );
+
+      final uploadCompleter = Completer<AudioUploadResult>();
+      int uploadCalls = 0;
+
+      await SessionManager.instance.finalizeStoppedSession(
+        session: session,
+        wavFile: wavFile,
+        liveTranscript: '',
+        finishTime: now.add(const Duration(seconds: 10)),
+        durationSec: 10,
+        awaitUpload: false,
+        apiConfigured: true,
+        uploadAudioFile: (id, file) {
+          uploadCalls++;
+          return uploadCompleter.future;
+        },
+      );
+
+      // Wait a microtask so the background upload enters _uploadQueuedItem
+      await Future<void>.delayed(Duration.zero);
+      expect(SessionManager.instance.isUploadInFlight(sessionId), isTrue);
+
+      // Trigger a concurrent manual retry while background upload is in flight
+      final retryFuture = SessionManager.instance.retryPendingUpload(
+        sessionId,
+        uploadAudioFile: (id, file) async {
+          uploadCalls++;
+          return const AudioUploadResult(error: 'should not be called');
+        },
+      );
+
+      final completed = session.copyWith(
+        status: SessionStatus.completed,
+        hasAudio: true,
+        segments: [Segment(speaker: 'Speaker 1', speakerId: 0, text: 'Hello', start: 0, end: 2)],
+      );
+      uploadCompleter.complete(AudioUploadResult(session: completed, statusCode: 200));
+
+      final retryResult = await retryFuture;
+      expect(retryResult.isSuccess, isTrue);
+      expect(retryResult.session?.id, sessionId);
+      expect(uploadCalls, 1);
+      expect(SessionManager.instance.isUploadInFlight(sessionId), isFalse);
+      expect(SessionManager.instance.hasPendingUpload(sessionId), isFalse);
+    });
+
+    test('retryPendingUpload reconciles already-completed backend session instead of re-uploading', () async {
+      SharedPreferences.setMockInitialValues({});
+      final tempDir = await Directory.systemTemp.createTemp('omi_pixel_reconcile_test_');
+      addTearDown(() async {
+        SessionManager.instance.setFileStoreForTesting(RecordingFileStore());
+        await tempDir.delete(recursive: true);
+      });
+
+      final store = RecordingFileStore(baseDirProvider: () async => tempDir);
+      SessionManager.instance.setFileStoreForTesting(store);
+
+      const sessionId = 'sess_reconcile_1';
+      await store.startPcmStream(sessionId);
+      store.appendPcmChunk(Uint8List(1024));
+      final wavFile = await store.finalizeActiveToWav(sessionId);
+      expect(wavFile, isNotNull);
+
+      final now = DateTime.utc(2026, 12, 3, 21, 5, 0);
+      final session = Session(
+        id: sessionId,
+        deviceId: 'omi-1',
+        title: 'Timeout Recovery Test',
+        status: SessionStatus.recording,
+        startedAt: now,
+        createdAt: now,
+      );
+
+      // Initial upload times out on client after server actually succeeded
+      await SessionManager.instance.finalizeStoppedSession(
+        session: session,
+        wavFile: wavFile,
+        liveTranscript: '',
+        finishTime: now.add(const Duration(seconds: 15)),
+        durationSec: 15,
+        awaitUpload: true,
+        apiConfigured: true,
+        uploadAudioFile: (id, file) async => const AudioUploadResult(
+          error: 'Upload error: TimeoutException after 0:03:00',
+        ),
+      );
+      expect(SessionManager.instance.hasPendingUpload(sessionId), isTrue);
+      expect(SessionManager.instance.pendingUploadFor(sessionId)?.attempts, 1);
+
+      int reuploadCalls = 0;
+      final serverCompleted = session.copyWith(
+        status: SessionStatus.completed,
+        hasAudio: true,
+        segments: [Segment(speaker: 'Speaker 1', speakerId: 0, text: 'Already diarized', start: 0, end: 5)],
+      );
+
+      final result = await SessionManager.instance.retryPendingUpload(
+        sessionId,
+        fetchSession: (id) async => serverCompleted,
+        uploadAudioFile: (id, file) async {
+          reuploadCalls++;
+          return const AudioUploadResult(error: 'should not re-upload');
+        },
+      );
+
+      expect(result.isSuccess, isTrue);
+      expect(result.session?.status, SessionStatus.completed);
+      expect(reuploadCalls, 0);
+      expect(SessionManager.instance.hasPendingUpload(sessionId), isFalse);
+      expect(await wavFile!.exists(), isFalse);
+    });
   });
 }

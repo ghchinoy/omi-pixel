@@ -118,6 +118,20 @@ class BleService {
 
   void resetAudioTelemetry() => _bleClient.resetAudioStats();
 
+  bool _logLevelConfigured = false;
+
+  /// Configures [FlutterBluePlus] logging to [LogLevel.warning] so high-rate
+  /// 50Hz BLE audio notifications do not flood and wrap Android's logcat ring buffer.
+  Future<void> init() async {
+    if (_logLevelConfigured) return;
+    _logLevelConfigured = true;
+    try {
+      await FlutterBluePlus.setLogLevel(LogLevel.warning, color: false);
+    } catch (_) {
+      // Ignore in headless unit tests where platform channels are unavailable.
+    }
+  }
+
   StreamSubscription? _audioSub;
   StreamSubscription<BluetoothConnectionState>? _connectionStateSub;
   StreamSubscription<List<int>>? _buttonSub;

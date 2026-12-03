@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 
 import 'services/auth_service.dart';
+import 'services/ble_service.dart';
 import 'services/diagnostic_log_service.dart';
 import 'services/session_manager.dart';
 import 'services/settings_service.dart';
@@ -14,6 +15,7 @@ final GlobalKey<NavigatorState> appNavigatorKey = GlobalKey<NavigatorState>();
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await DiagnosticLogService.instance.init();
+  await BleService.instance.init();
   DiagnosticLogService.instance.info('App', 'Omi Pixel starting up');
   FlutterForegroundTask.initCommunicationPort();
   await AuthService.instance.init();
