@@ -2,6 +2,7 @@ package com.ghchinoy.omi_pixel
 
 import android.app.KeyguardManager
 import android.content.Context
+import android.content.Intent
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -19,6 +20,17 @@ class MainActivity : FlutterActivity() {
                     "isDeviceLocked" -> {
                         val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
                         result.success(km?.isKeyguardLocked == true)
+                    }
+                    "shareText" -> {
+                        val text = call.argument<String>("text") ?: ""
+                        val subject = call.argument<String>("subject") ?: "Omi-Pixel Diagnostic Logs"
+                        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_SUBJECT, subject)
+                            putExtra(Intent.EXTRA_TEXT, text)
+                        }
+                        startActivity(Intent.createChooser(sendIntent, subject))
+                        result.success(true)
                     }
                     else -> result.notImplemented()
                 }

@@ -5,6 +5,7 @@ import 'package:web_socket_channel/io.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 
 import 'auth_service.dart';
+import 'diagnostic_log_service.dart';
 
 class LiveTranscriptEvent {
   final String text;
@@ -101,7 +102,7 @@ class GeminiLiveService {
 
     try {
       _sentChunksCount = 0;
-      debugPrint('[GeminiLive] Connecting to Cloud Run Live Proxy ($wsUri)...');
+      DiagnosticLogService.instance.info('GeminiLive', 'Connecting to Cloud Run Live Proxy ($wsUri)...');
 
       _channel = IOWebSocketChannel.connect(
         wsUri,
@@ -111,18 +112,30 @@ class GeminiLiveService {
       );
 
       await _channel!.ready;
-      debugPrint('[GeminiLive] Proxy WebSocket connected. Listening for events...');
+      DiagnosticLogService.instance.info('GeminiLive', 'Proxy WebSocket connected. Listening for events...');
 
       _sub = _channel!.stream.listen(
         _handleServerMessage,
         onError: (err) {
-          debugPrint('[GeminiLive] Proxy WebSocket error: $err');
+          final code = _channel?.closeCode;
+          final reason = _channel?.closeReason;
+          DiagnosticLogService.instance.warn(
+            'GeminiLive',
+            'Proxy WebSocket error (sentChunks=$_sentChunksCount, closeCode=$code, reason=$reason): $err',
+          );
           _isConnected = false;
+          _channel = null;
           _connectedController.add(false);
         },
         onDone: () {
-          debugPrint('[GeminiLive] Proxy WebSocket connection closed');
+          final code = _channel?.closeCode;
+          final reason = _channel?.closeReason;
+          DiagnosticLogService.instance.warn(
+            'GeminiLive',
+            'Proxy WebSocket closed (sentChunks=$_sentChunksCount, closeCode=$code, reason=$reason)',
+          );
           _isConnected = false;
+          _channel = null;
           _connectedController.add(false);
         },
         cancelOnError: true,
@@ -130,8 +143,9 @@ class GeminiLiveService {
 
       return true;
     } catch (e) {
-      debugPrint('[GeminiLive] Failed to connect to proxy: $e');
+      DiagnosticLogService.instance.error('GeminiLive', 'Failed to connect to proxy', e);
       _isConnected = false;
+      _channel = null;
       _connectedController.add(false);
       return false;
     }
@@ -154,12 +168,12 @@ class GeminiLiveService {
       if (type == 'ready') {
         _isConnected = true;
         _connectedController.add(true);
-        debugPrint('[GeminiLive] Live Proxy Ready (Session: ${json['sessionId']})');
+        DiagnosticLogService.instance.info('GeminiLive', 'Live Proxy Ready (Session: ${json['sessionId']})');
         return;
       }
 
       if (type == 'error') {
-        debugPrint('[GeminiLive] Proxy Error: ${json['error']}');
+        DiagnosticLogService.instance.warn('GeminiLive', 'Proxy Error: ${json['error']}');
         return;
       }
 
@@ -210,7 +224,7 @@ class GeminiLiveService {
           debugPrint('[GeminiLive] Streamed $_sentChunksCount audio chunks to proxy');
         }
       } catch (e) {
-        debugPrint('[GeminiLive] Failed to send media chunk: $e');
+        DiagnosticLogService.instance.warn('GeminiLive', 'Failed to send media chunk: $e');
       }
     }
   }

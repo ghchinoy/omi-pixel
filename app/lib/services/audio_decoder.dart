@@ -3,6 +3,7 @@ import 'package:opus_dart/opus_dart.dart';
 import 'package:opus_flutter/opus_flutter.dart' as opus_flutter;
 
 import '../models/device.dart';
+import 'diagnostic_log_service.dart';
 
 class AudioDecoder {
   static final AudioDecoder instance = AudioDecoder._();
@@ -10,6 +11,23 @@ class AudioDecoder {
 
   SimpleOpusDecoder? _opusDecoder;
   bool _opusLoaded = false;
+  int _decodeAttempts = 0;
+  int _decodeSuccesses = 0;
+  int _decodeErrors = 0;
+  String? _lastDecodeError;
+
+  bool get isOpusLoaded => _opusLoaded;
+  int get decodeAttempts => _decodeAttempts;
+  int get decodeSuccesses => _decodeSuccesses;
+  int get decodeErrors => _decodeErrors;
+  String? get lastDecodeError => _lastDecodeError;
+
+  void resetStats() {
+    _decodeAttempts = 0;
+    _decodeSuccesses = 0;
+    _decodeErrors = 0;
+    _lastDecodeError = null;
+  }
 
   Future<void> init() async {
     if (_opusLoaded) return;
@@ -17,20 +35,29 @@ class AudioDecoder {
       initOpus(await opus_flutter.load());
       _opusDecoder = SimpleOpusDecoder(sampleRate: 16000, channels: 1);
       _opusLoaded = true;
-    } catch (e) {
-      // ignore or log
+      DiagnosticLogService.instance.info('AudioDecoder', 'Opus decoder initialized (16kHz mono)');
+    } catch (e, st) {
+      DiagnosticLogService.instance.error('AudioDecoder', 'Failed to initialize Opus decoder', e, st);
     }
   }
 
   /// Decodes raw payload bytes (after stripPacketHeader) to 16kHz 16-bit mono PCM bytes.
   Uint8List decodePayload(List<int> payload, DeviceCodec codec) {
     if (payload.isEmpty) return Uint8List(0);
+    _decodeAttempts++;
 
     final payloadUint8 = Uint8List.fromList(payload);
 
     if (codec.isOpus) {
       if (_opusDecoder == null) {
+        if (_decodeAttempts == 1) {
+          DiagnosticLogService.instance.warn(
+            'AudioDecoder',
+            'Opus decoder unavailable; passing through raw payload bytes',
+          );
+        }
         // Fallback: return raw payload if opus not initialized
+        _decodeSuccesses++;
         return payloadUint8;
       }
       try {
@@ -39,11 +66,25 @@ class AudioDecoder {
         for (int i = 0; i < pcmSamples.length; i++) {
           byteData.setInt16(i * 2, pcmSamples[i], Endian.little);
         }
+        _decodeSuccesses++;
         return byteData.buffer.asUint8List();
       } catch (e) {
+        _decodeErrors++;
+        _lastDecodeError = e.toString();
+        if (_decodeErrors <= 5 || _decodeErrors % 50 == 0) {
+          final preview = payloadUint8
+              .take(8)
+              .map((b) => b.toRadixString(16).padLeft(2, '0'))
+              .join(' ');
+          DiagnosticLogService.instance.warn(
+            'AudioDecoder',
+            'Opus decode error #$_decodeErrors (len=${payloadUint8.length}, head=[$preview]): $e',
+          );
+        }
         return Uint8List(0);
       }
     } else if (codec == DeviceCodec.pcm16) {
+      _decodeSuccesses++;
       return payloadUint8;
     } else if (codec == DeviceCodec.pcm8) {
       // Upsample 8kHz 8-bit to 16kHz 16-bit
@@ -59,9 +100,11 @@ class AudioDecoder {
         byteData.setInt16(outIdx, sample16, Endian.little);
         outIdx += 2;
       }
+      _decodeSuccesses++;
       return pcm16;
     }
 
+    _decodeSuccesses++;
     return payloadUint8;
   }
 

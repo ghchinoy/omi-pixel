@@ -1,8 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
@@ -13,6 +13,7 @@ import '../models/session.dart';
 import 'api_client.dart';
 import 'audio_decoder.dart';
 import 'ble_service.dart';
+import 'diagnostic_log_service.dart';
 import 'gemini_live_service.dart';
 import 'recording_file_store.dart';
 import 'settings_service.dart';
@@ -55,9 +56,12 @@ class _OmiRecordingTaskHandler extends TaskHandler {
   }
 }
 
-class SessionManager {
+class SessionManager with WidgetsBindingObserver {
   static final SessionManager instance = SessionManager._();
   SessionManager._();
+
+  bool _lifecycleObserverRegistered = false;
+  AppLifecycleState? _lastLifecycleState;
 
   final GeminiLiveService _geminiLive = GeminiLiveService();
   RecordingFileStore _fileStore = RecordingFileStore();
@@ -165,6 +169,11 @@ class SessionManager {
   List<Session> get cachedSessions => _cachedSessions;
 
   Future<void> init() async {
+    if (!_lifecycleObserverRegistered) {
+      WidgetsBinding.instance.addObserver(this);
+      _lifecycleObserverRegistered = true;
+      _lastLifecycleState = WidgetsBinding.instance.lifecycleState;
+    }
     await AudioDecoder.instance.init();
     await _loadLocalSessions();
     _initForegroundTask();
@@ -177,6 +186,58 @@ class SessionManager {
       unawaited(handleHardwareButtonEvent(event));
     });
     await _recoverAndRetryPendingUploadsOnStartup();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final prev = _lastLifecycleState?.name ?? 'none';
+    _lastLifecycleState = state;
+    if (_isRecording) {
+      DiagnosticLogService.instance.info(
+        'SessionManager',
+        'App lifecycle changed during recording: $prev -> ${state.name} (${_audioDiagnosticsSummary()})',
+      );
+    } else {
+      DiagnosticLogService.instance.info(
+        'SessionManager',
+        'App lifecycle changed: $prev -> ${state.name}',
+      );
+    }
+  }
+
+  String _currentLifecycleName() {
+    AppLifecycleState? state = _lastLifecycleState;
+    try {
+      state = WidgetsBinding.instance.lifecycleState ?? state;
+    } catch (_) {}
+    return state?.name ?? 'unknown';
+  }
+
+  String _audioDiagnosticsSummary() {
+    final now = DateTime.now();
+    final ble = BleService.instance;
+    final dec = AudioDecoder.instance;
+    final sinceRawMs = ble.lastRawAudioPacketAt != null
+        ? now.difference(ble.lastRawAudioPacketAt!).inMilliseconds
+        : -1;
+    final sincePcmMs = _lastAudioAt != null
+        ? now.difference(_lastAudioAt!).inMilliseconds
+        : -1;
+    final lifecycle = _currentLifecycleName();
+    return 't=${_elapsedSeconds}s'
+        ' rawBlePkts=${ble.rawAudioPacketCount}'
+        ' shortPkts=${ble.shortAudioPacketCount}'
+        ' decodedPkts=$_receivedPacketCount'
+        ' bytes=$_totalRecordedBytes'
+        ' sinceRawMs=$sinceRawMs'
+        ' sincePcmMs=$sincePcmMs'
+        ' seqLast=${ble.lastAudioSequenceNumber ?? -1}'
+        ' seqGaps=${ble.audioSequenceGapCount}'
+        ' seqWraps=${ble.audioSequenceWrapCount}'
+        ' opusErrs=${dec.decodeErrors}'
+        ' bleConn=${!_bleDisconnectedDuringRecording}'
+        ' wsConn=${_geminiLive.isConnected}'
+        ' lifecycle=$lifecycle';
   }
 
   Future<bool> _isDeviceLocked() async {
@@ -335,17 +396,17 @@ class SessionManager {
       if (result is ServiceRequestFailure) {
         final msg = 'Background recording service failed to start: ${result.error}';
         _lastForegroundServiceError = msg;
-        debugPrint('[SessionManager] $msg');
+        DiagnosticLogService.instance.error('SessionManager', msg);
         _warningController.add(msg);
         return false;
       }
 
-      debugPrint('[SessionManager] Foreground recording service started.');
+      DiagnosticLogService.instance.info('SessionManager', 'Foreground recording service started.');
       return true;
     } catch (e, st) {
       final msg = 'Background recording service error: $e';
       _lastForegroundServiceError = msg;
-      debugPrint('[SessionManager] $msg\n$st');
+      DiagnosticLogService.instance.error('SessionManager', msg, e, st);
       _warningController.add(msg);
       return false;
     }
@@ -413,16 +474,39 @@ class SessionManager {
     _liveTranscriptBuffer.clear();
     _elapsedSeconds = 0;
     _isRecording = true;
+    AudioDecoder.instance.resetStats();
+    BleService.instance.resetAudioTelemetry();
     _emitAudioHealth(bleConnected: true, stalled: false);
     _recordingStateController.add(true);
     _transcriptStreamController.add('');
+
+    String batteryOptStatus = 'n/a';
+    if (Platform.isAndroid) {
+      try {
+        final ignoring = await FlutterForegroundTask.isIgnoringBatteryOptimizations;
+        batteryOptStatus = ignoring ? 'unrestricted' : 'restricted';
+      } catch (_) {
+        batteryOptStatus = 'unknown';
+      }
+    }
+    DiagnosticLogService.instance.info(
+      'SessionManager',
+      'Recording started: session=$sessionId device=${device.name}(${device.id})'
+          ' codec=${device.codec.name} battery=${device.batteryLevel}%'
+          ' mtu=${BleService.instance.negotiatedMtu}'
+          ' opusLoaded=${AudioDecoder.instance.isOpusLoaded}'
+          ' mode=${SettingsService.instance.liveTranscriptionMode}'
+          ' lang=${SettingsService.instance.preferredLanguage}'
+          ' batteryOpt=$batteryOptStatus'
+          ' lifecycle=${_currentLifecycleName()}',
+    );
 
     // Open on-device PCM file under ApplicationDocumentsDirectory for crash-safe streaming
     try {
       await _fileStore.startPcmStream(sessionId);
     } catch (e) {
       final msg = 'Failed to open local recording file: $e';
-      debugPrint('[SessionManager] $msg');
+      DiagnosticLogService.instance.error('SessionManager', msg);
       _warningController.add(msg);
     }
 
@@ -435,11 +519,12 @@ class SessionManager {
         _bleDisconnectedDuringRecording = true;
         _emitAudioHealth(bleConnected: false, stalled: true);
         const msg = 'Omi device disconnected during recording. Tap Finish to save captured audio.';
-        debugPrint('[SessionManager] $msg');
+        DiagnosticLogService.instance.warn('SessionManager', '$msg (${_audioDiagnosticsSummary()})');
         _warningController.add(msg);
       } else if (connected && _bleDisconnectedDuringRecording) {
         _bleDisconnectedDuringRecording = false;
         _emitAudioHealth(bleConnected: true, stalled: false);
+        DiagnosticLogService.instance.info('SessionManager', 'Omi device reconnected during recording (${_audioDiagnosticsSummary()})');
       }
     });
 
@@ -484,6 +569,13 @@ class SessionManager {
       _elapsedSeconds++;
       _durationController.add(_elapsedSeconds);
 
+      if (_elapsedSeconds % 30 == 0) {
+        DiagnosticLogService.instance.info(
+          'SessionManager',
+          'Heartbeat ${_audioDiagnosticsSummary()}',
+        );
+      }
+
       final isStalled = _bleDisconnectedDuringRecording ||
           (_elapsedSeconds >= 5 &&
               (_totalRecordedBytes == 0 ||
@@ -500,7 +592,13 @@ class SessionManager {
         final msg = _totalRecordedBytes == 0
             ? 'No audio packets received from Omi yet. Check wearable connection.'
             : 'Audio stream from Omi appears stalled.';
-        debugPrint('[SessionManager] $msg');
+        final lastOpusErr = AudioDecoder.instance.lastDecodeError;
+        final errSuffix = lastOpusErr != null ? ' lastOpusErr="$lastOpusErr"' : '';
+        DiagnosticLogService.instance.warn(
+          'SessionManager',
+          '$msg | ${_audioDiagnosticsSummary()}$errSuffix',
+        );
+        unawaited(DiagnosticLogService.instance.flush());
         _warningController.add(msg);
       }
     });
@@ -510,11 +608,18 @@ class SessionManager {
     _audioStreamSub = BleService.instance.startPcmAudioStream().listen(
       (pcmBytes) {
         final chunk = Uint8List.fromList(pcmBytes);
+        final wasStalled = _stalledWarningEmitted;
         _fileStore.appendPcmChunk(chunk);
         _totalRecordedBytes += chunk.length;
         _receivedPacketCount++;
         _lastAudioAt = DateTime.now();
         _stalledWarningEmitted = false;
+        if (wasStalled) {
+          DiagnosticLogService.instance.info(
+            'SessionManager',
+            'Audio stream recovered from stall | ${_audioDiagnosticsSummary()}',
+          );
+        }
         _emitAudioHealth(
           bleConnected: !_bleDisconnectedDuringRecording,
           stalled: false,
@@ -524,13 +629,21 @@ class SessionManager {
         _geminiLive.sendPcmChunk(chunk);
       },
       onError: (Object err, StackTrace st) {
-        debugPrint('[SessionManager] BLE audio stream error: $err\n$st');
+        DiagnosticLogService.instance.error(
+          'SessionManager',
+          'BLE audio stream error (${_audioDiagnosticsSummary()})',
+          err,
+          st,
+        );
         _emitAudioHealth(bleConnected: false, stalled: true);
         _warningController.add('Audio stream interrupted: $err');
       },
       onDone: () {
         if (!_isRecording) return;
-        debugPrint('[SessionManager] BLE audio stream closed unexpectedly during recording.');
+        DiagnosticLogService.instance.warn(
+          'SessionManager',
+          'BLE audio stream closed unexpectedly during recording (${_audioDiagnosticsSummary()})',
+        );
         _bleDisconnectedDuringRecording = true;
         _emitAudioHealth(bleConnected: false, stalled: true);
         _warningController.add('Omi audio stream ended unexpectedly. Tap Finish to save captured audio.');
@@ -552,6 +665,12 @@ class SessionManager {
 
   Future<Session?> stopRecording() async {
     if (!_isRecording) return _activeSession;
+
+    DiagnosticLogService.instance.info(
+      'SessionManager',
+      'Stopping recording: session=${_activeSession?.id} | ${_audioDiagnosticsSummary()}',
+    );
+    unawaited(DiagnosticLogService.instance.flush());
 
     _isRecording = false;
     _recordingStateController.add(false);

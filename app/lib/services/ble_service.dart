@@ -8,6 +8,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/device.dart';
 import 'audio_decoder.dart';
+import 'diagnostic_log_service.dart';
 import 'omi_ble_protocol.dart';
 
 /// Event types emitted by Omi hardware button GATT characteristic (`23ba7925-...`).
@@ -105,6 +106,18 @@ class BleService {
   Stream<bool> get scanningStream => FlutterBluePlus.isScanning;
   bool get isScanning => FlutterBluePlus.isScanningNow;
 
+  // Raw BLE audio telemetry exposed for recording diagnostics
+  int get rawAudioPacketCount => _bleClient.rawPacketCount;
+  int get shortAudioPacketCount => _bleClient.shortPacketCount;
+  int get audioSequenceGapCount => _bleClient.sequenceGapCount;
+  int get audioSequenceWrapCount => _bleClient.sequenceWrapCount;
+  int? get lastAudioSequenceNumber => _bleClient.lastSequenceNumber;
+  DateTime? get lastRawAudioPacketAt => _bleClient.lastPacketAt;
+  int? get lastRawAudioPacketLength => _bleClient.lastPacketLength;
+  int? get negotiatedMtu => _bleClient.negotiatedMtu;
+
+  void resetAudioTelemetry() => _bleClient.resetAudioStats();
+
   StreamSubscription? _audioSub;
   StreamSubscription<BluetoothConnectionState>? _connectionStateSub;
   StreamSubscription<List<int>>? _buttonSub;
@@ -174,15 +187,26 @@ class BleService {
         batteryLevel: battery,
       );
       _deviceController.add(_currentDevice);
+      DiagnosticLogService.instance.info(
+        'BleService',
+        'Connected to ${device.name} (${device.id}) codec=${codec.name} (raw=$rawCodec) battery=$battery% mtu=${_bleClient.negotiatedMtu}',
+      );
 
       // Monitor BLE connection drops so active recordings detect disconnects immediately
       await _connectionStateSub?.cancel();
       final fbpDevice = BluetoothDevice.fromId(device.id);
       _connectionStateSub = fbpDevice.connectionState.listen((state) {
+        DiagnosticLogService.instance.info(
+          'BleService',
+          'BLE connectionState for ${device.name} (${device.id}) -> ${state.name}',
+        );
         if (state == BluetoothConnectionState.disconnected) {
           final current = _currentDevice;
           if (current != null && current.id == device.id && current.isConnected) {
-            debugPrint('[BleService] Device ${current.name} (${current.id}) disconnected unexpectedly.');
+            DiagnosticLogService.instance.warn(
+              'BleService',
+              'Device ${current.name} (${current.id}) disconnected unexpectedly.',
+            );
             _currentDevice = current.copyWith(isConnected: false);
             _deviceController.add(_currentDevice);
           }
@@ -200,7 +224,8 @@ class BleService {
       } catch (_) {}
 
       return true;
-    } catch (e) {
+    } catch (e, st) {
+      DiagnosticLogService.instance.error('BleService', 'Failed to connect to ${device.name} (${device.id})', e, st);
       _currentDevice = null;
       _deviceController.add(null);
       return false;

@@ -1,13 +1,17 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 import 'package:http/http.dart' as http;
 
 import '../models/device.dart';
+import '../services/audio_decoder.dart';
 import '../services/auth_service.dart';
 import '../services/ble_service.dart';
+import '../services/diagnostic_log_service.dart';
+import '../services/session_manager.dart';
 import '../services/settings_service.dart';
 import '../theme/lustrous_theme.dart';
 import 'login_screen.dart';
@@ -22,6 +26,9 @@ class SettingsScreen extends StatefulWidget {
 }
 
 class _SettingsScreenState extends State<SettingsScreen> {
+  static const MethodChannel _deviceStateChannel =
+      MethodChannel('com.ghchinoy.omi_pixel/device_state');
+
   final _cloudRunUrlController = TextEditingController();
   String _selectedLanguage = 'en';
   String _selectedLiveMode = 'verbatim';
@@ -35,6 +42,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   String? _backendVersion;
   bool? _ignoringBatteryOptimizations;
   StreamSubscription<OmiDeviceInfo?>? _deviceSub;
+  StreamSubscription<void>? _logSub;
 
   @override
   void initState() {
@@ -48,6 +56,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _generateSummary = s.generateSummary;
     _hardwareButtonEnabled = s.hardwareButtonEnabled;
     _deviceSub = BleService.instance.deviceStream.listen((_) {
+      if (mounted) setState(() {});
+    });
+    _logSub = DiagnosticLogService.instance.onChanged.listen((_) {
       if (mounted) setState(() {});
     });
     if (s.cloudRunUrl.isNotEmpty) {
@@ -95,8 +106,80 @@ class _SettingsScreenState extends State<SettingsScreen> {
   @override
   void dispose() {
     _deviceSub?.cancel();
+    _logSub?.cancel();
     _cloudRunUrlController.dispose();
     super.dispose();
+  }
+
+  String _buildDiagnosticReport() {
+    final dev = BleService.instance.currentDevice;
+    final batteryOpt = _ignoringBatteryOptimizations == null
+        ? 'unknown'
+        : (_ignoringBatteryOptimizations! ? 'unrestricted' : 'restricted');
+    return DiagnosticLogService.instance.exportText(
+      metadata: {
+        'App Version': SettingsScreen.appVersion,
+        if (_backendVersion != null) 'Backend Version': _backendVersion!,
+        'Platform': '${Platform.operatingSystem} (${Platform.operatingSystemVersion})',
+        'Battery Optimization': batteryOpt,
+        'BLE Device': dev != null
+            ? '${dev.name} (${dev.id}) connected=${dev.isConnected} codec=${dev.codec.name} battery=${dev.batteryLevel}% mtu=${BleService.instance.negotiatedMtu}'
+            : 'none',
+        'Opus Loaded': '${AudioDecoder.instance.isOpusLoaded} (errs=${AudioDecoder.instance.decodeErrors})',
+        'Recording Active': '${SessionManager.instance.isRecording} (elapsed=${SessionManager.instance.elapsedSeconds}s)',
+      },
+    );
+  }
+
+  Future<void> _copyDiagnosticLogs() async {
+    await DiagnosticLogService.instance.flush();
+    final report = _buildDiagnosticReport();
+    await Clipboard.setData(ClipboardData(text: report));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('Copied ${DiagnosticLogService.instance.entryCount} diagnostic log entries to clipboard'),
+        duration: const Duration(seconds: 3),
+      ),
+    );
+  }
+
+  Future<void> _shareDiagnosticLogs() async {
+    await DiagnosticLogService.instance.flush();
+    final report = _buildDiagnosticReport();
+    if (Platform.isAndroid) {
+      try {
+        await _deviceStateChannel.invokeMethod<bool>('shareText', {
+          'subject': 'Omi-Pixel Diagnostic Logs (v${SettingsScreen.appVersion})',
+          'text': report,
+        });
+        return;
+      } catch (_) {
+        // Fall through to clipboard copy
+      }
+    }
+    await Clipboard.setData(ClipboardData(text: report));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('Share unavailable — copied diagnostic logs to clipboard instead'),
+        duration: Duration(seconds: 3),
+      ),
+    );
+  }
+
+  Future<void> _openLogViewer() async {
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => _DiagnosticLogViewerScreen(
+          buildReport: _buildDiagnosticReport,
+          onCopy: _copyDiagnosticLogs,
+          onShare: _shareDiagnosticLogs,
+        ),
+      ),
+    );
+    if (mounted) setState(() {});
   }
 
   void _saveSettings() {
@@ -572,6 +655,72 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
           const SizedBox(height: 24),
           const Divider(),
+          const SizedBox(height: 12),
+          Text(
+            'Diagnostics & Logs',
+            style: theme.textTheme.titleMedium?.copyWith(
+              color: theme.colorScheme.primary,
+              fontWeight: FontWeight.bold,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(14.0),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Icon(Icons.bug_report_outlined, color: theme.colorScheme.primary),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text(
+                              'On-Device Diagnostic Logs',
+                              style: TextStyle(fontWeight: FontWeight.bold),
+                            ),
+                            Text(
+                              '${DiagnosticLogService.instance.entryCount} buffered entries • BLE, Opus, lifecycle & stall telemetry',
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: theme.colorScheme.onSurfaceVariant,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      FilledButton.tonalIcon(
+                        onPressed: _openLogViewer,
+                        icon: const Icon(Icons.article_outlined, size: 18),
+                        label: const Text('View Logs'),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: _copyDiagnosticLogs,
+                        icon: const Icon(Icons.copy, size: 16),
+                        label: const Text('Copy'),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: _shareDiagnosticLogs,
+                        icon: const Icon(Icons.share, size: 16),
+                        label: const Text('Share'),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 16),
+          const Divider(),
           const SizedBox(height: 8),
           ListTile(
             leading: const Icon(Icons.info_outline),
@@ -584,6 +733,97 @@ class _SettingsScreenState extends State<SettingsScreen> {
             dense: true,
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _DiagnosticLogViewerScreen extends StatefulWidget {
+  final String Function() buildReport;
+  final Future<void> Function() onCopy;
+  final Future<void> Function() onShare;
+
+  const _DiagnosticLogViewerScreen({
+    required this.buildReport,
+    required this.onCopy,
+    required this.onShare,
+  });
+
+  @override
+  State<_DiagnosticLogViewerScreen> createState() => _DiagnosticLogViewerScreenState();
+}
+
+class _DiagnosticLogViewerScreenState extends State<_DiagnosticLogViewerScreen> {
+  final ScrollController _scrollController = ScrollController();
+  StreamSubscription<void>? _sub;
+
+  @override
+  void initState() {
+    super.initState();
+    _sub = DiagnosticLogService.instance.onChanged.listen((_) {
+      if (mounted) setState(() {});
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToBottom());
+  }
+
+  void _scrollToBottom() {
+    if (_scrollController.hasClients) {
+      _scrollController.jumpTo(_scrollController.position.maxScrollExtent);
+    }
+  }
+
+  @override
+  void dispose() {
+    _sub?.cancel();
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final report = widget.buildReport();
+
+    return Scaffold(
+      appBar: AppBar(
+        title: Text('Diagnostic Logs (${DiagnosticLogService.instance.entryCount})'),
+        actions: [
+          IconButton(
+            tooltip: 'Copy logs',
+            icon: const Icon(Icons.copy),
+            onPressed: () => widget.onCopy(),
+          ),
+          IconButton(
+            tooltip: 'Share logs',
+            icon: const Icon(Icons.share),
+            onPressed: () => widget.onShare(),
+          ),
+          IconButton(
+            tooltip: 'Clear logs',
+            icon: const Icon(Icons.delete_outline),
+            onPressed: () async {
+              await DiagnosticLogService.instance.clear();
+              if (mounted) setState(() {});
+            },
+          ),
+        ],
+      ),
+      body: SafeArea(
+        child: Scrollbar(
+          controller: _scrollController,
+          child: SingleChildScrollView(
+            controller: _scrollController,
+            padding: const EdgeInsets.all(14),
+            child: SelectableText(
+              report,
+              style: theme.textTheme.bodySmall?.copyWith(
+                fontFamily: 'monospace',
+                fontSize: 11.5,
+                height: 1.4,
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }

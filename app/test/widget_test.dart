@@ -16,6 +16,7 @@ import 'package:omi_pixel/services/api_client.dart';
 import 'package:omi_pixel/services/audio_decoder.dart';
 import 'package:omi_pixel/services/auth_service.dart';
 import 'package:omi_pixel/services/ble_service.dart';
+import 'package:omi_pixel/services/diagnostic_log_service.dart';
 import 'package:omi_pixel/services/gemini_live_service.dart';
 import 'package:omi_pixel/services/omi_ble_protocol.dart';
 import 'package:omi_pixel/services/recording_file_store.dart';
@@ -25,6 +26,7 @@ import 'package:omi_pixel/theme/lustrous_theme.dart';
 import 'package:omi_pixel/ui/home_screen.dart';
 import 'package:omi_pixel/ui/live_screen.dart';
 import 'package:omi_pixel/ui/session_detail_screen.dart';
+import 'package:omi_pixel/ui/settings_screen.dart';
 
 void main() {
   group('Models & Codec Tests', () {
@@ -867,6 +869,104 @@ void main() {
       expect(await wavFile.exists(), isFalse);
       expect(completedSessions, hasLength(1));
       expect(completedSessions.first.title, 'Background Diarized Session');
+    });
+  });
+
+  group('Diagnostic Logging & BLE Telemetry Tests', () {
+    test('DiagnosticLogService persists ring buffer to disk, reloads across restart, and exports report', () async {
+      final tempDir = await Directory.systemTemp.createTemp('omi_pixel_diag_log_test_');
+      addTearDown(() async {
+        await DiagnosticLogService.instance.resetForTesting();
+        await tempDir.delete(recursive: true);
+      });
+
+      final logger = DiagnosticLogService.instance;
+      await logger.resetForTesting(baseDirProvider: () async => tempDir);
+      await logger.init();
+
+      logger.info('SessionManager', 'Recording started test');
+      logger.warn('SessionManager', 'Audio stream from Omi appears stalled.');
+      await logger.flush();
+
+      expect(logger.entryCount, 2);
+      final report = logger.exportText(metadata: {'App Version': '0.4.4+12'});
+      expect(report, contains('=== Omi-Pixel Diagnostic Log ==='));
+      expect(report, contains('App Version: 0.4.4+12'));
+      expect(report, contains('[SessionManager] Recording started test'));
+      expect(report, contains('[WARN] [SessionManager] Audio stream from Omi appears stalled.'));
+
+      // Simulate restart by resetting in-memory state and re-initializing from the same directory
+      await logger.resetForTesting(baseDirProvider: () async => tempDir);
+      expect(logger.entryCount, 0);
+      await logger.init();
+      expect(logger.entryCount, 2);
+      expect(logger.entries.last, contains('Audio stream from Omi appears stalled.'));
+
+      // Clear wipes both memory and disk
+      await logger.clear();
+      expect(logger.entryCount, 0);
+      expect(await File(logger.logFilePath!).readAsString(), isEmpty);
+    });
+
+    test('OmiBleTransport tracks raw packets, sequence gaps, and 16-bit sequence wraps', () {
+      expect(extractOmiSequenceNumber([0x34, 0x12, 0x00, 0xAA]), 0x1234);
+      expect(extractOmiSequenceNumber([0x01, 0x02]), isNull);
+
+      final transport = OmiBleTransport();
+      transport.recordIncomingPacket([0x01, 0x00, 0x00, 0xAA]); // seq 1
+      transport.recordIncomingPacket([0x02, 0x00, 0x00, 0xBB]); // seq 2 (contiguous)
+      transport.recordIncomingPacket([0x05, 0x00, 0x00, 0xCC]); // seq 5 (gap!)
+      transport.recordIncomingPacket([0xFF, 0xFF, 0x00, 0xDD]); // seq 65535 (gap!)
+      transport.recordIncomingPacket([0x00, 0x00, 0x00, 0xEE]); // seq 0 (16-bit wrap!)
+      transport.recordIncomingPacket([0x01, 0x00, 0x00]); // short header-only packet
+
+      expect(transport.rawPacketCount, 6);
+      expect(transport.shortPacketCount, 1);
+      expect(transport.sequenceGapCount, 2);
+      expect(transport.sequenceWrapCount, 1);
+      expect(transport.lastSequenceNumber, 0);
+      expect(transport.lastPacketAt, isNotNull);
+
+      transport.resetAudioStats();
+      expect(transport.rawPacketCount, 0);
+      expect(transport.sequenceGapCount, 0);
+      expect(transport.sequenceWrapCount, 0);
+      expect(transport.lastSequenceNumber, isNull);
+    });
+
+    testWidgets('SettingsScreen exposes Diagnostics & Logs card and opens log viewer', (WidgetTester tester) async {
+      SharedPreferences.setMockInitialValues({});
+      await SettingsService.instance.init();
+      await DiagnosticLogService.instance.resetForTesting();
+      DiagnosticLogService.instance.warn('SessionManager', 'Stall telemetry sample');
+      addTearDown(() => DiagnosticLogService.instance.resetForTesting());
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: LustrousTheme.light(),
+          home: const SettingsScreen(),
+        ),
+      );
+      await tester.pump();
+
+      await tester.scrollUntilVisible(
+        find.text('View Logs'),
+        300,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.ensureVisible(find.text('View Logs'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Diagnostics & Logs'), findsOneWidget);
+      expect(find.text('View Logs'), findsOneWidget);
+      expect(find.text('Copy'), findsOneWidget);
+      expect(find.text('Share'), findsOneWidget);
+
+      await tester.tap(find.text('View Logs'));
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('Diagnostic Logs (1)'), findsOneWidget);
+      expect(find.textContaining('Stall telemetry sample'), findsOneWidget);
     });
   });
 }

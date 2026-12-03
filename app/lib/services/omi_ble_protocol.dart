@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 
+import 'diagnostic_log_service.dart';
+
 /// Standard Omi wearable BLE GATT service & characteristic UUIDs
 /// (aligned with upstream `omi` DevKit & CV1 firmware).
 class OmiUuids {
@@ -20,6 +22,15 @@ class OmiUuids {
 }
 
 const int omiPacketHeaderBytes = 3;
+
+/// Extracts the 16-bit little-endian sequence number from the 3-byte Omi header
+/// (`[seqLSB, seqMSB, flags]`), or returns `null` if the packet is shorter than 3 bytes.
+int? extractOmiSequenceNumber(List<int> packet) {
+  if (packet.length < omiPacketHeaderBytes) {
+    return null;
+  }
+  return (packet[0] & 0xFF) | ((packet[1] & 0xFF) << 8);
+}
 
 /// Strips the 3-byte Omi BLE audio packet header (`[seqLSB, seqMSB, flags]`).
 List<int> stripOmiPacketHeader(List<int> packet) {
@@ -48,6 +59,67 @@ class OmiBleTransport {
   List<BluetoothService> _services = const [];
   StreamSubscription<List<int>>? _audioSub;
   final StreamController<List<int>> _audioController = StreamController<List<int>>.broadcast();
+
+  int _rawPacketCount = 0;
+  int _shortPacketCount = 0;
+  int _sequenceGapCount = 0;
+  int _sequenceWrapCount = 0;
+  int? _lastSequenceNumber;
+  DateTime? _lastPacketAt;
+  int? _lastPacketLength;
+  int? _negotiatedMtu;
+
+  int get rawPacketCount => _rawPacketCount;
+  int get shortPacketCount => _shortPacketCount;
+  int get sequenceGapCount => _sequenceGapCount;
+  int get sequenceWrapCount => _sequenceWrapCount;
+  int? get lastSequenceNumber => _lastSequenceNumber;
+  DateTime? get lastPacketAt => _lastPacketAt;
+  int? get lastPacketLength => _lastPacketLength;
+  int? get negotiatedMtu => _negotiatedMtu;
+
+  void resetAudioStats() {
+    _rawPacketCount = 0;
+    _shortPacketCount = 0;
+    _sequenceGapCount = 0;
+    _sequenceWrapCount = 0;
+    _lastSequenceNumber = null;
+    _lastPacketAt = null;
+    _lastPacketLength = null;
+  }
+
+  /// Updates raw BLE audio packet counters and sequence gap/wrap telemetry.
+  void recordIncomingPacket(List<int> packet, {DateTime? now}) {
+    _rawPacketCount++;
+    _lastPacketAt = now ?? DateTime.now();
+    _lastPacketLength = packet.length;
+    if (packet.length <= omiPacketHeaderBytes) {
+      _shortPacketCount++;
+      return;
+    }
+    final seq = extractOmiSequenceNumber(packet);
+    if (seq == null) return;
+    final prev = _lastSequenceNumber;
+    if (prev != null) {
+      final delta = (seq - prev) & 0xFFFF;
+      if (seq < prev && prev > 0xF000 && seq < 0x1000) {
+        _sequenceWrapCount++;
+        DiagnosticLogService.instance.info(
+          'OmiBle',
+          '16-bit audio packet sequence wrapped ($prev -> $seq, wraps=$_sequenceWrapCount, rawPkts=$_rawPacketCount)',
+        );
+      } else if (delta > 1) {
+        _sequenceGapCount++;
+        if (_sequenceGapCount <= 5 || _sequenceGapCount % 25 == 0) {
+          DiagnosticLogService.instance.warn(
+            'OmiBle',
+            'Audio packet sequence gap #$_sequenceGapCount ($prev -> $seq, delta=$delta, rawPkts=$_rawPacketCount)',
+          );
+        }
+      }
+    }
+    _lastSequenceNumber = seq;
+  }
 
   static String _norm(String uuid) => uuid.toLowerCase();
 
@@ -196,9 +268,15 @@ class OmiBleTransport {
   Future<void> connect(String deviceId) async {
     await disconnect();
     final device = BluetoothDevice.fromId(deviceId);
+    DiagnosticLogService.instance.info('OmiBle', 'Connecting to $deviceId (requested mtu=512)');
     await device.connect(license: License.nonprofit, autoConnect: false, mtu: 512);
+    _negotiatedMtu = device.mtuNow;
     _services = await device.discoverServices();
     _device = device;
+    DiagnosticLogService.instance.info(
+      'OmiBle',
+      'Connected to $deviceId (mtu=$_negotiatedMtu, services=${_services.length})',
+    );
   }
 
   Future<void> disconnect() async {
@@ -207,6 +285,7 @@ class OmiBleTransport {
     final d = _device;
     _device = null;
     _services = const [];
+    _negotiatedMtu = null;
     if (d != null) {
       try {
         await d.disconnect();
@@ -228,13 +307,35 @@ class OmiBleTransport {
       scheduleMicrotask(() async {
         try {
           await char.setNotifyValue(true);
-          _audioSub = char.onValueReceived.listen((value) {
-            if (!_audioController.isClosed) {
-              _audioController.add(List<int>.from(value));
-            }
-          });
+          DiagnosticLogService.instance.info(
+            'OmiBle',
+            'Enabled GATT notifications on audio characteristic (${char.uuid.str128})',
+          );
+          _audioSub = char.onValueReceived.listen(
+            (value) {
+              recordIncomingPacket(value);
+              if (!_audioController.isClosed) {
+                _audioController.add(List<int>.from(value));
+              }
+            },
+            onError: (Object e, StackTrace st) {
+              DiagnosticLogService.instance.error('OmiBle', 'Audio characteristic stream error', e, st);
+              if (!_audioController.isClosed) {
+                _audioController.addError(e, st);
+              }
+            },
+            onDone: () {
+              _audioSub = null;
+              DiagnosticLogService.instance.warn(
+                'OmiBle',
+                'Audio characteristic notification stream closed (onDone, rawPkts=$_rawPacketCount)',
+              );
+            },
+          );
           device.cancelWhenDisconnected(_audioSub!);
         } catch (e, st) {
+          _audioSub = null;
+          DiagnosticLogService.instance.error('OmiBle', 'Failed enabling audio notifications', e, st);
           if (!_audioController.isClosed) {
             _audioController.addError(e, st);
           }
