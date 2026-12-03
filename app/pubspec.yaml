@@ -10,7 +10,7 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
-  material_ui: ^1.1.0
+  material_ui: ^1.12.0
 
   # Opus Audio Decoder
   opus_flutter: ^3.0.3
@@ -19,7 +19,7 @@ dependencies:
       url: https://github.com/mdmohsin7/opus_dart.git
 
   # BLE & Network
-  flutter_blue_plus: ^2.3.15
+  flutter_blue_plus: ^2.3.16
   web_socket_channel: ^3.0.0
   http: ^1.2.0
 
