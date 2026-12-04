@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"fmt"
+	"maps"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -40,8 +42,10 @@ type Session struct {
 	AudioSHA256           string        `json:"audio_sha256,omitempty" firestore:"audio_sha256,omitempty"`
 	AudioBytes            int64         `json:"audio_bytes,omitempty" firestore:"audio_bytes,omitempty"`
 	DuplicateOf           string        `json:"duplicate_of,omitempty" firestore:"duplicate_of,omitempty"`
-	DuplicateDismissedIDs []string      `json:"duplicate_dismissed_ids,omitempty" firestore:"duplicate_dismissed_ids,omitempty"`
-	HasAudio              bool          `json:"has_audio" firestore:"-"`
+	DuplicateDismissedIDs []string          `json:"duplicate_dismissed_ids,omitempty" firestore:"duplicate_dismissed_ids,omitempty"`
+	SpeakerLabels         map[string]string `json:"speaker_labels,omitempty" firestore:"speaker_labels,omitempty"`
+	UserSpeakerID         *int              `json:"user_speaker_id,omitempty" firestore:"user_speaker_id,omitempty"`
+	HasAudio              bool              `json:"has_audio" firestore:"-"`
 	Status            SessionStatus `json:"status" firestore:"status"`
 	Language          string        `json:"language" firestore:"language"`
 	TranscriptionMode string        `json:"transcription_mode,omitempty" firestore:"transcription_mode,omitempty"`
@@ -94,6 +98,13 @@ func (m *MemoryStore) SaveSession(_ context.Context, s *Session) error {
 	s.UpdatedAt = now
 	// Store copy
 	clone := *s
+	if s.SpeakerLabels != nil {
+		clone.SpeakerLabels = maps.Clone(s.SpeakerLabels)
+	}
+	if s.UserSpeakerID != nil {
+		uid := *s.UserSpeakerID
+		clone.UserSpeakerID = &uid
+	}
 	m.sessions[s.ID] = &clone
 	return nil
 }
@@ -106,6 +117,13 @@ func (m *MemoryStore) GetSession(_ context.Context, id string) (*Session, error)
 		return nil, fmt.Errorf("session not found: %s", id)
 	}
 	clone := *s
+	if s.SpeakerLabels != nil {
+		clone.SpeakerLabels = maps.Clone(s.SpeakerLabels)
+	}
+	if s.UserSpeakerID != nil {
+		uid := *s.UserSpeakerID
+		clone.UserSpeakerID = &uid
+	}
 	clone.HasAudio = clone.AudioURL != ""
 	return &clone, nil
 }
@@ -154,6 +172,27 @@ func (m *MemoryStore) GetSegments(_ context.Context, sessionID string) ([]Segmen
 	return copied, nil
 }
 
+// ApplySpeakerLabels returns a copy of segments with session-level speaker_labels
+// and user_speaker_id dynamically applied, keeping stored raw segments reversible.
+func ApplySpeakerLabels(session *Session, segments []Segment) []Segment {
+	resolved := make([]Segment, len(segments))
+	copy(resolved, segments)
+	if session == nil {
+		return resolved
+	}
+	for i := range resolved {
+		if len(session.SpeakerLabels) > 0 {
+			if label := strings.TrimSpace(session.SpeakerLabels[strconv.Itoa(resolved[i].SpeakerID)]); label != "" {
+				resolved[i].Speaker = label
+			}
+		}
+		if session.UserSpeakerID != nil {
+			resolved[i].IsUser = (resolved[i].SpeakerID == *session.UserSpeakerID)
+		}
+	}
+	return resolved
+}
+
 func (m *MemoryStore) GetSessionDetail(ctx context.Context, id string) (*SessionDetail, error) {
 	session, err := m.GetSession(ctx, id)
 	if err != nil {
@@ -165,7 +204,7 @@ func (m *MemoryStore) GetSessionDetail(ctx context.Context, id string) (*Session
 	}
 	return &SessionDetail{
 		Session:  *session,
-		Segments: segments,
+		Segments: ApplySpeakerLabels(session, segments),
 	}, nil
 }
 
@@ -321,7 +360,7 @@ func (f *FirestoreStore) GetSessionDetail(ctx context.Context, id string) (*Sess
 	}
 	return &SessionDetail{
 		Session:  *session,
-		Segments: segments,
+		Segments: ApplySpeakerLabels(session, segments),
 	}, nil
 }
 

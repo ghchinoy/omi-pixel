@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -81,6 +82,7 @@ func (s *Server) Routes() http.Handler {
 	apiMux.HandleFunc("GET /api/sessions/{id}/audio", s.handleDownloadAudio)
 	apiMux.HandleFunc("POST /api/sessions/{id}/reprocess", s.handleReprocessSession)
 	apiMux.HandleFunc("POST /api/sessions/{id}/segments", s.handleSaveSegments)
+	apiMux.HandleFunc("PATCH /api/sessions/{id}/speakers", s.handleUpdateSpeakers)
 	apiMux.HandleFunc("GET /api/live", s.handleLiveWS)
 
 	var protectedAPI http.Handler = apiMux
@@ -107,7 +109,7 @@ func (s *Server) handleLiveWS(w http.ResponseWriter, r *http.Request) {
 func withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusOK)
@@ -585,6 +587,81 @@ func (s *Server) handleSaveSegments(w http.ResponseWriter, r *http.Request) {
 		"status": session.Status,
 		"count":  len(req.Segments),
 	})
+}
+
+func (s *Server) handleUpdateSpeakers(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !isValidSessionID(id) {
+		http.Error(w, "missing or invalid session id", http.StatusBadRequest)
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
+	var req struct {
+		SpeakerLabels map[string]string `json:"speaker_labels"`
+		UserSpeakerID *int              `json:"user_speaker_id"`
+		ClearUser     bool              `json:"clear_user,omitempty"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid JSON payload", http.StatusBadRequest)
+		return
+	}
+
+	ctx := r.Context()
+	session, err := s.store.GetSession(ctx, id)
+	if err != nil {
+		http.Error(w, "session not found", http.StatusNotFound)
+		return
+	}
+
+	if req.SpeakerLabels != nil {
+		if session.SpeakerLabels == nil {
+			session.SpeakerLabels = make(map[string]string)
+		}
+		for rawID, rawName := range req.SpeakerLabels {
+			speakerID, err := strconv.Atoi(strings.TrimSpace(rawID))
+			if err != nil || speakerID < 0 {
+				http.Error(w, fmt.Sprintf("invalid speaker_id key %q", rawID), http.StatusBadRequest)
+				return
+			}
+			key := strconv.Itoa(speakerID)
+			name := strings.TrimSpace(rawName)
+			if len(name) > 80 {
+				name = name[:80]
+			}
+			if name == "" {
+				delete(session.SpeakerLabels, key)
+			} else {
+				session.SpeakerLabels[key] = name
+			}
+		}
+		if len(session.SpeakerLabels) == 0 {
+			session.SpeakerLabels = nil
+		}
+	}
+
+	if req.ClearUser {
+		session.UserSpeakerID = nil
+	} else if req.UserSpeakerID != nil {
+		if *req.UserSpeakerID < 0 {
+			session.UserSpeakerID = nil
+		} else {
+			uid := *req.UserSpeakerID
+			session.UserSpeakerID = &uid
+		}
+	}
+
+	if err := s.store.SaveSession(ctx, session); err != nil {
+		http.Error(w, fmt.Sprintf("failed to save speaker labels: %v", err), http.StatusInternalServerError)
+		return
+	}
+
+	detail, err := s.store.GetSessionDetail(ctx, id)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("failed to load updated session: %v", err), http.StatusInternalServerError)
+		return
+	}
+	respondJSON(w, http.StatusOK, detail)
 }
 
 func (s *Server) handleDownloadAudio(w http.ResponseWriter, r *http.Request) {

@@ -708,3 +708,80 @@ func TestLiveProxyWaitAndRecoverOrphanedSession(t *testing.T) {
 		t.Errorf("unexpected recovered session: %+v", got)
 	}
 }
+
+func TestUpdateSpeakersEndpointAndDynamicResolution(t *testing.T) {
+	ctx := t.Context()
+	store := NewMemoryStore()
+	auth, err := NewAuthenticator(ctx, "test-proj", store, true)
+	if err != nil {
+		t.Fatalf("NewAuthenticator failed: %v", err)
+	}
+	spaTmpl, err := web.ParseTemplates()
+	if err != nil {
+		t.Fatalf("ParseTemplates failed: %v", err)
+	}
+	server := NewServer(store, &NoopAudioStore{}, nil, nil, auth, spaTmpl, web.DefaultWebConfig)
+	handler := server.Routes()
+
+	_ = store.SaveSession(ctx, &Session{
+		ID:        "sess_speakers_1",
+		Title:     "Team Sync",
+		Status:    StatusCompleted,
+		StartedAt: time.Now().UTC(),
+	})
+	_ = store.SaveSegments(ctx, "sess_speakers_1", []Segment{
+		{Speaker: "Speaker 1", SpeakerID: 0, Text: "Hey everyone", Start: 0, End: 2},
+		{Speaker: "Speaker 2", SpeakerID: 1, Text: "Hi there", Start: 2, End: 4},
+	})
+
+	// 1. Rename speaker 0 & 1 and mark speaker 0 as Me
+	patchBody := []byte(`{"speaker_labels":{"0":"Hussain","1":"Alex"},"user_speaker_id":0}`)
+	req1 := httptest.NewRequest(http.MethodPatch, "/api/sessions/sess_speakers_1/speakers", bytes.NewReader(patchBody))
+	req1.Header.Set("Content-Type", "application/json")
+	rec1 := httptest.NewRecorder()
+	handler.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("PATCH /speakers status = %d, want %d (body: %s)", rec1.Code, http.StatusOK, rec1.Body.String())
+	}
+
+	var detail1 SessionDetail
+	if err := json.NewDecoder(rec1.Body).Decode(&detail1); err != nil {
+		t.Fatalf("decode PATCH response: %v", err)
+	}
+	if detail1.Segments[0].Speaker != "Hussain" || !detail1.Segments[0].IsUser {
+		t.Errorf("seg[0] = %+v, want Speaker=Hussain IsUser=true", detail1.Segments[0])
+	}
+	if detail1.Segments[1].Speaker != "Alex" || detail1.Segments[1].IsUser {
+		t.Errorf("seg[1] = %+v, want Speaker=Alex IsUser=false", detail1.Segments[1])
+	}
+
+	// 2. Clearing speaker 0 label + clear_user restores original "Speaker 1" reversibly
+	clearBody := []byte(`{"speaker_labels":{"0":""},"clear_user":true}`)
+	req2 := httptest.NewRequest(http.MethodPatch, "/api/sessions/sess_speakers_1/speakers", bytes.NewReader(clearBody))
+	req2.Header.Set("Content-Type", "application/json")
+	rec2 := httptest.NewRecorder()
+	handler.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("PATCH /speakers clear status = %d, want %d", rec2.Code, http.StatusOK)
+	}
+
+	var detail2 SessionDetail
+	if err := json.NewDecoder(rec2.Body).Decode(&detail2); err != nil {
+		t.Fatalf("decode clear response: %v", err)
+	}
+	if detail2.Segments[0].Speaker != "Speaker 1" || detail2.UserSpeakerID != nil {
+		t.Errorf("after clear: seg[0]=%+v user_speaker_id=%v, want Speaker 1 & nil", detail2.Segments[0], detail2.UserSpeakerID)
+	}
+	if detail2.Segments[1].Speaker != "Alex" {
+		t.Errorf("expected Speaker 1 (id=1) to remain Alex, got %q", detail2.Segments[1].Speaker)
+	}
+
+	// 3. Invalid speaker_id key returns 400
+	badReq := httptest.NewRequest(http.MethodPatch, "/api/sessions/sess_speakers_1/speakers", bytes.NewReader([]byte(`{"speaker_labels":{"notanint":"Bob"}}`)))
+	badReq.Header.Set("Content-Type", "application/json")
+	badRec := httptest.NewRecorder()
+	handler.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Errorf("invalid speaker_id status = %d, want %d", badRec.Code, http.StatusBadRequest)
+	}
+}

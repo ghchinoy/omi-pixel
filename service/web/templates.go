@@ -189,6 +189,60 @@ const spaTemplate = `<!doctype html>
       padding-top: var(--lustrous-space-s, 8px);
       border-top: 1px solid var(--lustrous-color-outline-variant, #334155);
     }
+    .speakers-roster {
+      display: flex;
+      flex-direction: column;
+      gap: var(--lustrous-space-s, 8px);
+    }
+    .speaker-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--lustrous-space-s, 8px);
+      padding: var(--lustrous-space-s, 8px) var(--lustrous-space-m, 12px);
+      border-radius: var(--lustrous-radius-m, 10px);
+      background: var(--lustrous-color-surface-bright, #111827);
+      border: 1px solid var(--lustrous-color-outline-variant, #334155);
+    }
+    .speaker-row-left {
+      display: flex;
+      align-items: center;
+      gap: var(--lustrous-space-s, 8px);
+      flex-wrap: wrap;
+    }
+    .speaker-row-controls {
+      display: flex;
+      align-items: center;
+      gap: var(--lustrous-space-xs, 6px);
+      flex-wrap: wrap;
+    }
+    .speaker-name-input {
+      padding: 6px 10px;
+      border-radius: var(--lustrous-radius-s, 6px);
+      border: 1px solid var(--lustrous-color-outline-variant, #334155);
+      background: var(--lustrous-color-background, #0b0f17);
+      color: var(--lustrous-color-on-background, #e2e8f0);
+      font: inherit;
+      font-size: 0.88rem;
+      min-width: 150px;
+    }
+    .speaker-name-input:focus {
+      outline: 2px solid var(--lustrous-color-primary, #60a5fa);
+      outline-offset: 1px;
+    }
+    .turn-speaker-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      background: transparent;
+      border: 0;
+      padding: 0;
+      cursor: pointer;
+    }
+    .turn-speaker-btn:hover {
+      opacity: 0.85;
+    }
   </style>
 
   <!-- Firebase App & Auth SDKs (Compat) -->
@@ -597,6 +651,163 @@ const spaTemplate = `<!doctype html>
     }
 
     // 6. Session Detail View
+    let activeDetailSession = null;
+    let activeDetailSegments = [];
+
+    function buildSpeakerRosterStats(session, segs) {
+      const labels = (session && session.speaker_labels) ? session.speaker_labels : {};
+      const userId = (session && typeof session.user_speaker_id === "number") ? session.user_speaker_id : null;
+      const byId = new Map();
+      for (const seg of segs) {
+        const sid = typeof seg.speaker_id === "number" ? seg.speaker_id : 0;
+        const dur = Math.max(0, (seg.end || 0) - (seg.start || 0));
+        if (!byId.has(sid)) {
+          byId.set(sid, {
+            speakerId: sid,
+            displayName: seg.speaker || ("Speaker " + (sid + 1)),
+            customLabel: labels[String(sid)] || "",
+            turns: 0,
+            talkSeconds: 0,
+            isUser: userId !== null ? sid === userId : Boolean(seg.is_user),
+          });
+        }
+        const entry = byId.get(sid);
+        entry.turns += 1;
+        entry.talkSeconds += dur;
+      }
+      return Array.from(byId.values()).sort((a, b) => a.speakerId - b.speakerId);
+    }
+
+    function renderSpeakerRosterPanel(session, segs) {
+      const container = document.getElementById("speaker-roster-container");
+      if (!container) return;
+      const roster = buildSpeakerRosterStats(session, segs);
+      if (roster.length === 0) {
+        container.innerHTML = "";
+        return;
+      }
+
+      let rowsHtml = "";
+      for (const sp of roster) {
+        const tone = SPEAKER_TONES[Math.abs(sp.speakerId) % SPEAKER_TONES.length];
+        const talkLabel = sp.turns + " turn" + (sp.turns === 1 ? "" : "s") +
+          (sp.talkSeconds > 0 ? " · " + formatDurationShort(sp.talkSeconds) : "");
+        const defaultName = "Speaker " + (sp.speakerId + 1);
+        rowsHtml +=
+          '<div class="speaker-row" data-roster-speaker-id="' + sp.speakerId + '">' +
+          '<div class="speaker-row-left">' +
+          '<lustrous-badge tone="' + tone + '">' + escapeHtml(sp.displayName) + (sp.isUser ? ' (Me)' : '') + '</lustrous-badge>' +
+          '<lustrous-text variant="body-small" muted>' + escapeHtml(talkLabel) + '</lustrous-text>' +
+          '</div>' +
+          '<div class="speaker-row-controls">' +
+          '<input type="text" class="speaker-name-input" data-speaker-input="' + sp.speakerId + '" ' +
+          'value="' + escapeHtml(sp.customLabel) + '" placeholder="' + escapeHtml(defaultName) + '" ' +
+          'aria-label="Name for ' + escapeHtml(defaultName) + '" maxlength="80" />' +
+          '<lustrous-button class="speaker-save-btn" data-speaker-id="' + sp.speakerId + '" variant="outline" size="s">Save</lustrous-button>' +
+          '<lustrous-button class="speaker-me-btn" data-speaker-id="' + sp.speakerId + '" variant="' + (sp.isUser ? 'primary' : 'ghost') + '" size="s">' +
+          (sp.isUser ? 'Me ✓' : 'Me') +
+          '</lustrous-button>' +
+          '</div>' +
+          '</div>';
+      }
+
+      container.innerHTML =
+        '<lustrous-box background="surface-container" border border-radius="l" padding="l">' +
+        '<lustrous-flex direction="column" gap="s">' +
+        '<lustrous-flex align="center" justify="space-between" gap="s" wrap="wrap">' +
+        '<lustrous-text variant="title-small" heading="3">Speakers (' + roster.length + ')</lustrous-text>' +
+        '<lustrous-text variant="body-small" muted>Rename any speaker or mark yourself — clear a name to revert.</lustrous-text>' +
+        '</lustrous-flex>' +
+        '<div class="speakers-roster">' + rowsHtml + '</div>' +
+        '</lustrous-flex>' +
+        '</lustrous-box>';
+
+      container.querySelectorAll(".speaker-save-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const sid = Number(btn.getAttribute("data-speaker-id"));
+          const input = container.querySelector('.speaker-name-input[data-speaker-input="' + sid + '"]');
+          if (input) saveSpeakerLabel(session.id, sid, input.value);
+        });
+      });
+      container.querySelectorAll(".speaker-name-input").forEach((input) => {
+        input.addEventListener("keydown", (e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            const sid = Number(input.getAttribute("data-speaker-input"));
+            saveSpeakerLabel(session.id, sid, input.value);
+          }
+        });
+      });
+      container.querySelectorAll(".speaker-me-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const sid = Number(btn.getAttribute("data-speaker-id"));
+          const isCurrentlyMe = activeDetailSession && activeDetailSession.user_speaker_id === sid;
+          toggleUserSpeaker(session.id, sid, !isCurrentlyMe);
+        });
+      });
+    }
+
+    function applyUpdatedSpeakerDetail(detail) {
+      activeDetailSession = detail.Session || detail;
+      activeDetailSegments = detail.segments || [];
+      renderSpeakerRosterPanel(activeDetailSession, activeDetailSegments);
+
+      const turnsEl = document.getElementById("transcript-turns");
+      if (turnsEl) {
+        const cards = turnsEl.querySelectorAll(".turn-card");
+        cards.forEach((card, idx) => {
+          const seg = activeDetailSegments[idx];
+          if (!seg) return;
+          const badge = card.querySelector(".turn-speaker-badge");
+          if (badge) {
+            badge.textContent = seg.speaker + (seg.is_user ? " (Me)" : "");
+          }
+        });
+      }
+    }
+
+    async function saveSpeakerLabel(sessionId, speakerId, newName) {
+      try {
+        const labels = {};
+        labels[String(speakerId)] = (newName || "").trim();
+        const resp = await apiRequest("/api/sessions/" + sessionId + "/speakers", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ speaker_labels: labels }),
+        });
+        const detail = await resp.json();
+        applyUpdatedSpeakerDetail(detail);
+        showSnack(labels[String(speakerId)] ? "Speaker renamed to " + labels[String(speakerId)] : "Speaker name cleared", { variant: "positive" });
+      } catch (e) {
+        showSnack("Failed to update speaker: " + e.message, { variant: "error" });
+      }
+    }
+
+    async function toggleUserSpeaker(sessionId, speakerId, markAsMe) {
+      try {
+        const payload = markAsMe ? { user_speaker_id: speakerId } : { clear_user: true };
+        const resp = await apiRequest("/api/sessions/" + sessionId + "/speakers", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const detail = await resp.json();
+        applyUpdatedSpeakerDetail(detail);
+        showSnack(markAsMe ? "Marked speaker as Me" : "Cleared Me assignment", { variant: "positive" });
+      } catch (e) {
+        showSnack("Failed to update speaker: " + e.message, { variant: "error" });
+      }
+    }
+
+    function focusSpeakerEditor(speakerId) {
+      const input = document.querySelector('.speaker-name-input[data-speaker-input="' + speakerId + '"]');
+      if (input) {
+        input.scrollIntoView({ behavior: "smooth", block: "center" });
+        input.focus();
+        input.select();
+      }
+    }
+
     async function renderSessionDetail(sessionId, silent = false) {
       const main = document.getElementById("app-view");
       if (!silent) {
@@ -611,6 +822,8 @@ const spaTemplate = `<!doctype html>
         const detail = await apiFetch("/api/sessions/" + sessionId);
         const s = detail.Session || detail;
         const segs = detail.segments || [];
+        activeDetailSession = s;
+        activeDetailSegments = segs;
 
         const ts = s.started_at || s.created_at;
         const dateStr = ts ? new Date(ts).toLocaleString() : "-";
@@ -655,7 +868,9 @@ const spaTemplate = `<!doctype html>
               '<lustrous-pressable class="turn-card" data-start="' + seg.start + '" background="surface-bright" border border-radius="l" padding="l">' +
               '<lustrous-flex direction="column" gap="s">' +
               '<lustrous-flex align="center" justify="space-between" gap="m">' +
-              '<lustrous-badge tone="' + tone + '">' + escapeHtml(seg.speaker) + '</lustrous-badge>' +
+              '<button type="button" class="turn-speaker-btn" data-speaker-id="' + (seg.speaker_id || 0) + '" title="Click to rename speaker">' +
+              '<lustrous-badge class="turn-speaker-badge" tone="' + tone + '">' + escapeHtml(seg.speaker) + (seg.is_user ? ' (Me)' : '') + '</lustrous-badge>' +
+              '</button>' +
               '<span class="meta-item"><lustrous-icon name="playArrow" size="xs"></lustrous-icon>' + seg.start.toFixed(1) + 's – ' + seg.end.toFixed(1) + 's</span>' +
               '</lustrous-flex>' +
               '<lustrous-text variant="body-large">' + escapeHtml(seg.text) + '</lustrous-text>' +
@@ -723,6 +938,8 @@ const spaTemplate = `<!doctype html>
 
           summaryHtml +
 
+          '<div id="speaker-roster-container"></div>' +
+
           '<lustrous-flex align="center" justify="space-between" gap="m" wrap="wrap">' +
           '<lustrous-text variant="title-large" heading="3">' +
           (hasSmartTranscript ? "Transcript" : "Diarized Transcript (" + segs.length + " turns)") +
@@ -757,9 +974,10 @@ const spaTemplate = `<!doctype html>
         }
 
         // Wire event listeners (zero inline onclick)
+        renderSpeakerRosterPanel(activeDetailSession, activeDetailSegments);
         document.getElementById("back-sessions-btn")?.addEventListener("click", () => navigate("/"));
         document.getElementById("copy-transcript-btn")?.addEventListener("click", () => {
-          copyTranscriptToClipboard(s, segs);
+          copyTranscriptToClipboard(activeDetailSession || s, activeDetailSegments || segs);
         });
         document.getElementById("retry-diarize-banner")?.addEventListener("lustrous-action", (e) => {
           if (e.detail?.action === "primary") {
@@ -770,6 +988,13 @@ const spaTemplate = `<!doctype html>
           if (e.detail?.action === "primary") {
             await deleteSession(sessionId);
           }
+        });
+        main.querySelectorAll(".turn-speaker-btn").forEach((btn) => {
+          btn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            const sid = Number(btn.getAttribute("data-speaker-id") || "0");
+            focusSpeakerEditor(sid);
+          });
         });
         main.querySelectorAll(".turn-card").forEach((card) => {
           card.addEventListener("click", () => {
