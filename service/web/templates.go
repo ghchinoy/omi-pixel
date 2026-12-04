@@ -193,6 +193,28 @@ const spaTemplate = `<!doctype html>
       display: flex;
       flex-direction: column;
       gap: var(--lustrous-space-s, 8px);
+      margin-top: var(--lustrous-space-s, 8px);
+    }
+    .speaker-roster-details > summary {
+      list-style: none;
+      cursor: pointer;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--lustrous-space-s, 8px);
+    }
+    .speaker-roster-details > summary::-webkit-details-marker {
+      display: none;
+    }
+    .speaker-roster-chevron {
+      display: inline-block;
+      transition: transform 0.15s ease;
+      font-size: 0.78rem;
+      color: var(--lustrous-color-on-surface-variant, #94a3b8);
+    }
+    .speaker-roster-details[open] .speaker-roster-chevron {
+      transform: rotate(90deg);
     }
     .speaker-row {
       display: flex;
@@ -678,7 +700,7 @@ const spaTemplate = `<!doctype html>
       return Array.from(byId.values()).sort((a, b) => a.speakerId - b.speakerId);
     }
 
-    function renderSpeakerRosterPanel(session, segs) {
+    function renderSpeakerRosterPanel(session, segs, preserveOpenState = false) {
       const container = document.getElementById("speaker-roster-container");
       if (!container) return;
       const roster = buildSpeakerRosterStats(session, segs);
@@ -686,6 +708,12 @@ const spaTemplate = `<!doctype html>
         container.innerHTML = "";
         return;
       }
+
+      const unlabeledCount = roster.filter((sp) => !sp.customLabel).length;
+      const existingDetails = document.getElementById("speaker-roster-details");
+      const shouldBeOpen = preserveOpenState && existingDetails
+        ? existingDetails.open
+        : unlabeledCount > 0;
 
       let rowsHtml = "";
       for (const sp of roster) {
@@ -711,15 +739,25 @@ const spaTemplate = `<!doctype html>
           '</div>';
       }
 
+      const summarySubtitle = unlabeledCount > 0
+        ? unlabeledCount + " unlabeled — click to rename or collapse"
+        : "All labeled — click to edit";
+
       container.innerHTML =
         '<lustrous-box background="surface-container" border border-radius="l" padding="l">' +
-        '<lustrous-flex direction="column" gap="s">' +
-        '<lustrous-flex align="center" justify="space-between" gap="s" wrap="wrap">' +
+        '<details id="speaker-roster-details" class="speaker-roster-details"' + (shouldBeOpen ? ' open' : '') + '>' +
+        '<summary>' +
+        '<lustrous-flex align="center" gap="s">' +
+        '<span class="speaker-roster-chevron" aria-hidden="true">▶</span>' +
         '<lustrous-text variant="title-small" heading="3">Speakers (' + roster.length + ')</lustrous-text>' +
-        '<lustrous-text variant="body-small" muted>Rename any speaker or mark yourself — clear a name to revert.</lustrous-text>' +
+        (unlabeledCount === 0
+          ? '<lustrous-badge tone="success">All labeled</lustrous-badge>'
+          : '<lustrous-badge tone="warning">' + unlabeledCount + ' unlabeled</lustrous-badge>') +
         '</lustrous-flex>' +
+        '<lustrous-text variant="body-small" muted>' + escapeHtml(summarySubtitle) + '</lustrous-text>' +
+        '</summary>' +
         '<div class="speakers-roster">' + rowsHtml + '</div>' +
-        '</lustrous-flex>' +
+        '</details>' +
         '</lustrous-box>';
 
       container.querySelectorAll(".speaker-save-btn").forEach((btn) => {
@@ -750,7 +788,7 @@ const spaTemplate = `<!doctype html>
     function applyUpdatedSpeakerDetail(detail) {
       activeDetailSession = detail.Session || detail;
       activeDetailSegments = detail.segments || [];
-      renderSpeakerRosterPanel(activeDetailSession, activeDetailSegments);
+      renderSpeakerRosterPanel(activeDetailSession, activeDetailSegments, true);
 
       const turnsEl = document.getElementById("transcript-turns");
       if (turnsEl) {
@@ -800,6 +838,8 @@ const spaTemplate = `<!doctype html>
     }
 
     function focusSpeakerEditor(speakerId) {
+      const details = document.getElementById("speaker-roster-details");
+      if (details) details.open = true;
       const input = document.querySelector('.speaker-name-input[data-speaker-input="' + speakerId + '"]');
       if (input) {
         input.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -1155,18 +1195,22 @@ const spaTemplate = `<!doctype html>
           const startB = Date.parse(b.started_at || b.created_at || "");
           if (!Number.isFinite(startA) || !Number.isFinite(startB)) continue;
 
-          const endA = a.finished_at
-            ? Date.parse(a.finished_at)
-            : startA + Math.max(0, a.duration_seconds || 0) * 1000;
-          const endB = b.finished_at
-            ? Date.parse(b.finished_at)
-            : startB + Math.max(0, b.duration_seconds || 0) * 1000;
+          // Use actual audio duration rather than finished_at (which reflects server
+          // diarization/upload completion time and can lag behind recording end on retries).
+          const durAMs = Math.max(0, a.duration_seconds || 0) * 1000;
+          const durBMs = Math.max(0, b.duration_seconds || 0) * 1000;
+          if (durAMs <= 0 || durBMs <= 0) continue;
 
-          const overlaps =
-            (endA > startA && endB > startB && startA < endB && startB < endA) ||
-            Math.abs(startA - startB) <= 90 * 1000;
+          const endA = startA + durAMs;
+          const endB = startB + durBMs;
+          const overlapMs = Math.min(endA, endB) - Math.max(startA, startB);
+          const minDurMs = Math.min(durAMs, durBMs);
 
-          if (overlaps) {
+          const significantOverlap =
+            (overlapMs >= 5000 && overlapMs >= minDurMs * 0.5) ||
+            Math.abs(startA - startB) <= 15 * 1000;
+
+          if (significantOverlap) {
             pairs.push({ a, b, reason: "Overlapping recording window", tone: "cobalt" });
           }
         }
@@ -1225,22 +1269,30 @@ const spaTemplate = `<!doctype html>
       });
     }
 
-    async function loadModalAudioPlayer(playerId, sessionId) {
+    async function loadModalAudioPlayer(playerId, statusId, sessionId) {
       const player = document.getElementById(playerId);
+      const statusEl = document.getElementById(statusId);
       if (!player) return;
       try {
+        if (statusEl) statusEl.textContent = "Loading audio…";
         const headers = {};
-        if (!AUTH_DISABLED && currentUser) {
-          const token = await currentUser.getIdToken();
-          headers["Authorization"] = "Bearer " + token;
+        if (currentIdToken) {
+          headers["Authorization"] = "Bearer " + currentIdToken;
         }
         const resp = await fetch("/api/sessions/" + sessionId + "/audio", { headers });
-        if (!resp.ok) return;
+        if (!resp.ok) {
+          if (statusEl) statusEl.textContent = "Audio unavailable (HTTP " + resp.status + ")";
+          return;
+        }
         const blob = await resp.blob();
         const url = URL.createObjectURL(blob);
         activeDupBlobUrls.push(url);
         player.src = url;
-      } catch (_) {}
+        if (statusEl) statusEl.textContent = "Audio ready (" + (blob.size / (1024 * 1024)).toFixed(2) + " MB)";
+      } catch (e) {
+        console.error("Failed to load duplicate modal audio", e);
+        if (statusEl) statusEl.textContent = "Audio load error";
+      }
     }
 
     function transcriptPreviewText(detail) {
@@ -1290,7 +1342,7 @@ const spaTemplate = `<!doctype html>
       const diffSec = Math.round(Math.abs(durA - durB));
       const sameHash = Boolean(a.audio_sha256 && b.audio_sha256 && a.audio_sha256 === b.audio_sha256);
 
-      function renderCol(item, otherDur, label, playerId) {
+      function renderCol(item, otherDur, label, playerId, statusId) {
         const segCount = Array.isArray(item.segments) ? item.segments.length : 0;
         const isLonger = diffSec > 0 && (item.duration_seconds || 0) > otherDur;
         const ts = item.started_at || item.created_at;
@@ -1311,7 +1363,9 @@ const spaTemplate = `<!doctype html>
           '<span class="meta-item">Segments: <strong>' + segCount + '</strong></span>' +
           '</div>' +
           '<lustrous-text variant="body-small" muted>Started: ' + escapeHtml(timeStr) + ' · Mode: ' + escapeHtml(item.transcription_mode || "verbatim") + '</lustrous-text>' +
-          (item.has_audio ? '<audio id="' + playerId + '" controls preload="none"></audio>' : '<lustrous-text variant="body-small" muted>No audio file</lustrous-text>') +
+          (item.has_audio
+            ? '<audio id="' + playerId + '" controls preload="metadata"></audio><lustrous-text id="' + statusId + '" variant="body-small" muted>Loading audio…</lustrous-text>'
+            : '<lustrous-text variant="body-small" muted>No audio file</lustrous-text>') +
           '<pre class="dup-snippet">' + escapeHtml(transcriptPreviewText(item)) + '</pre>' +
           '</div>'
         );
@@ -1332,8 +1386,8 @@ const spaTemplate = `<!doctype html>
         '<lustrous-button id="dup-close-btn" variant="ghost" size="s">Close</lustrous-button>' +
         '</lustrous-flex>' +
         '<div class="dup-grid">' +
-        renderCol(a, durB, "Recording A", "dup-audio-a") +
-        renderCol(b, durA, "Recording B", "dup-audio-b") +
+        renderCol(a, durB, "Recording A", "dup-audio-a", "dup-audio-status-a") +
+        renderCol(b, durA, "Recording B", "dup-audio-b", "dup-audio-status-b") +
         '</div>' +
         '<div class="dup-actions">' +
         '<lustrous-button id="dup-keep-both-btn" variant="outline" size="s">Keep Both</lustrous-button>' +
@@ -1342,8 +1396,8 @@ const spaTemplate = `<!doctype html>
         '</div>' +
         '</div>';
 
-      if (a.has_audio) loadModalAudioPlayer("dup-audio-a", a.id);
-      if (b.has_audio) loadModalAudioPlayer("dup-audio-b", b.id);
+      if (a.has_audio) loadModalAudioPlayer("dup-audio-a", "dup-audio-status-a", a.id);
+      if (b.has_audio) loadModalAudioPlayer("dup-audio-b", "dup-audio-status-b", b.id);
 
       document.getElementById("dup-close-btn")?.addEventListener("click", () => dialog.close());
       document.getElementById("dup-keep-a-btn")?.addEventListener("click", () =>
