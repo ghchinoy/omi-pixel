@@ -859,3 +859,48 @@ func TestGeminiTranscribe1EndpointsAndInteractionsParser(t *testing.T) {
 		t.Errorf("plain transcript = %q, missing expected turns", plain)
 	}
 }
+
+func TestSpeakerRosterAccessibilityMarkup(t *testing.T) {
+	ctx := t.Context()
+	store := NewMemoryStore()
+	auth, err := NewAuthenticator(ctx, "test-proj", store, true)
+	if err != nil {
+		t.Fatalf("NewAuthenticator failed: %v", err)
+	}
+	spaTmpl, err := web.ParseTemplates()
+	if err != nil {
+		t.Fatalf("ParseTemplates failed: %v", err)
+	}
+
+	server := NewServer(store, &NoopAudioStore{}, nil, nil, auth, spaTmpl, web.DefaultWebConfig)
+	handler := server.Routes()
+
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / status = %d, want %d", rec.Code, http.StatusOK)
+	}
+
+	body := rec.Body.String()
+	for _, want := range []string{
+		`class="speaker-save-btn"`,
+		`aria-label="Save name for ' + escapeHtml(sp.displayName) + '"`,
+		`<button type="button" class="speaker-me-btn"`,
+		`aria-pressed="' + (sp.isUser ? 'true' : 'false') + '"`,
+		`aria-label="Me for ' + escapeHtml(sp.displayName) + '"`,
+		`<span aria-hidden="true"> ✓</span>`,
+		`.speaker-me-btn[aria-pressed="true"]`,
+		`'.speaker-me-btn[data-speaker-id="' + speakerId + '"]'`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("GET / SPA template missing speaker roster accessibility marker %q", want)
+		}
+	}
+
+	if strings.Contains(body, `<lustrous-button class="speaker-me-btn"`) {
+		t.Errorf("GET / SPA template still renders .speaker-me-btn as <lustrous-button>, want native <button>")
+	}
+}
+
