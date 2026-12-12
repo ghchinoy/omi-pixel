@@ -874,9 +874,9 @@ func TestSessionOwnershipIsolationAcrossUsers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("web.ParseTemplates() error = %v", err)
 	}
-	// Pass auth=nil so we can inject distinct authenticated callers per request via ContextWithCaller.
+	// Route through protectedRoutes() directly so we can inject distinct authenticated callers per request via ContextWithCaller.
 	server := NewServer(store, audioStore, nil, liveProxy, nil, spaTmpl, web.DefaultWebConfig)
-	handler := server.Routes()
+	handler := server.protectedRoutes()
 
 	asCaller := func(req *http.Request, uid, email, role string) *http.Request {
 		return req.WithContext(ContextWithCaller(req.Context(), uid, email, role))
@@ -1059,7 +1059,7 @@ func TestLegacySessionRestrictedToAdminsAndLiveOrphanOwnership(t *testing.T) {
 		t.Fatalf("web.ParseTemplates() error = %v", err)
 	}
 	server := NewServer(store, audioStore, nil, liveProxy, nil, spaTmpl, web.DefaultWebConfig)
-	handler := server.Routes()
+	handler := server.protectedRoutes()
 
 	// Seed a legacy session with empty OwnerUID
 	if err := store.SaveSession(ctx, &Session{
@@ -1223,7 +1223,7 @@ func TestSessionTranscriptSharing(t *testing.T) {
 		t.Fatalf("web.ParseTemplates() error = %v", err)
 	}
 	server := NewServer(store, audioStore, nil, liveProxy, nil, spaTmpl, web.DefaultWebConfig)
-	handler := server.Routes()
+	handler := server.protectedRoutes()
 
 	asCaller := func(req *http.Request, uid, email, role string) *http.Request {
 		return req.WithContext(ContextWithCaller(req.Context(), uid, email, role))

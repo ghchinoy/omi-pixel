@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -353,38 +354,48 @@ func (g *GeminiClient) DiarizeAudio(ctx context.Context, audioWavBytes []byte, g
 		synthesisSource = fmt.Sprintf("Cleaned Smart Transcript (final self-corrected wording):\n%s\n\nSpeaker-Labeled Transcript:\n%s", smartTranscript, transcriptBody)
 	}
 
-	// 1. Generate Title with gemini-3.5-flash-lite
+	// 1 & 2. Generate Title (gemini-3.5-flash-lite) and optional Summary (default: gemini-4-hydrogen) concurrently
 	title := ""
+	summary := ""
+	effectiveSummaryModel := ResolveSummaryModel(summaryModelOverride, g.summaryModel)
+
+	var synthWg sync.WaitGroup
 	if synthesisSource != "" && g.titleModel != "" {
-		titlePrompt := fmt.Sprintf("Read this conversation transcript and return ONLY a concise 3 to 6 word title summarizing the topic. No quotes, no intro.\n\n%s", synthesisSource)
-		t, err := g.generateText(ctx, g.titleModel, titlePrompt, "")
-		if err != nil || t == "" {
-			log.Printf("[GeminiClient] Title generation with %s failed: %v", g.titleModel, err)
-		}
-		if err == nil && t != "" {
+		synthWg.Add(1)
+		go func() {
+			defer synthWg.Done()
+			titlePrompt := fmt.Sprintf("Read this conversation transcript and return ONLY a concise 3 to 6 word title summarizing the topic. No quotes, no intro.\n\n%s", synthesisSource)
+			t, err := g.generateText(ctx, g.titleModel, titlePrompt, "")
+			if err != nil || t == "" {
+				log.Printf("[GeminiClient] Title generation with %s failed: %v", g.titleModel, err)
+				return
+			}
 			title = strings.Trim(t, `"'`)
-		}
+		}()
 	}
+
+	if generateSummary && synthesisSource != "" && effectiveSummaryModel != "" {
+		synthWg.Add(1)
+		go func() {
+			defer synthWg.Done()
+			summaryPrompt := fmt.Sprintf("Provide a clear, concise 2 to 4 sentence summary of the key discussion points and takeaways from this conversation transcript. Plain text only, no markdown formatting or backticks.\n\n%s", synthesisSource)
+			s, err := g.generateText(ctx, effectiveSummaryModel, summaryPrompt, "LOW")
+			if err != nil || s == "" {
+				log.Printf("[GeminiClient] Summary generation with %s failed: %v", effectiveSummaryModel, err)
+				return
+			}
+			summary = s
+		}()
+	}
+
+	synthWg.Wait()
+
 	if title == "" {
 		fallbackSource := fullTranscript.String()
 		if smartTranscript != "" {
 			fallbackSource = smartTranscript
 		}
 		title = deriveTitleFromTranscript(fallbackSource)
-	}
-
-	// 2. Generate Summary with configured summary model (default: gemini-4-hydrogen) if requested
-	summary := ""
-	effectiveSummaryModel := ResolveSummaryModel(summaryModelOverride, g.summaryModel)
-	if generateSummary && synthesisSource != "" && effectiveSummaryModel != "" {
-		summaryPrompt := fmt.Sprintf("Provide a clear, concise 2 to 4 sentence summary of the key discussion points and takeaways from this conversation transcript. Plain text only, no markdown formatting or backticks.\n\n%s", synthesisSource)
-		s, err := g.generateText(ctx, effectiveSummaryModel, summaryPrompt, "LOW")
-		if err != nil || s == "" {
-			log.Printf("[GeminiClient] Summary generation with %s failed: %v", effectiveSummaryModel, err)
-		}
-		if err == nil && s != "" {
-			summary = s
-		}
 	}
 
 	return &DiarizedResult{

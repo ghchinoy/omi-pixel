@@ -7,11 +7,64 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"omi-pixel-service/web"
 )
+
+func initStoreAndAuth(
+	ctx context.Context,
+	projectID string,
+	database string,
+	authDisabled bool,
+	newFirestore func(context.Context, string, string) (Store, error),
+	newAuth func(context.Context, string, Store, bool) (*Authenticator, error),
+) (Store, *Authenticator, error) {
+	trimmedProjectID := strings.TrimSpace(projectID)
+
+	var store Store
+	if !authDisabled {
+		if trimmedProjectID == "" {
+			return nil, nil, fmt.Errorf("GOOGLE_CLOUD_PROJECT must be set when AUTH_DISABLED is false")
+		}
+		fsStore, err := newFirestore(ctx, trimmedProjectID, database)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to initialize Firestore store: %w", err)
+		}
+		if fsStore == nil {
+			return nil, nil, fmt.Errorf("failed to initialize Firestore store: nil store returned")
+		}
+		log.Printf("Initialized Google Cloud Firestore store for project %q", trimmedProjectID)
+		store = fsStore
+	} else {
+		store = NewMemoryStore()
+		if trimmedProjectID == "" {
+			log.Println("GOOGLE_CLOUD_PROJECT not set. Using in-memory store (AUTH_DISABLED=true).")
+		} else if fsStore, err := newFirestore(ctx, trimmedProjectID, database); err != nil || fsStore == nil {
+			log.Printf("Warning: Failed to initialize Firestore (%v). Falling back to in-memory store (AUTH_DISABLED=true).", err)
+		} else {
+			log.Printf("Initialized Google Cloud Firestore store for project %q", trimmedProjectID)
+			store = fsStore
+		}
+	}
+
+	authenticator, err := newAuth(ctx, trimmedProjectID, store, authDisabled)
+	if err != nil {
+		_ = store.Close()
+		return nil, nil, fmt.Errorf("failed to initialize Firebase Auth: %w", err)
+	}
+	if authenticator == nil {
+		_ = store.Close()
+		return nil, nil, fmt.Errorf("failed to initialize Firebase Auth: nil authenticator returned")
+	}
+	if !authDisabled {
+		log.Printf("Firebase Authentication initialized (Project: %s, Allowlist Collection: authorized_users)", trimmedProjectID)
+	}
+
+	return store, authenticator, nil
+}
 
 func main() {
 	port := os.Getenv("PORT")
@@ -54,14 +107,24 @@ func main() {
 
 	ctx := context.Background()
 
-	var store Store = NewMemoryStore()
-	if projectID == "" {
-		log.Println("GOOGLE_CLOUD_PROJECT not set. Using in-memory store.")
-	} else if fsStore, err := NewFirestoreStore(ctx, projectID, database); err != nil {
-		log.Printf("Warning: Failed to initialize Firestore (%v). Falling back to in-memory store.", err)
-	} else {
-		log.Printf("Initialized Google Cloud Firestore store for project %q", projectID)
-		store = fsStore
+	authDisabled := os.Getenv("AUTH_DISABLED") == "true" || os.Getenv("AUTH_DISABLED") == "1"
+
+	store, authenticator, err := initStoreAndAuth(
+		ctx,
+		projectID,
+		database,
+		authDisabled,
+		func(ctx context.Context, proj, db string) (Store, error) {
+			fsStore, err := NewFirestoreStore(ctx, proj, db)
+			if err != nil {
+				return nil, err
+			}
+			return fsStore, nil
+		},
+		NewAuthenticator,
+	)
+	if err != nil {
+		log.Fatalf("Fatal startup error: %v", err)
 	}
 	defer func() {
 		if err := store.Close(); err != nil {
@@ -82,15 +145,6 @@ func main() {
 				log.Printf("Warning: Failed to close audio store: %v", err)
 			}
 		}()
-	}
-
-	authDisabled := os.Getenv("AUTH_DISABLED") == "true" || os.Getenv("AUTH_DISABLED") == "1"
-	authenticator, err := NewAuthenticator(ctx, projectID, store, authDisabled)
-	if err != nil {
-		log.Printf("Warning: Failed to initialize Firebase Auth (%v). Running with AUTH_DISABLED=true fallback.", err)
-		authenticator, _ = NewAuthenticator(ctx, projectID, store, true)
-	} else if !authDisabled {
-		log.Printf("Firebase Authentication initialized (Project: %s, Allowlist Collection: authorized_users)", projectID)
 	}
 
 	vertexAuth, err := NewVertexAuth(ctx)

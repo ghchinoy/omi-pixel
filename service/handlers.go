@@ -62,16 +62,7 @@ func NewServer(store Store, audioStore AudioStore, gemini *GeminiClient, livePro
 	}
 }
 
-func (s *Server) Routes() http.Handler {
-	mux := http.NewServeMux()
-
-	// 1. Public Endpoints (SPA Shell, Client Config & Liveness)
-	mux.HandleFunc("GET /{$}", s.handleWebSPA)
-	mux.HandleFunc("GET /sessions/{id}", s.handleWebSPA)
-	mux.HandleFunc("GET /api/health", s.handleHealth)
-	mux.HandleFunc("GET /api/client-config", s.handleClientConfig)
-
-	// 2. Protected API Endpoints (wrapped with Firebase Auth + Allowlist Middleware)
+func (s *Server) protectedRoutes() http.Handler {
 	apiMux := http.NewServeMux()
 	apiMux.HandleFunc("POST /api/sessions", s.handleCreateSession)
 	apiMux.HandleFunc("GET /api/sessions", s.handleListSessions)
@@ -85,10 +76,30 @@ func (s *Server) Routes() http.Handler {
 	apiMux.HandleFunc("PATCH /api/sessions/{id}/speakers", s.handleUpdateSpeakers)
 	apiMux.HandleFunc("PATCH /api/sessions/{id}/sharing", s.handleUpdateSharing)
 	apiMux.HandleFunc("GET /api/live", s.handleLiveWS)
+	return apiMux
+}
 
-	var protectedAPI http.Handler = apiMux
+func (s *Server) Routes() http.Handler {
+	mux := http.NewServeMux()
+
+	// 1. Public Endpoints (SPA Shell, Client Config & Liveness)
+	mux.HandleFunc("GET /{$}", s.handleWebSPA)
+	mux.HandleFunc("GET /sessions/{id}", s.handleWebSPA)
+	mux.HandleFunc("GET /api/health", s.handleHealth)
+	mux.HandleFunc("GET /api/client-config", s.handleClientConfig)
+
+	// 2. Protected API Endpoints (wrapped with Firebase Auth + Allowlist Middleware)
+	apiMux := s.protectedRoutes()
+
+	var protectedAPI http.Handler
 	if s.auth != nil {
 		protectedAPI = s.auth.Middleware(apiMux)
+	} else {
+		protectedAPI = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			respondJSON(w, http.StatusInternalServerError, map[string]string{
+				"error": "Authentication middleware is not configured",
+			})
+		})
 	}
 
 	// Mount protected API routes on main mux
@@ -421,7 +432,6 @@ func (s *Server) handleUploadAudio(w http.ResponseWriter, r *http.Request) {
 	session.Status = StatusProcessing
 	session.AudioSHA256 = audioHash
 	session.AudioBytes = int64(len(audioBytes))
-	_ = s.store.SaveSession(ctx, session)
 
 	// 3. Check query params for summary preference, summary model, and transcription mode
 	generateSummary := true
@@ -525,13 +535,22 @@ func (s *Server) runDiarizationAndPersist(
 		session.DurationSeconds = lastSeg.End
 	}
 
-	if err := s.store.SaveSession(ctx, session); err != nil {
-		log.Printf("Failed to update session %s: %v", session.ID, err)
-	}
-
-	if err := s.store.SaveSegments(ctx, session.ID, diarized.Segments); err != nil {
-		log.Printf("Failed to save segments for session %s: %v", session.ID, err)
-	}
+	sessionID := session.ID
+	var persistWg sync.WaitGroup
+	persistWg.Add(2)
+	go func() {
+		defer persistWg.Done()
+		if err := s.store.SaveSession(ctx, session); err != nil {
+			log.Printf("Failed to update session %s: %v", sessionID, err)
+		}
+	}()
+	go func() {
+		defer persistWg.Done()
+		if err := s.store.SaveSegments(ctx, sessionID, diarized.Segments); err != nil {
+			log.Printf("Failed to save segments for session %s: %v", sessionID, err)
+		}
+	}()
+	persistWg.Wait()
 
 	return &SessionDetail{
 		Session:  *session,
