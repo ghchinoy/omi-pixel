@@ -295,7 +295,7 @@ class _LiveScreenState extends State<LiveScreen> with SingleTickerProviderStateM
                             ),
                             const SizedBox(width: 8),
                             Text(
-                              'Gemini 3.5 Transcribe Live',
+                              'Gemini Transcribe Live 1',
                               style: theme.textTheme.bodySmall?.copyWith(
                                 color: theme.colorScheme.onSurfaceVariant,
                                 fontWeight: FontWeight.w500,

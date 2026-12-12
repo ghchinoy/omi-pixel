@@ -382,7 +382,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
                 const SizedBox(height: 6),
                 Text(
-                  'Choose how Gemini 3.5 Transcribe Live formats real-time speech.',
+                  'Choose how Gemini Transcribe Live 1 formats real-time speech.',
                   style: theme.textTheme.bodySmall?.copyWith(
                     color: theme.colorScheme.onSurfaceVariant,
                   ),

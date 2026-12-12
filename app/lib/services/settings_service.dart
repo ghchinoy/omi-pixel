@@ -59,10 +59,10 @@ class SettingsService {
     _prefs?.setString(_keyCloudRunUrl, url);
   }
 
-  String get liveModel => _prefs?.getString(_keyLiveModel) ?? 'gemini-3.5-transcribe-live';
+  String get liveModel => _prefs?.getString(_keyLiveModel) ?? 'gemini-transcribe-live-1';
   set liveModel(String value) => _prefs?.setString(_keyLiveModel, value.trim());
 
-  String get batchModel => _prefs?.getString(_keyBatchModel) ?? 'gemini-3.5-transcribe';
+  String get batchModel => _prefs?.getString(_keyBatchModel) ?? 'gemini-transcribe-1';
   set batchModel(String value) => _prefs?.setString(_keyBatchModel, value.trim());
 
   String get summaryModel {

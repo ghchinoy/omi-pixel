@@ -439,7 +439,7 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
                                 ),
                                 const SizedBox(height: 2),
                                 Text(
-                                  'Gemini 3.5 Transcribe is separating speakers and summarizing. This view updates automatically.',
+                                  'Gemini Transcribe 1 is separating speakers and summarizing. This view updates automatically.',
                                   style: theme.textTheme.bodySmall?.copyWith(
                                     color: theme.colorScheme.onSurfaceVariant,
                                   ),

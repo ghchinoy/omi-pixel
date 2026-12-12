@@ -388,13 +388,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
           const ListTile(
             leading: Icon(Icons.stream),
             title: Text('Live Streaming Model'),
-            subtitle: Text('gemini-3.5-transcribe-live (Global)'),
+            subtitle: Text('gemini-transcribe-live-1 (US)'),
             dense: true,
           ),
           const ListTile(
             leading: Icon(Icons.people),
             title: Text('Batch Diarization Model'),
-            subtitle: Text('gemini-3.5-transcribe (Global)'),
+            subtitle: Text('gemini-transcribe-1 (US)'),
             dense: true,
           ),
           const ListTile(
