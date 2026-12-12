@@ -25,9 +25,9 @@ const spaTemplate = `<!doctype html>
   <title>Omi-Pixel Review</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🎙️</text></svg>" />
 
-  <!-- Lustrous Design System (@ghchinoy/lustrous-lit@0.2.0) -->
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@ghchinoy/lustrous-lit@0.2.0/fonts/lustrous-fonts.css" />
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@ghchinoy/lustrous-lit@0.2.0/dist/lustrous-theme.css" />
+  <!-- Lustrous Design System (@ghchinoy/lustrous-lit@0.3.0) -->
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@ghchinoy/lustrous-lit@0.3.0/fonts/lustrous-fonts.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@ghchinoy/lustrous-lit@0.3.0/dist/lustrous-theme.css" />
 
   <style>
     * { box-sizing: border-box; }
@@ -301,13 +301,23 @@ const spaTemplate = `<!doctype html>
   </div>
 
   <dialog id="dup-compare-dialog" class="dup-dialog" aria-labelledby="dup-dialog-title"></dialog>
+  <lustrous-live-region id="app-live-region"></lustrous-live-region>
 
   <script type="module">
     import {
       readLustrousThemePreference,
       setLustrousTheme,
       showSnack,
-    } from "https://esm.sh/@ghchinoy/lustrous-lit@0.2.0";
+    } from "https://esm.sh/@ghchinoy/lustrous-lit@0.3.0";
+
+    let liveRegionCounter = 0;
+    function announceStatus(message) {
+      const region = document.getElementById("app-live-region");
+      if (!region || !message) return;
+      liveRegionCounter += 1;
+      region.setAttribute("announcement-key", String(liveRegionCounter));
+      region.setAttribute("message", message);
+    }
 
     // 1. Theme Initialization (Light / System / Dark)
     const THEME_STORAGE_KEY = "omi-pixel-theme";
@@ -644,9 +654,9 @@ const spaTemplate = `<!doctype html>
             '<lustrous-flex align="center" justify="space-between" gap="m">' +
             '<lustrous-text variant="title-medium" max-lines="1">' + escapeHtml(s.title || "Untitled Conversation") + '</lustrous-text>' +
             '<lustrous-flex align="center" gap="xs">' +
-            (dupSessionIds.has(s.id) ? '<lustrous-badge tone="warning">DUPLICATE</lustrous-badge>' : "") +
-            (isSmart ? '<lustrous-badge tone="cobalt">SMART</lustrous-badge>' : "") +
-            '<lustrous-badge tone="' + tone + '">' + escapeHtml((s.status || "unknown").toUpperCase()) + '</lustrous-badge>' +
+            (dupSessionIds.has(s.id) ? '<lustrous-badge size="compact" tone="warning">DUPLICATE</lustrous-badge>' : "") +
+            (isSmart ? '<lustrous-badge size="compact" tone="cobalt">SMART</lustrous-badge>' : "") +
+            '<lustrous-badge size="compact" tone="' + tone + '">' + escapeHtml((s.status || "unknown").toUpperCase()) + '</lustrous-badge>' +
             '</lustrous-flex>' +
             '</lustrous-flex>' +
             (s.summary
@@ -796,6 +806,7 @@ const spaTemplate = `<!doctype html>
         cards.forEach((card, idx) => {
           const seg = activeDetailSegments[idx];
           if (!seg) return;
+          card.setAttribute("background", seg.is_user ? "user-bubble" : "surface-bright");
           const badge = card.querySelector(".turn-speaker-badge");
           if (badge) {
             badge.textContent = seg.speaker + (seg.is_user ? " (Me)" : "");
@@ -815,7 +826,9 @@ const spaTemplate = `<!doctype html>
         });
         const detail = await resp.json();
         applyUpdatedSpeakerDetail(detail);
-        showSnack(labels[String(speakerId)] ? "Speaker renamed to " + labels[String(speakerId)] : "Speaker name cleared", { variant: "positive" });
+        const msg = labels[String(speakerId)] ? "Speaker renamed to " + labels[String(speakerId)] : "Speaker name cleared";
+        showSnack(msg, { variant: "positive" });
+        announceStatus(msg);
       } catch (e) {
         showSnack("Failed to update speaker: " + e.message, { variant: "error" });
       }
@@ -831,7 +844,9 @@ const spaTemplate = `<!doctype html>
         });
         const detail = await resp.json();
         applyUpdatedSpeakerDetail(detail);
-        showSnack(markAsMe ? "Marked speaker as Me" : "Cleared Me assignment", { variant: "positive" });
+        const msg = markAsMe ? "Marked speaker as Me" : "Cleared Me assignment";
+        showSnack(msg, { variant: "positive" });
+        announceStatus(msg);
       } catch (e) {
         showSnack("Failed to update speaker: " + e.message, { variant: "error" });
       }
@@ -877,7 +892,7 @@ const spaTemplate = `<!doctype html>
             '<lustrous-banner variant="warning" heading="Diarizing in Background…">' +
             '<lustrous-flex align="center" gap="m">' +
             '<lustrous-spinner size="s"></lustrous-spinner>' +
-            '<lustrous-text variant="body-medium">Gemini Transcribe 1 is separating speakers and generating a summary. This page refreshes automatically.</lustrous-text>' +
+            '<lustrous-text variant="body-medium" shimmer>Gemini Transcribe 1 is separating speakers and generating a summary. This page refreshes automatically.</lustrous-text>' +
             '</lustrous-flex>' +
             '</lustrous-banner>';
         } else if (s.status === "failed" && s.has_audio) {
@@ -904,8 +919,9 @@ const spaTemplate = `<!doctype html>
         } else {
           for (const seg of segs) {
             const tone = SPEAKER_TONES[Math.abs(seg.speaker_id || 0) % SPEAKER_TONES.length];
+            const turnBg = seg.is_user ? "user-bubble" : "surface-bright";
             turnsHtml +=
-              '<lustrous-pressable class="turn-card" data-start="' + seg.start + '" background="surface-bright" border border-radius="l" padding="l">' +
+              '<lustrous-pressable class="turn-card" data-start="' + seg.start + '" background="' + turnBg + '" border border-radius="l" padding="l">' +
               '<lustrous-flex direction="column" gap="s">' +
               '<lustrous-flex align="center" justify="space-between" gap="m">' +
               '<button type="button" class="turn-speaker-btn" data-speaker-id="' + (seg.speaker_id || 0) + '" title="Click to rename speaker">' +
@@ -1080,6 +1096,7 @@ const spaTemplate = `<!doctype html>
       try {
         await navigator.clipboard.writeText(lines.join("\n"));
         showSnack("Transcript copied to clipboard", { variant: "positive" });
+        announceStatus("Transcript copied to clipboard");
       } catch (e) {
         showSnack("Failed to copy transcript", { variant: "error" });
       }
