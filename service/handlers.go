@@ -332,7 +332,6 @@ func (s *Server) handleUploadAudio(w http.ResponseWriter, r *http.Request) {
 	session.Status = StatusProcessing
 	session.AudioSHA256 = audioHash
 	session.AudioBytes = int64(len(audioBytes))
-	_ = s.store.SaveSession(ctx, session)
 
 	// 3. Check query params for summary preference, summary model, and transcription mode
 	generateSummary := true
@@ -436,13 +435,22 @@ func (s *Server) runDiarizationAndPersist(
 		session.DurationSeconds = lastSeg.End
 	}
 
-	if err := s.store.SaveSession(ctx, session); err != nil {
-		log.Printf("Failed to update session %s: %v", session.ID, err)
-	}
-
-	if err := s.store.SaveSegments(ctx, session.ID, diarized.Segments); err != nil {
-		log.Printf("Failed to save segments for session %s: %v", session.ID, err)
-	}
+	sessionID := session.ID
+	var persistWg sync.WaitGroup
+	persistWg.Add(2)
+	go func() {
+		defer persistWg.Done()
+		if err := s.store.SaveSession(ctx, session); err != nil {
+			log.Printf("Failed to update session %s: %v", sessionID, err)
+		}
+	}()
+	go func() {
+		defer persistWg.Done()
+		if err := s.store.SaveSegments(ctx, sessionID, diarized.Segments); err != nil {
+			log.Printf("Failed to save segments for session %s: %v", sessionID, err)
+		}
+	}()
+	persistWg.Wait()
 
 	return &SessionDetail{
 		Session:  *session,
