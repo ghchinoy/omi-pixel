@@ -941,6 +941,9 @@ func TestWebSPALiveRegionMarkup(t *testing.T) {
 		`function announceStatus(`,
 		`function renderLoadingState(`,
 		`function renderStatusBanner(`,
+		`function activateView(`,
+		`updateSessionCards({ announceSearch: false })`,
+		`loadAudioPlayer(sessionId, token, { silent })`,
 	}
 	for _, marker := range requiredMarkers {
 		if !strings.Contains(body, marker) {
