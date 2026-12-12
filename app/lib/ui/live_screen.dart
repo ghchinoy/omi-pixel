@@ -9,7 +9,17 @@ import 'session_detail_screen.dart';
 class LiveScreen extends StatefulWidget {
   static bool isActive = false;
 
-  const LiveScreen({super.key});
+  @visibleForTesting
+  final VoidCallback? onTimerBuild;
+
+  @visibleForTesting
+  final VoidCallback? onAudioHealthBuild;
+
+  const LiveScreen({
+    super.key,
+    this.onTimerBuild,
+    this.onAudioHealthBuild,
+  });
 
   @override
   State<LiveScreen> createState() => _LiveScreenState();
@@ -230,106 +240,113 @@ class _LiveScreenState extends State<LiveScreen> with SingleTickerProviderStateM
                   ),
                 ),
               // Timer & Audio Health Banner
-              StreamBuilder<RecordingAudioHealth>(
-                stream: SessionManager.instance.audioHealthStream,
-                initialData: SessionManager.instance.currentAudioHealth,
-                builder: (context, healthSnap) {
-                  final health = healthSnap.data ?? const RecordingAudioHealth();
-                  final isDisconnected = !health.bleConnected;
-                  final isStalled = health.stalled;
+              Container(
+                padding: const EdgeInsets.symmetric(vertical: 20, horizontal: 16),
+                alignment: Alignment.center,
+                child: Column(
+                  children: [
+                    StreamBuilder<int>(
+                      stream: SessionManager.instance.durationStream,
+                      initialData: SessionManager.instance.elapsedSeconds,
+                      builder: (context, snapshot) {
+                        widget.onTimerBuild?.call();
+                        return Text(
+                          _formatTimer(snapshot.data ?? 0),
+                          style: theme.textTheme.displaySmall?.copyWith(
+                            fontWeight: FontWeight.bold,
+                            letterSpacing: 1.5,
+                            color: theme.colorScheme.primary,
+                          ),
+                        );
+                      },
+                    ),
+                    const SizedBox(height: 8),
+                    StreamBuilder<RecordingAudioHealth>(
+                      stream: SessionManager.instance.audioHealthStream,
+                      initialData: SessionManager.instance.currentAudioHealth,
+                      builder: (context, healthSnap) {
+                        widget.onAudioHealthBuild?.call();
+                        final health = healthSnap.data ?? const RecordingAudioHealth();
+                        final isDisconnected = !health.bleConnected;
+                        final isStalled = health.stalled;
 
-                  final Color pillColor = isDisconnected
-                      ? lustrous.danger
-                      : (isStalled
-                          ? lustrous.warning
-                          : (health.bytesReceived > 0 ? lustrous.positive : theme.colorScheme.primary));
-                  final IconData pillIcon = isDisconnected
-                      ? Icons.bluetooth_disabled
-                      : (isStalled ? Icons.warning_amber_rounded : Icons.graphic_eq);
-                  final String pillText = isDisconnected
-                      ? 'Omi disconnected • ${_formatBytes(health.bytesReceived)} captured'
-                      : (isStalled
-                          ? (health.bytesReceived == 0
-                              ? 'No audio received from Omi (0 B)'
-                              : 'Audio stream stalled • ${_formatBytes(health.bytesReceived)}')
-                          : (health.bytesReceived > 0
-                              ? 'Audio active • ${_formatBytes(health.bytesReceived)} (${health.packetCount} pkts)'
-                              : 'Waiting for Omi audio...'));
+                        final Color pillColor = isDisconnected
+                            ? lustrous.danger
+                            : (isStalled
+                                ? lustrous.warning
+                                : (health.bytesReceived > 0 ? lustrous.positive : theme.colorScheme.primary));
+                        final IconData pillIcon = isDisconnected
+                            ? Icons.bluetooth_disabled
+                            : (isStalled ? Icons.warning_amber_rounded : Icons.graphic_eq);
+                        final String pillText = isDisconnected
+                            ? 'Omi disconnected • ${_formatBytes(health.bytesReceived)} captured'
+                            : (isStalled
+                                ? (health.bytesReceived == 0
+                                    ? 'No audio received from Omi (0 B)'
+                                    : 'Audio stream stalled • ${_formatBytes(health.bytesReceived)}')
+                                : (health.bytesReceived > 0
+                                    ? 'Audio active • ${_formatBytes(health.bytesReceived)} (${health.packetCount} pkts)'
+                                    : 'Waiting for Omi audio...'));
 
-                  return Container(
-                    padding: const EdgeInsets.symmetric(vertical: 20, horizontal: 16),
-                    alignment: Alignment.center,
-                    child: Column(
-                      children: [
-                        StreamBuilder<int>(
-                          stream: SessionManager.instance.durationStream,
-                          initialData: SessionManager.instance.elapsedSeconds,
-                          builder: (context, snapshot) {
-                            return Text(
-                              _formatTimer(snapshot.data ?? 0),
-                              style: theme.textTheme.displaySmall?.copyWith(
-                                fontWeight: FontWeight.bold,
-                                letterSpacing: 1.5,
-                                color: theme.colorScheme.primary,
-                              ),
-                            );
-                          },
-                        ),
-                        const SizedBox(height: 8),
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
+                        return Column(
+                          mainAxisSize: MainAxisSize.min,
                           children: [
-                            AnimatedBuilder(
-                              animation: _pulseController,
-                              builder: (context, child) {
-                                final dotColor = isDisconnected ? Colors.amber : Colors.red;
-                                return Container(
-                                  width: 10,
-                                  height: 10,
-                                  decoration: BoxDecoration(
-                                    shape: BoxShape.circle,
-                                    color: dotColor.withValues(alpha: 0.4 + (_pulseController.value * 0.6)),
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                AnimatedBuilder(
+                                  animation: _pulseController,
+                                  builder: (context, child) {
+                                    final dotColor = isDisconnected ? Colors.amber : Colors.red;
+                                    return Container(
+                                      width: 10,
+                                      height: 10,
+                                      decoration: BoxDecoration(
+                                        shape: BoxShape.circle,
+                                        color: dotColor.withValues(alpha: 0.4 + (_pulseController.value * 0.6)),
+                                      ),
+                                    );
+                                  },
+                                ),
+                                const SizedBox(width: 8),
+                                Text(
+                                  'Gemini Transcribe Live 1',
+                                  style: theme.textTheme.bodySmall?.copyWith(
+                                    color: theme.colorScheme.onSurfaceVariant,
+                                    fontWeight: FontWeight.w500,
                                   ),
-                                );
-                              },
+                                ),
+                              ],
                             ),
-                            const SizedBox(width: 8),
-                            Text(
-                              'Gemini Transcribe Live 1',
-                              style: theme.textTheme.bodySmall?.copyWith(
-                                color: theme.colorScheme.onSurfaceVariant,
-                                fontWeight: FontWeight.w500,
+                            const SizedBox(height: 10),
+                            Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+                              decoration: BoxDecoration(
+                                color: pillColor.withValues(alpha: 0.14),
+                                borderRadius: BorderRadius.circular(999),
+                                border: Border.all(color: pillColor.withValues(alpha: 0.45)),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(pillIcon, size: 14, color: pillColor),
+                                  const SizedBox(width: 6),
+                                  Text(
+                                    pillText,
+                                    style: theme.textTheme.labelSmall?.copyWith(
+                                      color: pillColor,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ],
                               ),
                             ),
                           ],
-                        ),
-                        const SizedBox(height: 10),
-                        Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
-                          decoration: BoxDecoration(
-                            color: pillColor.withValues(alpha: 0.14),
-                            borderRadius: BorderRadius.circular(999),
-                            border: Border.all(color: pillColor.withValues(alpha: 0.45)),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(pillIcon, size: 14, color: pillColor),
-                              const SizedBox(width: 6),
-                              Text(
-                                pillText,
-                                style: theme.textTheme.labelSmall?.copyWith(
-                                  color: pillColor,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ],
+                        );
+                      },
                     ),
-                  );
-                },
+                  ],
+                ),
               ),
 
               const Divider(height: 1),
