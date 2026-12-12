@@ -84,6 +84,7 @@ func (a *Authenticator) VerifyToken(ctx context.Context, idToken string) (string
 	}
 
 	if a.authClient == nil {
+		log.Printf("[Auth] Token verification failed: firebase auth client is not initialized")
 		return "", "", errInvalidToken
 	}
 

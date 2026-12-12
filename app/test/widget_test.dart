@@ -1107,4 +1107,179 @@ void main() {
       expect(await wavFile!.exists(), isFalse);
     });
   });
+
+  group('Audio Health Throttling & LiveScreen Builder Scoping Tests', () {
+    test('SessionManager throttles steady-state audioHealthStream emissions to <= 3 over 100 packets in 1s', () async {
+      final sm = SessionManager.instance;
+      final t0 = DateTime.utc(2026, 12, 12, 12, 0, 0);
+      sm.resetAudioHealthForTesting(now: t0);
+      addTearDown(() => sm.resetAudioHealthForTesting());
+
+      final emissions = <RecordingAudioHealth>[];
+      final sub = sm.audioHealthStream.listen(emissions.add);
+      addTearDown(sub.cancel);
+
+      // Feed 100 packets over 1 second (10 ms spacing, 320 bytes each = 10 ms of 16kHz 16-bit PCM)
+      for (int i = 0; i < 100; i++) {
+        sm.recordAudioPacketHealthForTesting(
+          320,
+          now: t0.add(Duration(milliseconds: 10 + (i * 10))),
+        );
+      }
+
+      await Future<void>.delayed(Duration.zero);
+
+      // Packet 1 emits immediately (first packet at +10ms); packet 51 emits at +510ms.
+      // Total emissions over 1s must be at most 3 (vs 100 unthrottled).
+      expect(emissions.length, lessThanOrEqualTo(3));
+      expect(emissions.length, 2);
+      expect(emissions.first.packetCount, 1);
+      expect(emissions.first.bytesReceived, 320);
+      expect(emissions.last.packetCount, 51);
+      expect(emissions.last.bytesReceived, 51 * 320);
+    });
+
+    test('SessionManager emits immediately on first packet, disconnect, reconnect, stall, recovery, error, and stream close', () async {
+      final sm = SessionManager.instance;
+      final t0 = DateTime.utc(2026, 12, 12, 12, 5, 0);
+      sm.resetAudioHealthForTesting(now: t0);
+      addTearDown(() => sm.resetAudioHealthForTesting());
+
+      final emissions = <RecordingAudioHealth>[];
+      final sub = sm.audioHealthStream.listen(emissions.add);
+      addTearDown(sub.cancel);
+
+      // 1. First packet arrives 10ms after start -> immediate emit
+      sm.recordAudioPacketHealthForTesting(320, now: t0.add(const Duration(milliseconds: 10)));
+      await Future<void>.delayed(Duration.zero);
+      expect(emissions, hasLength(1));
+      expect(emissions.last.packetCount, 1);
+      expect(emissions.last.bleConnected, isTrue);
+      expect(emissions.last.stalled, isFalse);
+
+      // Steady-state packet 20ms later is throttled
+      sm.recordAudioPacketHealthForTesting(320, now: t0.add(const Duration(milliseconds: 30)));
+      await Future<void>.delayed(Duration.zero);
+      expect(emissions, hasLength(1));
+
+      // 2. BLE disconnect 10ms later -> immediate emit
+      sm.emitAudioHealthForTesting(
+        bleConnected: false,
+        stalled: true,
+        force: true,
+        bleDisconnected: true,
+        now: t0.add(const Duration(milliseconds: 40)),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(emissions, hasLength(2));
+      expect(emissions.last.bleConnected, isFalse);
+      expect(emissions.last.stalled, isTrue);
+
+      // 3. BLE reconnect 10ms later -> immediate emit
+      sm.emitAudioHealthForTesting(
+        bleConnected: true,
+        stalled: false,
+        force: true,
+        bleDisconnected: false,
+        now: t0.add(const Duration(milliseconds: 50)),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(emissions, hasLength(3));
+      expect(emissions.last.bleConnected, isTrue);
+      expect(emissions.last.stalled, isFalse);
+
+      // 4. Audio stall 10ms later -> immediate emit
+      sm.emitAudioHealthForTesting(
+        bleConnected: true,
+        stalled: true,
+        force: true,
+        stalledWarningEmitted: true,
+        now: t0.add(const Duration(milliseconds: 60)),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(emissions, hasLength(4));
+      expect(emissions.last.bleConnected, isTrue);
+      expect(emissions.last.stalled, isTrue);
+
+      // 5. Stall recovery packet 10ms later -> immediate emit
+      sm.recordAudioPacketHealthForTesting(320, now: t0.add(const Duration(milliseconds: 70)));
+      await Future<void>.delayed(Duration.zero);
+      expect(emissions, hasLength(5));
+      expect(emissions.last.bleConnected, isTrue);
+      expect(emissions.last.stalled, isFalse);
+      expect(emissions.last.packetCount, 3);
+
+      // 6. Stream error 10ms later -> immediate emit
+      sm.emitAudioHealthForTesting(
+        bleConnected: false,
+        stalled: true,
+        force: true,
+        now: t0.add(const Duration(milliseconds: 80)),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(emissions, hasLength(6));
+      expect(emissions.last.bleConnected, isFalse);
+      expect(emissions.last.stalled, isTrue);
+
+      // 7. Stream close (onDone) 10ms later -> immediate emit even when already disconnected
+      sm.emitAudioHealthForTesting(
+        bleConnected: false,
+        stalled: true,
+        force: true,
+        bleDisconnected: true,
+        now: t0.add(const Duration(milliseconds: 90)),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(emissions, hasLength(7));
+      expect(emissions.last.bleConnected, isFalse);
+      expect(emissions.last.stalled, isTrue);
+    });
+
+    testWidgets('LiveScreen scopes StreamBuilder<RecordingAudioHealth> and throttles health-pill rebuilds during 100-packet burst', (WidgetTester tester) async {
+      final sm = SessionManager.instance;
+      final t0 = DateTime.utc(2026, 12, 12, 12, 10, 0);
+      sm.setRecordingStateForTesting(true, elapsedSeconds: 5);
+      sm.resetAudioHealthForTesting(now: t0);
+      addTearDown(() {
+        sm.setRecordingStateForTesting(false);
+        sm.resetAudioHealthForTesting();
+      });
+
+      int timerBuilds = 0;
+      int healthBuilds = 0;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: LustrousTheme.light(),
+          home: LiveScreen(
+            onTimerBuild: () => timerBuilds++,
+            onAudioHealthBuild: () => healthBuilds++,
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(timerBuilds, 1);
+      expect(healthBuilds, 1);
+      expect(find.text('00:05'), findsOneWidget);
+      expect(find.text('Waiting for Omi audio...'), findsOneWidget);
+
+      // Feed a 100-packet burst over 1 second (10 ms spacing), pumping after each packet
+      for (int i = 0; i < 100; i++) {
+        sm.recordAudioPacketHealthForTesting(
+          320,
+          now: t0.add(Duration(milliseconds: 10 + (i * 10))),
+        );
+        await tester.pump();
+      }
+
+      // Timer builder must NEVER rebuild for audio health emissions
+      expect(timerBuilds, 1);
+      // Health builder: 1 initial build + 2 throttled emissions (<= 4 total; unthrottled would be 101)
+      expect(healthBuilds, lessThanOrEqualTo(4));
+      expect(healthBuilds, 3);
+      expect(find.textContaining('Audio active •'), findsOneWidget);
+      expect(find.textContaining('(51 pkts)'), findsOneWidget);
+    });
+  });
 }
