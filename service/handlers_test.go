@@ -1070,7 +1070,7 @@ func TestLegacySessionRestrictedToAdminsAndLiveOrphanOwnership(t *testing.T) {
 		t.Fatalf("SaveSession(sess_legacy_1) error = %v", err)
 	}
 
-	// Non-admin member is denied access to legacy session
+	// Non-admin member is denied access to legacy session (both GET and LIST)
 	memberReq := httptest.NewRequest(http.MethodGet, "/api/sessions/sess_legacy_1", nil)
 	memberReq = memberReq.WithContext(ContextWithCaller(memberReq.Context(), "uid-member", "member@example.com", "member"))
 	memberRec := httptest.NewRecorder()
@@ -1079,13 +1079,43 @@ func TestLegacySessionRestrictedToAdminsAndLiveOrphanOwnership(t *testing.T) {
 		t.Errorf("member GET legacy session status = %d, want %d", memberRec.Code, http.StatusForbidden)
 	}
 
-	// Admin is allowed access to legacy session
+	memberListReq := httptest.NewRequest(http.MethodGet, "/api/sessions", nil)
+	memberListReq = memberListReq.WithContext(ContextWithCaller(memberListReq.Context(), "uid-member", "member@example.com", "member"))
+	memberListRec := httptest.NewRecorder()
+	handler.ServeHTTP(memberListRec, memberListReq)
+	if memberListRec.Code != http.StatusOK {
+		t.Fatalf("member GET /api/sessions status = %d, want %d", memberListRec.Code, http.StatusOK)
+	}
+	var memberList []*Session
+	if err := json.NewDecoder(memberListRec.Body).Decode(&memberList); err != nil {
+		t.Fatalf("Decode member list: %v", err)
+	}
+	if len(memberList) != 0 {
+		t.Errorf("member GET /api/sessions leaked legacy sessions: %+v", memberList)
+	}
+
+	// Admin is allowed access to legacy session (both GET and LIST)
 	adminReq := httptest.NewRequest(http.MethodGet, "/api/sessions/sess_legacy_1", nil)
 	adminReq = adminReq.WithContext(ContextWithCaller(adminReq.Context(), "uid-admin", "admin@example.com", "admin"))
 	adminRec := httptest.NewRecorder()
 	handler.ServeHTTP(adminRec, adminReq)
 	if adminRec.Code != http.StatusOK {
 		t.Errorf("admin GET legacy session status = %d, want %d", adminRec.Code, http.StatusOK)
+	}
+
+	adminListReq := httptest.NewRequest(http.MethodGet, "/api/sessions", nil)
+	adminListReq = adminListReq.WithContext(ContextWithCaller(adminListReq.Context(), "uid-admin", "admin@example.com", "admin"))
+	adminListRec := httptest.NewRecorder()
+	handler.ServeHTTP(adminListRec, adminListReq)
+	if adminListRec.Code != http.StatusOK {
+		t.Fatalf("admin GET /api/sessions status = %d, want %d", adminListRec.Code, http.StatusOK)
+	}
+	var adminList []*Session
+	if err := json.NewDecoder(adminListRec.Body).Decode(&adminList); err != nil {
+		t.Fatalf("Decode admin list: %v", err)
+	}
+	if len(adminList) != 1 || adminList[0].ID != "sess_legacy_1" {
+		t.Errorf("admin GET /api/sessions = %+v, want [sess_legacy_1]", adminList)
 	}
 
 	// LiveProxy orphan recovery must reject cross-user caller and empty caller UID
@@ -1117,5 +1147,223 @@ func TestLegacySessionRestrictedToAdminsAndLiveOrphanOwnership(t *testing.T) {
 	s, _ = store.GetSession(ctx, "sess_live_a")
 	if s.Status != StatusFailed || !s.HasAudio {
 		t.Errorf("owner orphan recovery did not recover session: %+v", s)
+	}
+}
+
+func TestMemoryStoreAllowlistFailClosed(t *testing.T) {
+	ctx := t.Context()
+
+	store := NewMemoryStore()
+	for _, email := range []string{"anyone@example.com", "admin@example.com", "", "   "} {
+		role, allowed, err := store.GetAuthorizedUserRole(ctx, email)
+		if err != nil {
+			t.Fatalf("GetAuthorizedUserRole(%q) unexpected error: %v", email, err)
+		}
+		if allowed || role != "" {
+			t.Errorf("GetAuthorizedUserRole(%q) = (%q, %v), want (\"\", false) (fail closed by default)", email, role, allowed)
+		}
+		if isAuth, err := store.IsAuthorizedUser(ctx, email); err != nil || isAuth {
+			t.Errorf("IsAuthorizedUser(%q) = (%v, %v), want (false, nil)", email, isAuth, err)
+		}
+	}
+
+	// Zero-value MemoryStore must also fail closed without panicking
+	var zeroStore MemoryStore
+	if role, allowed, err := zeroStore.GetAuthorizedUserRole(ctx, "anyone@example.com"); err != nil || allowed || role != "" {
+		t.Errorf("zero-value MemoryStore.GetAuthorizedUserRole = (%q, %v, %v), want (\"\", false, nil)", role, allowed, err)
+	}
+
+	// SetAuthorizedUser grants member role with case/whitespace normalization
+	store.SetAuthorizedUser("  Allowed@Example.com ", true)
+	if role, allowed, err := store.GetAuthorizedUserRole(ctx, "ALLOWED@EXAMPLE.COM"); err != nil || !allowed || role != "member" {
+		t.Errorf("GetAuthorizedUserRole(allowed) = (%q, %v, %v), want (\"member\", true, nil)", role, allowed, err)
+	}
+
+	// SetUserRole grants explicit role
+	store.SetUserRole("Boss@Example.com", "ADMIN")
+	if role, allowed, err := store.GetAuthorizedUserRole(ctx, "boss@example.com"); err != nil || !allowed || role != "admin" {
+		t.Errorf("GetAuthorizedUserRole(boss) = (%q, %v, %v), want (\"admin\", true, nil)", role, allowed, err)
+	}
+
+	// Revocation removes access
+	store.SetAuthorizedUser("allowed@example.com", false)
+	if role, allowed, err := store.GetAuthorizedUserRole(ctx, "allowed@example.com"); err != nil || allowed || role != "" {
+		t.Errorf("GetAuthorizedUserRole(revoked) = (%q, %v, %v), want (\"\", false, nil)", role, allowed, err)
+	}
+
+	// Authenticator middleware with nil authClient fails closed without leaking internal errors
+	auth := &Authenticator{
+		store:    store,
+		disabled: false,
+		cache:    make(map[string]authCacheEntry),
+	}
+	protected := auth.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	req := httptest.NewRequest(http.MethodGet, "/api/sessions", nil)
+	req.Header.Set("Authorization", "Bearer secret-jwt-token")
+	rec := httptest.NewRecorder()
+	protected.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("nil authClient status = %d, want %d", rec.Code, http.StatusUnauthorized)
+	}
+	if strings.Contains(rec.Body.String(), "firebase auth client is not initialized") || strings.Contains(rec.Body.String(), "secret-jwt-token") {
+		t.Errorf("401 response leaked internal error details: %s", rec.Body.String())
+	}
+}
+
+func TestSessionTranscriptSharing(t *testing.T) {
+	ctx := t.Context()
+	store := NewMemoryStore()
+	audioStore := &NoopAudioStore{}
+	liveProxy := NewLiveProxy(nil, "test-proj", "global", "gemini-3.5-transcribe-live")
+	liveProxy.SetPersistence(store, audioStore)
+	spaTmpl, err := web.ParseTemplates()
+	if err != nil {
+		t.Fatalf("web.ParseTemplates() error = %v", err)
+	}
+	server := NewServer(store, audioStore, nil, liveProxy, nil, spaTmpl, web.DefaultWebConfig)
+	handler := server.Routes()
+
+	asCaller := func(req *http.Request, uid, email, role string) *http.Request {
+		return req.WithContext(ContextWithCaller(req.Context(), uid, email, role))
+	}
+
+	// User A creates a session with segments and WAV audio
+	createBody, _ := json.Marshal(CreateSessionRequest{
+		ID:    "sess_shared_1",
+		Title: "Design Review",
+	})
+	req := asCaller(httptest.NewRequest(http.MethodPost, "/api/sessions", bytes.NewReader(createBody)), "uid-a", "a@example.com", "member")
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("User A create status = %d, want %d", rec.Code, http.StatusCreated)
+	}
+	_ = store.SaveSegments(ctx, "sess_shared_1", []Segment{
+		{Speaker: "Speaker 1", SpeakerID: 0, Text: "Shared transcript content", Start: 0, End: 2},
+	})
+	wav := buildPCM16WAV(make([]byte, 3200), 16000, 1)
+	if _, err := audioStore.UploadWAV(ctx, "sess_shared_1", wav); err != nil {
+		t.Fatalf("UploadWAV failed: %v", err)
+	}
+
+	// Non-owner User B cannot share User A's session
+	shareReq := asCaller(
+		httptest.NewRequest(http.MethodPatch, "/api/sessions/sess_shared_1/sharing", bytes.NewReader([]byte(`{"shared_with":["b@example.com"]}`))),
+		"uid-b", "b@example.com", "member",
+	)
+	shareReq.Header.Set("Content-Type", "application/json")
+	shareRec := httptest.NewRecorder()
+	handler.ServeHTTP(shareRec, shareReq)
+	if shareRec.Code != http.StatusForbidden {
+		t.Fatalf("non-owner PATCH /sharing status = %d, want %d", shareRec.Code, http.StatusForbidden)
+	}
+
+	// Owner User A shares sess_shared_1 with User B (testing normalization, dedup, and omitting owner email)
+	shareReq = asCaller(
+		httptest.NewRequest(http.MethodPatch, "/api/sessions/sess_shared_1/sharing", bytes.NewReader([]byte(`{"shared_with":["  B@Example.com ","b@example.com","a@example.com",""]}`))),
+		"uid-a", "a@example.com", "member",
+	)
+	shareReq.Header.Set("Content-Type", "application/json")
+	shareRec = httptest.NewRecorder()
+	handler.ServeHTTP(shareRec, shareReq)
+	if shareRec.Code != http.StatusOK {
+		t.Fatalf("owner PATCH /sharing status = %d, want %d (body: %s)", shareRec.Code, http.StatusOK, shareRec.Body.String())
+	}
+	var updated Session
+	if err := json.NewDecoder(shareRec.Body).Decode(&updated); err != nil {
+		t.Fatalf("decode sharing response: %v", err)
+	}
+	if len(updated.SharedWith) != 1 || updated.SharedWith[0] != "b@example.com" {
+		t.Fatalf("updated.SharedWith = %v, want [b@example.com]", updated.SharedWith)
+	}
+
+	// User B now sees sess_shared_1 in GET /api/sessions
+	listReq := asCaller(httptest.NewRequest(http.MethodGet, "/api/sessions", nil), "uid-b", "b@example.com", "member")
+	listRec := httptest.NewRecorder()
+	handler.ServeHTTP(listRec, listReq)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("User B GET /api/sessions status = %d, want %d", listRec.Code, http.StatusOK)
+	}
+	var listB []*Session
+	if err := json.NewDecoder(listRec.Body).Decode(&listB); err != nil {
+		t.Fatalf("decode User B list: %v", err)
+	}
+	if len(listB) != 1 || listB[0].ID != "sess_shared_1" {
+		t.Errorf("User B GET /api/sessions = %+v, want [sess_shared_1]", listB)
+	}
+
+	// User B can read session detail and download audio
+	getReq := asCaller(httptest.NewRequest(http.MethodGet, "/api/sessions/sess_shared_1", nil), "uid-b", "b@example.com", "member")
+	getRec := httptest.NewRecorder()
+	handler.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("shared User B GET /api/sessions/sess_shared_1 status = %d, want %d", getRec.Code, http.StatusOK)
+	}
+	audioReq := asCaller(httptest.NewRequest(http.MethodGet, "/api/sessions/sess_shared_1/audio", nil), "uid-b", "b@example.com", "member")
+	audioRec := httptest.NewRecorder()
+	handler.ServeHTTP(audioRec, audioReq)
+	if audioRec.Code != http.StatusOK {
+		t.Fatalf("shared User B GET /audio status = %d, want %d", audioRec.Code, http.StatusOK)
+	}
+
+	// Shared viewer User B is read-only: all mutating/destructive operations must return 403
+	mutatingCases := []struct {
+		name   string
+		method string
+		path   string
+		body   []byte
+	}{
+		{name: "delete", method: http.MethodDelete, path: "/api/sessions/sess_shared_1"},
+		{name: "patch_speakers", method: http.MethodPatch, path: "/api/sessions/sess_shared_1/speakers", body: []byte(`{"speaker_labels":{"0":"Viewer"}}`)},
+		{name: "patch_sharing", method: http.MethodPatch, path: "/api/sessions/sess_shared_1/sharing", body: []byte(`{"shared_with":[]}`)},
+		{name: "reprocess", method: http.MethodPost, path: "/api/sessions/sess_shared_1/reprocess"},
+		{name: "upload_audio", method: http.MethodPost, path: "/api/sessions/sess_shared_1/audio?async=true", body: wav},
+		{name: "save_segments", method: http.MethodPost, path: "/api/sessions/sess_shared_1/segments", body: []byte(`{"segments":[{"text":"tamper"}]}`)},
+		{name: "create_overwrite", method: http.MethodPost, path: "/api/sessions", body: createBody},
+		{name: "resolve_duplicate", method: http.MethodPost, path: "/api/sessions/resolve-duplicate", body: []byte(`{"keep_ids":[],"delete_ids":["sess_shared_1"]}`)},
+		{name: "live_ws", method: http.MethodGet, path: "/api/live?session=sess_shared_1"},
+	}
+	for _, tc := range mutatingCases {
+		t.Run("shared_viewer_blocked_"+tc.name, func(t *testing.T) {
+			r := asCaller(httptest.NewRequest(tc.method, tc.path, bytes.NewReader(tc.body)), "uid-b", "b@example.com", "member")
+			if tc.method == http.MethodPost || tc.method == http.MethodPatch {
+				r.Header.Set("Content-Type", "application/json")
+			}
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, r)
+			if w.Code != http.StatusForbidden {
+				t.Errorf("shared viewer %s %s status = %d, want %d (body: %s)", tc.method, tc.path, w.Code, http.StatusForbidden, w.Body.String())
+			}
+		})
+	}
+
+	// Unshared User C still cannot list or read sess_shared_1
+	cGetReq := asCaller(httptest.NewRequest(http.MethodGet, "/api/sessions/sess_shared_1", nil), "uid-c", "c@example.com", "member")
+	cGetRec := httptest.NewRecorder()
+	handler.ServeHTTP(cGetRec, cGetReq)
+	if cGetRec.Code != http.StatusForbidden {
+		t.Errorf("unshared User C GET status = %d, want %d", cGetRec.Code, http.StatusForbidden)
+	}
+
+	// Owner revokes sharing -> User B immediately loses access
+	revokeReq := asCaller(
+		httptest.NewRequest(http.MethodPatch, "/api/sessions/sess_shared_1/sharing", bytes.NewReader([]byte(`{"shared_with":[]}`))),
+		"uid-a", "a@example.com", "member",
+	)
+	revokeReq.Header.Set("Content-Type", "application/json")
+	revokeRec := httptest.NewRecorder()
+	handler.ServeHTTP(revokeRec, revokeReq)
+	if revokeRec.Code != http.StatusOK {
+		t.Fatalf("owner revoke PATCH /sharing status = %d, want %d", revokeRec.Code, http.StatusOK)
+	}
+
+	bAfterReq := asCaller(httptest.NewRequest(http.MethodGet, "/api/sessions/sess_shared_1", nil), "uid-b", "b@example.com", "member")
+	bAfterRec := httptest.NewRecorder()
+	handler.ServeHTTP(bAfterRec, bAfterReq)
+	if bAfterRec.Code != http.StatusForbidden {
+		t.Errorf("revoked User B GET status = %d, want %d", bAfterRec.Code, http.StatusForbidden)
 	}
 }

@@ -132,7 +132,7 @@ func (lp *LiveProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 
 	if clientSessionID != "" && lp.store != nil {
 		if existing, err := lp.store.GetSession(r.Context(), clientSessionID); err == nil {
-			if !canAccessSession(existing, callerUID, isAdmin) {
+			if !canModifySession(existing, callerUID, isAdmin) {
 				http.Error(w, "forbidden", http.StatusForbidden)
 				return
 			}
@@ -415,7 +415,7 @@ func (lp *LiveProxy) waitAndRecoverOrphanedSession(callerCtx context.Context, se
 		session, err := lp.store.GetSession(checkCtx, sessionID)
 		checkCancel()
 		if err == nil {
-			if !canAccessSession(session, callerUID, isAdmin) {
+			if !canModifySession(session, callerUID, isAdmin) {
 				log.Printf("[LiveProxy] Aborting orphan recovery for session %s: caller %q does not own session", sessionID, callerUID)
 				return
 			}
@@ -444,7 +444,7 @@ func (lp *LiveProxy) recoverOrphanedSession(ctx context.Context, sessionID strin
 	if err != nil {
 		return
 	}
-	if !canAccessSession(session, callerUID, isAdmin) {
+	if !canModifySession(session, callerUID, isAdmin) {
 		log.Printf("[LiveProxy] Rejecting orphan recovery for session %s: caller %q does not own session", sessionID, callerUID)
 		return
 	}
