@@ -6,7 +6,7 @@
 [![AI](https://img.shields.io/badge/Vertex%20AI-Gemini%203.5%20Transcribe%20%2B%204%20Hydrogen-6366f1?style=flat-square)](#why-omi-pixel)
 [![License: MIT](https://img.shields.io/badge/license-MIT-94a3b8?style=flat-square)](LICENSE)
 
-A standalone, self-hosted **Flutter companion app for Google Pixel** and **Go Cloud Run backend** for **[Omi](https://www.omi.me/) wearable hardware (DevKit & CV1)**—combining sub-second live speech streaming via **Gemini 3.5 Transcribe Live** (Verbatim & Smart inline self-corrections) with non-blocking post-session multi-speaker diarization (**Gemini 3.5 Transcribe**), AI synthesis (**Gemini 4 Hydrogen**), and synchronized 16kHz WAV playback.
+A standalone, self-hosted **Flutter companion app for Google Pixel** and **Go Cloud Run backend** for **[Omi](https://www.omi.me/) wearable hardware (DevKit & CV1)**—combining sub-second live speech streaming via **Gemini Transcribe Live 1** (Verbatim & Smart inline self-corrections) with non-blocking post-session multi-speaker diarization (**Gemini Transcribe 1** via Vertex AI Enterprise Interactions API), AI synthesis (**Gemini 4 Hydrogen**), and synchronized 16kHz WAV playback.
 
 ---
 
@@ -14,8 +14,8 @@ A standalone, self-hosted **Flutter companion app for Google Pixel** and **Go Cl
 
 - **🔒 100% Private, Self-Hosted Cloud**: Your raw audio and transcripts live exclusively in *your* Google Cloud project (Firestore + Cloud Storage) behind your personal Google account allowlist—zero third-party SaaS telemetry.
 - **⚡ Two-Pass Gemini 3.5 + 4 Hydrogen Pipeline**:
-  - **Pass 1 (Real-Time UX)**: Streams 16kHz mono PCM over WebSocket (`Authorization: Bearer`) to `gemini-3.5-transcribe-live` for instant verbatim or Smart (inline self-correction) transcription while you speak.
-  - **Pass 2 (Non-Blocking Diarization & Synthesis)**: Persists the 16kHz WAV locally on disk, uploads in the background to Cloud Storage, separates speakers (`Speaker 1`, `Speaker 2`, …) with word timestamps via `gemini-3.5-transcribe` (plus a parallel Smart-corrected transcript pass when recorded in Smart mode), and synthesizes titles (`gemini-3.5-flash-lite`) and takeaways (`gemini-4-hydrogen` default, or `gemini-3.8-flash` selectable in Settings).
+  - **Pass 1 (Real-Time UX)**: Streams 16kHz mono PCM over WebSocket (`Authorization: Bearer`) to `gemini-transcribe-live-1` (`us.rep` `v1beta1`) for instant verbatim or Smart (inline self-correction) transcription while you speak.
+  - **Pass 2 (Non-Blocking Diarization & Synthesis)**: Persists the 16kHz WAV locally on disk, uploads in the background to Cloud Storage, separates speakers (`Speaker 1`, `Speaker 2`, …) with word timestamps via `gemini-transcribe-1` (Vertex AI Enterprise Interactions API on `us.rep`, plus a parallel Smart-corrected transcript pass when recorded in Smart mode), and synthesizes titles (`gemini-3.5-flash-lite`) and takeaways (`gemini-4-hydrogen` default, or `gemini-3.8-flash` selectable in Settings).
 - **🔋 Resilient Pixel Companion**: Native `libopus` decoding (`Codec 20` & `Codec 21`), Android `ForegroundService` (`connectedDevice`) for lock-screen/app-switch recording, **hands-free Omi hardware button start/finish with haptic buzz confirmation**, BLE auto-reconnect, crash-safe disk PCM/WAV upload queue, and Lustrous Light/Auto/Dark themes.
 - **⏯️ Tap-to-Seek Audio Review (Mobile & Web)**: Toggle between **Smart Transcript** and **Diarized Turns**, and tap any speaker turn card on your phone or in the Lustrous Web Review Dashboard to seek the 16kHz WAV player directly to that timestamp.
 
@@ -31,7 +31,7 @@ A standalone, self-hosted **Flutter companion app for Google Pixel** and **Go Cl
 | 1. Connect & Quick-Switch Mode | 2. Live Smart Stream & Audio Health | 3. Diarized Turns & Tap-to-Seek |
 | :---: | :---: | :---: |
 | <picture><source media="(prefers-color-scheme: light)" srcset="docs/screenshots/mobile-home-light.webp"><img src="docs/screenshots/mobile-home.webp" width="260" alt="Omi Pixel Home Screen"></picture> | <picture><source media="(prefers-color-scheme: light)" srcset="docs/screenshots/mobile-live-light.webp"><img src="docs/screenshots/mobile-live.webp" width="260" alt="Omi Pixel Live Transcription"></picture> | <picture><source media="(prefers-color-scheme: light)" srcset="docs/screenshots/mobile-detail-light.webp"><img src="docs/screenshots/mobile-detail.webp" width="260" alt="Omi Pixel Diarized Detail"></picture> |
-| *BLE status, battery, background `DIARIZING`, & hold-to-switch mode* | *Sub-second `gemini-3.5-transcribe-live` + live PCM health pill* | *Lustrous speaker badges, Gemini 4 Hydrogen summary, & WAV seek* |
+| *BLE status, battery, background `DIARIZING`, & hold-to-switch mode* | *Sub-second `gemini-transcribe-live-1` + live PCM health pill* | *Lustrous speaker badges, Gemini 4 Hydrogen summary, & WAV seek* |
 
 <p align="center">
   <img src="docs/screenshots/live-demo.gif" width="320" alt="Omi Pixel Workflow Demo GIF">
@@ -112,7 +112,7 @@ make run-app
 
 1. **Configure Service URL**: Open **Settings** (⚙️) in the app. Sign in with your authorized Google account, enter your Cloud Run URL (or `http://localhost:8080` via `make adb-reverse`), choose **Verbatim** or **Smart** live transcription mode, and tap **Test Connection**.
 2. **Connect Wearable**: Turn on your Omi device and tap **Scan for Omi Device**. Once paired, Omi-Pixel remembers your wearable ID and automatically reconnects on future launches.
-3. **Record & Stream**: Tap **Start Conversation**. Speech is decoded from BLE Opus packets to 16kHz PCM and streamed to Gemini 3.5 Transcribe Live for real-time display.
+3. **Record & Stream**: Tap **Start Conversation**. Speech is decoded from BLE Opus packets to 16kHz PCM and streamed to Gemini Transcribe Live 1 for real-time display.
 4. **Diarize & Review**: Tap **Finish Recording & Diarize**. The full session WAV is uploaded to Cloud Storage, diarized by speaker on Vertex AI, summarized by Gemini 4 Hydrogen (default), and saved to Firestore.
 5. **Listen & Seek**: Tap any speaker turn card on your phone or in the Web Review Dashboard to play the recording from that exact timestamp.
 
@@ -155,7 +155,7 @@ omi-pixel/
 ├── service/                    # Go Cloud Run backend service
 │   ├── main.go                 # HTTP server & environment configuration
 │   ├── live.go                 # Bidirectional Vertex AI Live WebSocket proxy (/api/live)
-│   ├── gemini.go               # Gemini 3.5 Transcribe diarization & 3.8 Flash summary client
+│   ├── gemini.go               # Gemini Transcribe 1 (Interactions API) diarization & summary client
 │   ├── auth.go                 # Firebase ID token verification & Firestore allowlist middleware
 │   ├── store.go                # Firestore persistence adapter with in-memory fallback
 │   ├── storage.go              # Google Cloud Storage WAV store with in-memory fallback

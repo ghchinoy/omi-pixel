@@ -877,7 +877,7 @@ const spaTemplate = `<!doctype html>
             '<lustrous-banner variant="warning" heading="Diarizing in Background…">' +
             '<lustrous-flex align="center" gap="m">' +
             '<lustrous-spinner size="s"></lustrous-spinner>' +
-            '<lustrous-text variant="body-medium">Gemini 3.5 Transcribe is separating speakers and generating a summary. This page refreshes automatically.</lustrous-text>' +
+            '<lustrous-text variant="body-medium">Gemini Transcribe 1 is separating speakers and generating a summary. This page refreshes automatically.</lustrous-text>' +
             '</lustrous-flex>' +
             '</lustrous-banner>';
         } else if (s.status === "failed" && s.has_audio) {
@@ -924,7 +924,7 @@ const spaTemplate = `<!doctype html>
             '<lustrous-flex direction="column" gap="m">' +
             '<lustrous-flex align="center" gap="s">' +
             '<lustrous-badge tone="cobalt">SMART CORRECTED</lustrous-badge>' +
-            '<lustrous-text variant="body-small" muted>Disfluencies removed &amp; inline verbal self-corrections resolved by Gemini 3.5 Transcribe Smart mode.</lustrous-text>' +
+            '<lustrous-text variant="body-small" muted>Disfluencies removed &amp; inline verbal self-corrections resolved by Gemini Transcribe 1 Smart mode.</lustrous-text>' +
             '</lustrous-flex>' +
             '<lustrous-text variant="body-large" style="line-height:1.7;">' + escapeHtml(s.smart_transcript) + '</lustrous-text>' +
             '</lustrous-flex>' +

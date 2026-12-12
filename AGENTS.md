@@ -26,8 +26,8 @@ rtk tsc                 rtk lint
 `omi-pixel` is a standalone, lightweight Flutter mobile companion app and Go Cloud Run backend for Omi hardware devices (DevKit & CV1) on Google Pixel (Android).
 
 ## Architecture
-- **App (`app/`)**: Standalone Flutter app targeting Android (Pixel). Connects directly to Omi via BLE using a self-contained `flutter_blue_plus` GATT transport (`app/lib/services/omi_ble_protocol.dart`), decodes Opus audio to 16kHz PCM, streams live transcription via Cloud Run WebSocket proxy (`Authorization: Bearer`) to Gemini 3.5 Transcribe Live (`gemini-3.5-transcribe-live`), persists PCM/WAV to disk, and uploads recorded session WAVs in the background to Cloud Run.
-- **Backend Service (`service/`)**: Go HTTP & WebSocket service deployed on Google Cloud Run. Proxies live audio to Vertex AI Multimodal Live WebSocket and performs Gemini 3.5 Transcribe batch diarization (`gemini-3.5-transcribe`) on Vertex AI with native speaker diarization, persists sessions to Firestore, and serves a responsive Web Review UI.
+- **App (`app/`)**: Standalone Flutter app targeting Android (Pixel). Connects directly to Omi via BLE using a self-contained `flutter_blue_plus` GATT transport (`app/lib/services/omi_ble_protocol.dart`), decodes Opus audio to 16kHz PCM, streams live transcription via Cloud Run WebSocket proxy (`Authorization: Bearer`) to Gemini Transcribe Live 1 (`gemini-transcribe-live-1`), persists PCM/WAV to disk, and uploads recorded session WAVs in the background to Cloud Run.
+- **Backend Service (`service/`)**: Go HTTP & WebSocket service deployed on Google Cloud Run. Proxies live audio to Vertex AI Multimodal Live WebSocket (`us.rep` `v1beta1`) and performs Gemini Transcribe 1 batch diarization (`gemini-transcribe-1`) via the Vertex AI Enterprise Interactions API (`us.rep` `v1beta1`) with native speaker diarization, persists sessions to Firestore, and serves a responsive Web Review UI.
 - **Infrastructure (`infra/`)**: Shell automation for GCP project enablement, Firestore provisioning, Artifact Registry, and Cloud Run deployment.
 
 ## Code Standards

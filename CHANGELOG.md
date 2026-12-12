@@ -8,10 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-12
+
 ### Added
+- **Gemini Transcribe 1 & Live 1 Migration (Enterprise Interactions API + `us.rep`)**: Upgraded default transcription models from `gemini-3.5-transcribe*` to **`gemini-transcribe-1`** (Vertex AI Enterprise Interactions API on `https://aiplatform.us.rep.googleapis.com/v1beta1/projects/{project}/locations/us/interactions` with `store: false`, `VerbatimTranscriptionMode` speaker diarization + word timestamps, and `SmartTranscriptionMode`) and **`gemini-transcribe-live-1`** (`wss://aiplatform.us.rep.googleapis.com/ws/...v1beta1...`), adding `TRANSCRIBE_LOCATION=us` while preserving `GOOGLE_CLOUD_LOCATION=global` for title/summary models and backwards-compatible fallback for `gemini-3.5-transcribe` `[omi-pixel-b15]`.
 - **Speaker Identification & Labeling (`PATCH /api/sessions/{id}/speakers` & Web UI Roster)**: Added `speaker_labels` (`map[string]string`) and `user_speaker_id` (`*int`) to `Session` with dynamic resolution in `GetSessionDetail` (reversible without rewriting Firestore segment docs), plus a collapsible **Speakers** roster panel on the Web Review Session Detail view (auto-expanded when any speaker is unlabeled, collapsed once all are labeled) with turn counts, talk time, inline renaming, **Me** toggle, clickable turn badges, and live Copy Transcript updates `[omi_pixel-z12.1, omi_pixel-z12.2, omi_pixel-z12.8]`.
 - **Duplicate Upload Detection & Side-by-Side Resolution**: Added `audio_sha256`, `audio_bytes`, `duplicate_of`, and `duplicate_dismissed_ids` to `Session`, idempotent exact-retry handling and non-destructive sibling preservation on `POST /api/sessions/{id}/audio`, `POST /api/sessions/resolve-duplicate`, and a Web Review SPA duplicate detection banner + native `<dialog>` **Compare & Resolve** modal with duration/size diffs, transcript previews, inline audio playback, and **Keep A / Keep B / Keep Both** actions `[omi-pixel-7uw, omi-pixel-a1l]`.
-- **On-Device Upload Telemetry**: Added persistent `DiagnosticLogService` logging across `ApiClient.uploadAudioDetailed` and `SessionManager` upload/retry lifecycles (payload bytes, HTTP status, elapsed ms, exception types, and app lifecycle state).
+- **On-Device Diagnostic Logging & Upload Telemetry**: Added disk-backed `DiagnosticLogService` ring buffer (`Settings → Diagnostics & Logs` viewer/Copy/Share) with BLE sequence gap/wrap telemetry, Opus decode error stats, app lifecycle tracking, 30s recording heartbeats, and persistent `ApiClient` / `SessionManager` upload telemetry `[omi_pixel-imp]`.
 
 ### Fixed
 - **Flutter Upload Retry Race & Timeout Hardening**: Coalesced concurrent background/manual uploads per `sessionId` via `SessionManager._inFlightUploads`, added pre-retry backend reconciliation for sessions that already completed diarization after a client timeout, and added a 3-minute timeout to `http.Response.fromStream()` `[omi-pixel-fxl]`.
@@ -19,7 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Android Logcat Ring-Buffer Preservation**: Set `FlutterBluePlus.setLogLevel(LogLevel.warning, color: false)` in `BleService.init()` so 50 Hz BLE audio notifications no longer wrap Android's `main` logcat buffer every ~2 minutes `[omi-pixel-7u0]`.
 
 ### Changed
-- **Go Indirect Dependency Refresh**: Upgraded indirect OpenTelemetry (`v1.47.0` → `v1.48.0`, `otelgrpc`/`otelhttp` `v0.72.0` → `v0.73.0`) and `golang.org/x/crypto` (`v0.59.0` → `v0.60.0`) modules in `service/go.mod`.
+- **CI Security & Dependency Freshness**: Added `govulncheck` to `.github/workflows/ci-and-release-apk.yml`, switched APK signing checks to `apksigner` v2 verification, and refreshed Go indirect (`go.opentelemetry.io/otel* v1.48.0`, `golang.org/x/crypto v0.60.0`) and Flutter minor/patch dependencies.
 
 ## [0.4.4] - 2026-11-24
 

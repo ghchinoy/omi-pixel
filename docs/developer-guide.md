@@ -16,9 +16,9 @@ The Omi-Pixel system separates low-latency mobile wearable interaction from stru
 The architecture contains three core tiers:
 
 1. **Client Tier (Flutter on Android Pixel + Lustrous Theme)**: Connects to [Omi](https://www.omi.me/) wearable hardware via Bluetooth Low Energy (GATT), monitors connection state drops, strips 3-byte transport headers, decodes Opus audio into 16kHz linear PCM (`libopus`), streams PCM simultaneously to on-device disk storage (`RecordingFileStore`) and the Cloud Run Live WebSocket proxy (`/api/live` via `Authorization: Bearer`), keeps execution alive across app switches/lock screen via an Android `ForegroundService` (`connectedDevice`), and uploads finalized WAVs non-blockingly in the background with a durable retry queue.
-2. **AI Provider Tier (Google Cloud Vertex AI — `global` / ADC)**:
-   - **Pass 1 (Streaming)**: `gemini-3.5-transcribe-live` via Vertex Live WebSocket proxy (`Verbatim` or `Smart` inline self-correction mode).
-   - **Pass 2 (Batch Diarization & Parallel Smart Pass)**: `gemini-3.5-transcribe` via Vertex REST with `audioTranscriptionConfig{diarization: true, wordTimestamp: true}` for speaker-separated turns. When `transcription_mode == "smart"`, a parallel standalone batch call (`diarization: false, wordTimestamp: false, mode: "SMART"`, omitting `languageCodes`) runs concurrently because Vertex AI's `mode: "SMART"` is mutually exclusive with diarization and word timestamps.
+2. **AI Provider Tier (Google Cloud Vertex AI — `us` Enterprise REP & `global` / ADC)**:
+   - **Pass 1 (Streaming)**: `gemini-transcribe-live-1` via Vertex AI Enterprise Live WebSocket proxy (`wss://aiplatform.us.rep.googleapis.com/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent`, `Verbatim` or `Smart` inline self-correction mode).
+   - **Pass 2 (Batch Diarization & Parallel Smart Pass)**: `gemini-transcribe-1` via the Vertex AI Enterprise Interactions API (`https://aiplatform.us.rep.googleapis.com/v1beta1/projects/{project}/locations/us/interactions`, `store: false`, `VerbatimTranscriptionMode` with `diarization_mode: "speaker"` and `timestamp_granularities: ["word"]`). When `transcription_mode == "smart"`, a parallel standalone Interactions call with `SmartTranscriptionMode` runs concurrently because Smart mode is mutually exclusive with diarization and word timestamps. (Legacy `gemini-3.5-transcribe` `:generateContent` remains supported via `GEMINI_MODEL` override.)
    - **Pass 3 (Title & Summary)**: `gemini-3.5-flash-lite` for concise 3–6 word titles and `gemini-4-hydrogen` (default, or `gemini-3.8-flash` via allowlisted `summary_model`; `thinkingLevel: "LOW"`) for plain-text summaries.
 3. **Backend Tier (Go `1.26.10` / Alpine `3.24` on Cloud Run)**: Authenticates every protected endpoint via Firebase Admin SDK (`Authorization: Bearer` header strictly) + Firestore `authorized_users` allowlist, relays `/api/live` WebSocket frames with a 32 MB bounded fallback PCM buffer for orphan recovery, orchestrates diarization/Smart/summary passes, persists WAVs in GCS and documents/segments in Firestore (`omi-pixel`, via `BulkWriter`), and serves the Lustrous Web Review SPA (`@ghchinoy/lustrous-lit@0.2.0`).
 
@@ -37,7 +37,7 @@ Omi BLE Audio -> Opus Decode -> 16kHz PCM -> Cloud Run /api/live (Bearer) -> Ver
 
 Pass 2 (Crash-Safe Disk + Non-Blocking Diarization):
 16kHz PCM -> RecordingFileStore (.pcm -> .wav + Pending Queue) -> Background POST /audio -> GCS WAV
-          -> Vertex 3.5 Transcribe (Diarized Turns [+ Parallel SMART Pass if mode=smart])
+          -> Vertex Gemini Transcribe 1 Interactions API (Diarized Turns [+ Parallel Smart Pass if mode=smart])
 
 Pass 3 (Metadata & Synthesis):
 [Smart Transcript +] Diarized Turns -> Gemini 3.5 Flash-Lite (Title) + Gemini 4 Hydrogen (Summary) -> Firestore Session
@@ -54,7 +54,7 @@ Pass 3 (Metadata & Synthesis):
 - On the Go backend, `POST /api/sessions/{id}/audio`:
   1. Persists WAV audio to `gs://<bucket>/sessions/{id}/audio.wav`.
   2. Supports optional `?async=true` returning `202 Accepted` with tracked `WaitGroup` graceful shutdown drain (default synchronous `200 OK` keeps Cloud Run request-based CPU 100% allocated with `--min-instances=0`).
-  3. Runs `gemini-3.5-transcribe` diarization (plus parallel standalone `mode=SMART` pass if `transcription_mode == "smart"`).
+  3. Runs `gemini-transcribe-1` diarization via the Interactions API (plus parallel standalone Smart pass if `transcription_mode == "smart"`).
   4. Synthesizes title (`gemini-3.5-flash-lite`) and plain-text summary (`gemini-4-hydrogen` default or allowlisted `gemini-3.8-flash` with `thinkingLevel: "LOW"`), prioritizing the Smart-corrected wording when available.
   5. Writes session metadata (`title`, `summary`, `smart_transcript`, `transcription_mode`, `status: "completed"`) and segments to Firestore via `BulkWriter`.
 
