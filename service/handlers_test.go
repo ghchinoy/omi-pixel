@@ -885,12 +885,9 @@ func TestWebSPALiveRegionMarkup(t *testing.T) {
 
 	body := rec.Body.String()
 	requiredMarkers := []string{
-		`.sr-only {`,
-		`id="sr-live-polite" class="sr-only" role="status" aria-live="polite" aria-atomic="true"`,
-		`id="sr-live-assertive" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"`,
+		`<lustrous-live-region id="app-live-region" region-role="status"></lustrous-live-region>`,
 		`id="dup-dialog-content"`,
-		`id="dup-sr-live-polite" class="sr-only" role="status" aria-live="polite" aria-atomic="true"`,
-		`id="dup-sr-live-assertive" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"`,
+		`<lustrous-live-region id="dup-live-region" region-role="status"></lustrous-live-region>`,
 		`function announceStatus(`,
 		`function renderLoadingState(`,
 		`function renderStatusBanner(`,
@@ -898,6 +895,17 @@ func TestWebSPALiveRegionMarkup(t *testing.T) {
 	for _, marker := range requiredMarkers {
 		if !strings.Contains(body, marker) {
 			t.Errorf("GET / body missing live-region marker %q", marker)
+		}
+	}
+	forbiddenMarkers := []string{
+		`id="sr-live-polite"`,
+		`id="sr-live-assertive"`,
+		`id="dup-sr-live-polite"`,
+		`id="dup-sr-live-assertive"`,
+	}
+	for _, marker := range forbiddenMarkers {
+		if strings.Contains(body, marker) {
+			t.Errorf("GET / body should not contain duplicate live-region marker %q", marker)
 		}
 	}
 }

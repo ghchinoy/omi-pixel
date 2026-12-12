@@ -265,17 +265,6 @@ const spaTemplate = `<!doctype html>
     .turn-speaker-btn:hover {
       opacity: 0.85;
     }
-    .sr-only {
-      position: absolute;
-      width: 1px;
-      height: 1px;
-      padding: 0;
-      margin: -1px;
-      overflow: hidden;
-      clip: rect(0, 0, 0, 0);
-      white-space: nowrap;
-      border: 0;
-    }
   </style>
 
   <!-- Firebase App & Auth SDKs (Compat) -->
@@ -313,12 +302,9 @@ const spaTemplate = `<!doctype html>
 
   <dialog id="dup-compare-dialog" class="dup-dialog" aria-labelledby="dup-dialog-title">
     <div id="dup-dialog-content"></div>
-    <div id="dup-sr-live-polite" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
-    <div id="dup-sr-live-assertive" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"></div>
+    <lustrous-live-region id="dup-live-region" region-role="status"></lustrous-live-region>
   </dialog>
-  <div id="sr-live-polite" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
-  <div id="sr-live-assertive" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"></div>
-  <lustrous-live-region id="app-live-region"></lustrous-live-region>
+  <lustrous-live-region id="app-live-region" region-role="status"></lustrous-live-region>
 
   <script type="module">
     import {
@@ -327,21 +313,18 @@ const spaTemplate = `<!doctype html>
       showSnack,
     } from "https://esm.sh/@ghchinoy/lustrous-lit@0.3.0";
 
+    let liveRegionCounter = 0;
     const liveRegionDebounceTimers = new Map();
-    const liveRegionPendingFrames = new Map();
     const liveRegionLastByDedupeKey = new Map();
 
-    function getLiveRegionElement(politeness) {
+    function getActiveLiveRegion() {
       const dupDialog = document.getElementById("dup-compare-dialog");
       const inModal = Boolean(dupDialog && dupDialog.open);
-      if (politeness === "assertive") {
-        return document.getElementById(inModal ? "dup-sr-live-assertive" : "sr-live-assertive");
-      }
-      return document.getElementById(inModal ? "dup-sr-live-polite" : "sr-live-polite");
+      return document.getElementById(inModal ? "dup-live-region" : "app-live-region");
     }
 
-    function commitLiveAnnouncement(politeness, text, dedupeKey) {
-      const region = getLiveRegionElement(politeness);
+    function commitLiveAnnouncement(text, dedupeKey) {
+      const region = getActiveLiveRegion();
       if (!region) return;
       if (dedupeKey) {
         if (liveRegionLastByDedupeKey.get(dedupeKey) === text) {
@@ -349,25 +332,17 @@ const spaTemplate = `<!doctype html>
         }
         liveRegionLastByDedupeKey.set(dedupeKey, text);
       }
-      const prevFrame = liveRegionPendingFrames.get(region.id);
-      if (prevFrame) {
-        cancelAnimationFrame(prevFrame);
-      }
-      region.textContent = "";
-      const frameId = requestAnimationFrame(() => {
-        liveRegionPendingFrames.delete(region.id);
-        region.textContent = text;
-      });
-      liveRegionPendingFrames.set(region.id, frameId);
+      liveRegionCounter += 1;
+      region.setAttribute("announcement-key", String(liveRegionCounter));
+      region.setAttribute("message", text);
     }
 
     function announceStatus(message, options = {}) {
       const text = typeof message === "string" ? message.trim() : "";
       if (!text) return;
-      const politeness = options.politeness === "assertive" ? "assertive" : "polite";
       const debounceMs = typeof options.debounceMs === "number" && options.debounceMs > 0 ? options.debounceMs : 0;
       const dedupeKey = typeof options.dedupeKey === "string" && options.dedupeKey ? options.dedupeKey : "";
-      const timerKey = dedupeKey || politeness;
+      const timerKey = dedupeKey || "default";
 
       if (liveRegionDebounceTimers.has(timerKey)) {
         clearTimeout(liveRegionDebounceTimers.get(timerKey));
@@ -377,19 +352,19 @@ const spaTemplate = `<!doctype html>
       if (debounceMs > 0) {
         const timerId = setTimeout(() => {
           liveRegionDebounceTimers.delete(timerKey);
-          commitLiveAnnouncement(politeness, text, dedupeKey);
+          commitLiveAnnouncement(text, dedupeKey);
         }, debounceMs);
         liveRegionDebounceTimers.set(timerKey, timerId);
       } else {
-        commitLiveAnnouncement(politeness, text, dedupeKey);
+        commitLiveAnnouncement(text, dedupeKey);
       }
     }
 
-    function clearModalLiveRegions() {
-      const polite = document.getElementById("dup-sr-live-polite");
-      const assertive = document.getElementById("dup-sr-live-assertive");
-      if (polite) polite.textContent = "";
-      if (assertive) assertive.textContent = "";
+    function clearModalLiveRegion() {
+      const region = document.getElementById("dup-live-region");
+      if (region) {
+        region.setAttribute("message", "");
+      }
       for (const key of Array.from(liveRegionLastByDedupeKey.keys())) {
         if (key.startsWith("modal-")) {
           liveRegionLastByDedupeKey.delete(key);
@@ -401,7 +376,6 @@ const spaTemplate = `<!doctype html>
       const text = message || "Loading…";
       if (options.announce !== false) {
         announceStatus(text, {
-          politeness: "polite",
           dedupeKey: options.dedupeKey,
           debounceMs: options.debounceMs,
         });
@@ -416,8 +390,7 @@ const spaTemplate = `<!doctype html>
 
     function renderStatusBanner(options = {}) {
       const variant = options.variant || "info";
-      const politeness = options.politeness || (variant === "error" ? "assertive" : "polite");
-      const role = options.role || (politeness === "assertive" ? "alert" : "status");
+      const role = options.role || (variant === "error" ? "alert" : "status");
       const attrs = ['role="' + escapeHtml(role) + '"', 'variant="' + escapeHtml(variant) + '"'];
       if (options.id) attrs.push('id="' + escapeHtml(options.id) + '"');
       if (options.icon) attrs.push('icon="' + escapeHtml(options.icon) + '"');
@@ -428,7 +401,6 @@ const spaTemplate = `<!doctype html>
       const announcement = options.announceText || [options.heading, options.message].filter(Boolean).join(". ");
       if (options.announce !== false && announcement) {
         announceStatus(announcement, {
-          politeness,
           dedupeKey: options.dedupeKey,
           debounceMs: options.debounceMs,
         });
@@ -673,14 +645,10 @@ const spaTemplate = `<!doctype html>
         if (silent && changedTransitions.length > 0) {
           const failedItem = changedTransitions.find((t) => t.status === "failed");
           if (failedItem) {
-            announceStatus("Conversation " + failedItem.title + " failed processing.", {
-              politeness: "assertive",
-            });
+            announceStatus("Conversation " + failedItem.title + " failed processing.");
           } else {
             const first = changedTransitions[0];
-            announceStatus("Conversation " + first.title + " status changed to " + first.status + ".", {
-              politeness: "polite",
-            });
+            announceStatus("Conversation " + first.title + " status changed to " + first.status + ".");
           }
         }
 
@@ -769,7 +737,6 @@ const spaTemplate = `<!doctype html>
           searchAnnouncement = countText + '. No conversations match "' + currentSearchQuery + '".';
         }
         announceStatus(searchAnnouncement, {
-          politeness: "polite",
           debounceMs: 300,
           dedupeKey: "session-search-results",
         });
@@ -1077,7 +1044,6 @@ const spaTemplate = `<!doctype html>
           });
         } else if (silent && statusChanged && s.status === "completed") {
           announceStatus("Conversation diarization completed.", {
-            politeness: "polite",
             dedupeKey: "session-detail-status:" + sessionId,
           });
         }
@@ -1314,7 +1280,7 @@ const spaTemplate = `<!doctype html>
       try {
         if (!silent) {
           if (statusText) statusText.textContent = "Loading audio…";
-          announceStatus("Loading session audio…", { politeness: "polite", dedupeKey });
+          announceStatus("Loading session audio…", { dedupeKey });
         }
         const resp = await fetch("/api/sessions/" + sessionId + "/audio", {
           headers: { "Authorization": "Bearer " + currentIdToken },
@@ -1329,7 +1295,7 @@ const spaTemplate = `<!doctype html>
         if (!resp.ok) {
           const errMsg = "Audio unavailable (HTTP " + resp.status + ")";
           if (statusText) statusText.textContent = errMsg;
-          announceStatus(errMsg, { politeness: "assertive", dedupeKey });
+          announceStatus(errMsg, { dedupeKey });
           return;
         }
 
@@ -1338,12 +1304,12 @@ const spaTemplate = `<!doctype html>
         player.src = blobUrl;
         const readyMsg = "Audio loaded (" + (blob.size / 1024 / 1024).toFixed(1) + " MB)";
         if (statusText) statusText.textContent = readyMsg;
-        announceStatus(readyMsg, { politeness: "polite", dedupeKey });
+        announceStatus(readyMsg, { dedupeKey });
       } catch (e) {
         console.error("Failed to load audio stream", e);
         const errMsg = "Audio stream error";
         if (statusText) statusText.textContent = errMsg;
-        announceStatus(errMsg, { politeness: "assertive", dedupeKey });
+        announceStatus(errMsg, { dedupeKey });
       }
     }
 
@@ -1489,7 +1455,7 @@ const spaTemplate = `<!doctype html>
       try {
         const loadingMsg = "Loading audio…";
         if (statusEl) statusEl.textContent = loadingMsg;
-        announceStatus(prefix + loadingMsg, { politeness: "polite", dedupeKey });
+        announceStatus(prefix + loadingMsg, { dedupeKey });
         const headers = {};
         if (currentIdToken) {
           headers["Authorization"] = "Bearer " + currentIdToken;
@@ -1498,7 +1464,7 @@ const spaTemplate = `<!doctype html>
         if (!resp.ok) {
           const errMsg = "Audio unavailable (HTTP " + resp.status + ")";
           if (statusEl) statusEl.textContent = errMsg;
-          announceStatus(prefix + errMsg, { politeness: "assertive", dedupeKey });
+          announceStatus(prefix + errMsg, { dedupeKey });
           return;
         }
         const blob = await resp.blob();
@@ -1507,12 +1473,12 @@ const spaTemplate = `<!doctype html>
         player.src = url;
         const readyMsg = "Audio ready (" + (blob.size / (1024 * 1024)).toFixed(2) + " MB)";
         if (statusEl) statusEl.textContent = readyMsg;
-        announceStatus(prefix + readyMsg, { politeness: "polite", dedupeKey });
+        announceStatus(prefix + readyMsg, { dedupeKey });
       } catch (e) {
         console.error("Failed to load duplicate modal audio", e);
         const errMsg = "Audio load error";
         if (statusEl) statusEl.textContent = errMsg;
-        announceStatus(prefix + errMsg, { politeness: "assertive", dedupeKey });
+        announceStatus(prefix + errMsg, { dedupeKey });
       }
     }
 
@@ -1531,10 +1497,10 @@ const spaTemplate = `<!doctype html>
       if (!dialog || !content) return;
 
       cleanupDupBlobUrls();
-      clearModalLiveRegions();
+      clearModalLiveRegion();
       dialog.onclose = () => {
         cleanupDupBlobUrls();
-        clearModalLiveRegions();
+        clearModalLiveRegion();
       };
       if (!dialog.open) dialog.showModal();
 
