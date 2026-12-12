@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/mail"
 	"regexp"
 	"slices"
 	"strconv"
@@ -25,7 +26,36 @@ const (
 	maxAudioBodyBytes = 50 << 20 // 50 MB
 )
 
-var validSessionIDRe = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+var (
+	validSessionIDRe = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+	// Firebase UIDs are 1-128 characters of ASCII alphanumerics, hyphens, or underscores.
+	validShareUIDRe = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
+)
+
+// normalizeShareRecipient validates and normalizes a shared_with entry.
+// Recipients must be either a bare email address (normalized to lowercase)
+// or a Firebase UID (1-128 chars of [a-zA-Z0-9_-], preserving case).
+func normalizeShareRecipient(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > 254 {
+		return "", false
+	}
+	if strings.Contains(trimmed, "@") {
+		addr, err := mail.ParseAddress(trimmed)
+		if err != nil || addr.Name != "" || addr.Address != trimmed {
+			return "", false
+		}
+		parts := strings.SplitN(trimmed, "@", 2)
+		if len(parts) != 2 || parts[0] == "" || !strings.Contains(parts[1], ".") {
+			return "", false
+		}
+		return strings.ToLower(trimmed), true
+	}
+	if !validShareUIDRe.MatchString(trimmed) {
+		return "", false
+	}
+	return trimmed, true
+}
 
 func isValidSessionID(id string) bool {
 	return validSessionIDRe.MatchString(id)
@@ -845,15 +875,15 @@ func (s *Server) handleUpdateSharing(w http.ResponseWriter, r *http.Request) {
 	seen := make(map[string]bool, len(req.SharedWith))
 	normalized := make([]string, 0, len(req.SharedWith))
 	for _, raw := range req.SharedWith {
-		entry := strings.ToLower(strings.TrimSpace(raw))
-		if entry == "" {
+		if strings.TrimSpace(raw) == "" {
 			continue
 		}
-		if len(entry) > 254 {
-			http.Error(w, "invalid recipient in shared_with", http.StatusBadRequest)
+		entry, valid := normalizeShareRecipient(raw)
+		if !valid {
+			http.Error(w, "invalid recipient in shared_with: must be a valid email address or UID", http.StatusBadRequest)
 			return
 		}
-		if entry == ownerEmail || strings.TrimSpace(raw) == session.OwnerUID {
+		if entry == ownerEmail || entry == session.OwnerUID {
 			continue
 		}
 		if !seen[entry] {

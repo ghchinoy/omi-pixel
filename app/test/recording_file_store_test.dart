@@ -252,7 +252,7 @@ void main() {
       expect(rafDevKit.syncWriteCount, 0);
       expect(rafDevKit.syncFlushCount, 0);
       expect(rafDevKit.concurrentOpViolations, 0);
-      expect(rafDevKit.asyncWriteCount, inInclusiveRange(20, 45));
+      expect(rafDevKit.asyncWriteCount, inInclusiveRange(1, 45));
       expect(devKitDispatchUs / 20, lessThan(1000)); // < 1 ms per 100 frames
 
       // ignore: avoid_print

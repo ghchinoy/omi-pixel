@@ -105,6 +105,9 @@ func canReadSession(session *Session, callerUID, callerEmail string, isAdmin boo
 		return false
 	}
 	if session.OwnerUID == "" {
+		if isSharedWith(session, callerUID, callerEmail) {
+			return true
+		}
 		return isAdmin
 	}
 	if session.OwnerUID == callerUID {

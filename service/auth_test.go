@@ -2,14 +2,578 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
+	"firebase.google.com/go/v4/auth"
 	"omi-pixel-service/web"
 )
+
+type mockTokenVerifier struct {
+	fn    func(ctx context.Context, idToken string) (*auth.Token, error)
+	calls int
+}
+
+func (m *mockTokenVerifier) VerifyIDTokenAndCheckRevoked(ctx context.Context, idToken string) (*auth.Token, error) {
+	m.calls++
+	return m.fn(ctx, idToken)
+}
+
+type allowlistStore struct {
+	*MemoryStore
+	allowed      map[string]bool
+	authzQueries int
+}
+
+func newAllowlistStore(allowedEmails ...string) *allowlistStore {
+	allowed := make(map[string]bool, len(allowedEmails))
+	for _, e := range allowedEmails {
+		allowed[strings.ToLower(strings.TrimSpace(e))] = true
+	}
+	return &allowlistStore{
+		MemoryStore: NewMemoryStore(),
+		allowed:     allowed,
+	}
+}
+
+func (s *allowlistStore) IsAuthorizedUser(_ context.Context, email string) (bool, error) {
+	s.authzQueries++
+	return s.allowed[strings.ToLower(strings.TrimSpace(email))], nil
+}
+
+func (s *allowlistStore) GetAuthorizedUserRole(_ context.Context, email string) (string, bool, error) {
+	s.authzQueries++
+	if s.allowed[strings.ToLower(strings.TrimSpace(email))] {
+		return "member", true, nil
+	}
+	return "", false, nil
+}
+
+func newTestAuthenticator(verifier idTokenVerifier, store Store) *Authenticator {
+	return &Authenticator{
+		authClient: verifier,
+		store:      store,
+		disabled:   false,
+		cache:      make(map[string]authCacheEntry),
+		lastFlush:  time.Now(),
+	}
+}
+
+func TestVerifyToken_ClaimsAndErrors(t *testing.T) {
+	tests := []struct {
+		name      string
+		idToken   string
+		token     *auth.Token
+		verifyErr error
+		wantEmail string
+		wantUID   string
+		wantErr   error
+	}{
+		{
+			name:    "valid verified token",
+			idToken: "valid-jwt",
+			token: &auth.Token{
+				UID: "uid-123",
+				Claims: map[string]any{
+					"email":          "allowlisted@example.com",
+					"email_verified": true,
+				},
+			},
+			wantEmail: "allowlisted@example.com",
+			wantUID:   "uid-123",
+		},
+		{
+			name:    "unverified email false",
+			idToken: "unverified-jwt",
+			token: &auth.Token{
+				UID: "uid-123",
+				Claims: map[string]any{
+					"email":          "allowlisted@example.com",
+					"email_verified": false,
+				},
+			},
+			wantErr: errEmailNotVerified,
+		},
+		{
+			name:    "missing email_verified claim",
+			idToken: "missing-verified-jwt",
+			token: &auth.Token{
+				UID: "uid-123",
+				Claims: map[string]any{
+					"email": "allowlisted@example.com",
+				},
+			},
+			wantErr: errEmailNotVerified,
+		},
+		{
+			name:    "non-bool email_verified claim",
+			idToken: "string-verified-jwt",
+			token: &auth.Token{
+				UID: "uid-123",
+				Claims: map[string]any{
+					"email":          "allowlisted@example.com",
+					"email_verified": "true",
+				},
+			},
+			wantErr: errEmailNotVerified,
+		},
+		{
+			name:    "empty email claim",
+			idToken: "empty-email-jwt",
+			token: &auth.Token{
+				UID: "uid-123",
+				Claims: map[string]any{
+					"email":          "",
+					"email_verified": true,
+				},
+			},
+			wantErr: errMissingEmail,
+		},
+		{
+			name:    "whitespace email claim",
+			idToken: "whitespace-email-jwt",
+			token: &auth.Token{
+				UID: "uid-123",
+				Claims: map[string]any{
+					"email":          "   ",
+					"email_verified": true,
+				},
+			},
+			wantErr: errMissingEmail,
+		},
+		{
+			name:    "missing email claim",
+			idToken: "missing-email-jwt",
+			token: &auth.Token{
+				UID: "uid-123",
+				Claims: map[string]any{
+					"email_verified": true,
+				},
+			},
+			wantErr: errMissingEmail,
+		},
+		{
+			name:    "empty idToken",
+			idToken: "",
+			wantErr: errMissingToken,
+		},
+		{
+			name:      "internal sdk error is masked",
+			idToken:   "bad-jwt",
+			verifyErr: errors.New(`Post "https://identitytoolkit.googleapis.com/v1/projects/secret-proj/accounts:lookup": dial tcp timeout`),
+			wantErr:   errInvalidToken,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			verifier := &mockTokenVerifier{
+				fn: func(_ context.Context, _ string) (*auth.Token, error) {
+					return tc.token, tc.verifyErr
+				},
+			}
+			a := newTestAuthenticator(verifier, NewMemoryStore())
+
+			email, uid, err := a.VerifyToken(t.Context(), tc.idToken)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("VerifyToken() error = %v, want %v", err, tc.wantErr)
+				}
+				if email != "" || uid != "" {
+					t.Errorf("VerifyToken() returned email=%q uid=%q on error, want empty", email, uid)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("VerifyToken() unexpected error = %v", err)
+			}
+			if email != tc.wantEmail || uid != tc.wantUID {
+				t.Errorf("VerifyToken() = (%q, %q), want (%q, %q)", email, uid, tc.wantEmail, tc.wantUID)
+			}
+			if verifier.calls != 1 {
+				t.Errorf("VerifyIDTokenAndCheckRevoked called %d times, want 1", verifier.calls)
+			}
+		})
+	}
+}
+
+func TestVerifyToken_DisabledBypass(t *testing.T) {
+	a, err := NewAuthenticator(t.Context(), "test-proj", NewMemoryStore(), true)
+	if err != nil {
+		t.Fatalf("NewAuthenticator(disabled=true) error = %v", err)
+	}
+
+	email, uid, err := a.VerifyToken(t.Context(), "")
+	if err != nil {
+		t.Fatalf("VerifyToken() with disabled=true error = %v", err)
+	}
+	if email != "dev-user@localhost" || uid != "dev-user-uid" {
+		t.Errorf("VerifyToken() = (%q, %q), want (%q, %q)", email, uid, "dev-user@localhost", "dev-user-uid")
+	}
+
+	var gotEmail, gotUID string
+	handler := a.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotEmail, _ = r.Context().Value(userEmailContextKey).(string)
+		gotUID, _ = r.Context().Value(userUIDContextKey).(string)
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	req := httptest.NewRequest(http.MethodGet, "/api/sessions", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
+	}
+	if gotEmail != "dev-user@localhost" || gotUID != "dev-user-uid" {
+		t.Errorf("context = (%q, %q), want (%q, %q)", gotEmail, gotUID, "dev-user@localhost", "dev-user-uid")
+	}
+}
+
+func TestAuthMiddleware_EnforcesVerifiedEmailAllowlistAndMasksErrors(t *testing.T) {
+	t.Run("unverified email returns 401 before allowlist check", func(t *testing.T) {
+		store := newAllowlistStore("allowlisted@example.com")
+		verifier := &mockTokenVerifier{
+			fn: func(_ context.Context, _ string) (*auth.Token, error) {
+				return &auth.Token{
+					UID: "uid-unverified",
+					Claims: map[string]any{
+						"email":          "allowlisted@example.com",
+						"email_verified": false,
+					},
+				}, nil
+			},
+		}
+		a := newTestAuthenticator(verifier, store)
+		handler := a.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+
+		req := httptest.NewRequest(http.MethodGet, "/api/sessions", nil)
+		req.Header.Set("Authorization", "Bearer unverified-token")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want %d (body: %s)", rec.Code, http.StatusUnauthorized, rec.Body.String())
+		}
+		if store.authzQueries != 0 {
+			t.Errorf("IsAuthorizedUser called %d times, want 0", store.authzQueries)
+		}
+		var resp map[string]string
+		if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+			t.Fatalf("Decode response error = %v", err)
+		}
+		if !strings.HasPrefix(resp["error"], "Unauthorized:") {
+			t.Errorf("error = %q, want prefix %q", resp["error"], "Unauthorized:")
+		}
+	})
+
+	t.Run("empty email returns 401 before allowlist check", func(t *testing.T) {
+		store := newAllowlistStore("allowlisted@example.com")
+		verifier := &mockTokenVerifier{
+			fn: func(_ context.Context, _ string) (*auth.Token, error) {
+				return &auth.Token{
+					UID: "uid-empty-email",
+					Claims: map[string]any{
+						"email":          "",
+						"email_verified": true,
+					},
+				}, nil
+			},
+		}
+		a := newTestAuthenticator(verifier, store)
+		handler := a.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+
+		req := httptest.NewRequest(http.MethodGet, "/api/sessions", nil)
+		req.Header.Set("Authorization", "Bearer empty-email-token")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want %d (body: %s)", rec.Code, http.StatusUnauthorized, rec.Body.String())
+		}
+		if store.authzQueries != 0 {
+			t.Errorf("IsAuthorizedUser called %d times, want 0", store.authzQueries)
+		}
+	})
+
+	t.Run("internal SDK error string is not leaked in 401 body", func(t *testing.T) {
+		store := newAllowlistStore("allowlisted@example.com")
+		verifier := &mockTokenVerifier{
+			fn: func(_ context.Context, _ string) (*auth.Token, error) {
+				return nil, errors.New(`internal-sdk-secret-project-123: https://identitytoolkit.googleapis.com/internal`)
+			},
+		}
+		a := newTestAuthenticator(verifier, store)
+		handler := a.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+
+		req := httptest.NewRequest(http.MethodGet, "/api/sessions", nil)
+		req.Header.Set("Authorization", "Bearer bad-token")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want %d", rec.Code, http.StatusUnauthorized)
+		}
+		body := rec.Body.String()
+		if strings.Contains(body, "internal-sdk-secret-project-123") || strings.Contains(body, "identitytoolkit") {
+			t.Errorf("401 response leaked internal SDK error: %s", body)
+		}
+		var resp map[string]string
+		if err := json.Unmarshal([]byte(body), &resp); err != nil {
+			t.Fatalf("Unmarshal response error = %v", err)
+		}
+		if resp["error"] != "Unauthorized: invalid or expired token" {
+			t.Errorf("error = %q, want %q", resp["error"], "Unauthorized: invalid or expired token")
+		}
+	})
+
+	t.Run("verified non-allowlisted user returns 403", func(t *testing.T) {
+		store := newAllowlistStore("allowlisted@example.com")
+		verifier := &mockTokenVerifier{
+			fn: func(_ context.Context, _ string) (*auth.Token, error) {
+				return &auth.Token{
+					UID: "uid-other",
+					Claims: map[string]any{
+						"email":          "outsider@example.com",
+						"email_verified": true,
+					},
+				}, nil
+			},
+		}
+		a := newTestAuthenticator(verifier, store)
+		handler := a.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+
+		req := httptest.NewRequest(http.MethodGet, "/api/sessions", nil)
+		req.Header.Set("Authorization", "Bearer valid-outsider-token")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want %d (body: %s)", rec.Code, http.StatusForbidden, rec.Body.String())
+		}
+	})
+
+	t.Run("verified allowlisted user returns 200 with context", func(t *testing.T) {
+		store := newAllowlistStore("allowlisted@example.com")
+		verifier := &mockTokenVerifier{
+			fn: func(_ context.Context, _ string) (*auth.Token, error) {
+				return &auth.Token{
+					UID: "uid-ok",
+					Claims: map[string]any{
+						"email":          "allowlisted@example.com",
+						"email_verified": true,
+					},
+				}, nil
+			},
+		}
+		a := newTestAuthenticator(verifier, store)
+		var gotEmail, gotUID string
+		handler := a.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotEmail, _ = r.Context().Value(userEmailContextKey).(string)
+			gotUID, _ = r.Context().Value(userUIDContextKey).(string)
+			w.WriteHeader(http.StatusOK)
+		}))
+
+		req := httptest.NewRequest(http.MethodGet, "/api/sessions", nil)
+		req.Header.Set("Authorization", "Bearer valid-token")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want %d (body: %s)", rec.Code, http.StatusOK, rec.Body.String())
+		}
+		if gotEmail != "allowlisted@example.com" || gotUID != "uid-ok" {
+			t.Errorf("context = (%q, %q), want (%q, %q)", gotEmail, gotUID, "allowlisted@example.com", "uid-ok")
+		}
+	})
+}
+
+// buildUnsignedEmulatorJWT creates an unsigned JWT ("alg":"none") accepted by the
+// Firebase Go SDK when FIREBASE_AUTH_EMULATOR_HOST is configured.
+func buildUnsignedEmulatorJWT(t *testing.T, claims map[string]any) string {
+	t.Helper()
+	headerJSON, err := json.Marshal(map[string]any{
+		"alg": "none",
+		"typ": "JWT",
+	})
+	if err != nil {
+		t.Fatalf("Marshal header: %v", err)
+	}
+	payloadJSON, err := json.Marshal(claims)
+	if err != nil {
+		t.Fatalf("Marshal payload: %v", err)
+	}
+	return base64.RawURLEncoding.EncodeToString(headerJSON) + "." +
+		base64.RawURLEncoding.EncodeToString(payloadJSON) + "."
+}
+
+func TestFirebaseAuthEmulator_VerifiedUnverifiedRevokedAndDisabled(t *testing.T) {
+	const projectID = "test-omi-pixel"
+	now := time.Now().Unix()
+
+	type emulatorUser struct {
+		LocalID    string `json:"localId"`
+		Email      string `json:"email"`
+		Disabled   bool   `json:"disabled"`
+		ValidSince string `json:"validSince"`
+	}
+
+	users := map[string]emulatorUser{
+		"uid-active": {
+			LocalID:    "uid-active",
+			Email:      "allowlisted@example.com",
+			Disabled:   false,
+			ValidSince: strconv.FormatInt(now-3600, 10),
+		},
+		"uid-revoked": {
+			LocalID:    "uid-revoked",
+			Email:      "allowlisted@example.com",
+			Disabled:   false,
+			ValidSince: strconv.FormatInt(now+3600, 10), // tokens issued before validSince are revoked
+		},
+		"uid-disabled": {
+			LocalID:    "uid-disabled",
+			Email:      "allowlisted@example.com",
+			Disabled:   true,
+			ValidSince: strconv.FormatInt(now-3600, 10),
+		},
+	}
+
+	emulator := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var reqBody struct {
+			LocalID []string `json:"localId"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		var found []emulatorUser
+		for _, id := range reqBody.LocalID {
+			if u, ok := users[id]; ok {
+				found = append(found, u)
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"users": found})
+	}))
+	defer emulator.Close()
+
+	t.Setenv("FIREBASE_AUTH_EMULATOR_HOST", strings.TrimPrefix(emulator.URL, "http://"))
+
+	store := newAllowlistStore("allowlisted@example.com")
+	authenticator, err := NewAuthenticator(t.Context(), projectID, store, false)
+	if err != nil {
+		t.Fatalf("NewAuthenticator(emulator) error = %v", err)
+	}
+
+	spaTmpl, err := web.ParseTemplates()
+	if err != nil {
+		t.Fatalf("ParseTemplates error = %v", err)
+	}
+	srv := NewServer(store, &NoopAudioStore{}, nil, nil, authenticator, spaTmpl, web.DefaultWebConfig)
+	handler := srv.Routes()
+
+	baseClaims := func(uid, email string, emailVerified bool) map[string]any {
+		return map[string]any{
+			"iss":            "https://securetoken.google.com/" + projectID,
+			"aud":            projectID,
+			"sub":            uid,
+			"user_id":        uid,
+			"iat":            now - 60,
+			"exp":            now + 3600,
+			"auth_time":      now - 60,
+			"email":          email,
+			"email_verified": emailVerified,
+		}
+	}
+
+	// 1. Control: GET /api/sessions with no Authorization header -> HTTP 401
+	t.Run("no authorization header returns 401", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/sessions", nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want %d (body: %s)", rec.Code, http.StatusUnauthorized, rec.Body.String())
+		}
+	})
+
+	// 2. Control: verified + active + allowlisted -> HTTP 200
+	t.Run("verified active allowlisted token returns 200", func(t *testing.T) {
+		jwt := buildUnsignedEmulatorJWT(t, baseClaims("uid-active", "allowlisted@example.com", true))
+		req := httptest.NewRequest(http.MethodGet, "/api/sessions", nil)
+		req.Header.Set("Authorization", "Bearer "+jwt)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want %d (body: %s)", rec.Code, http.StatusOK, rec.Body.String())
+		}
+	})
+
+	// 3. Regression check: email_verified=false -> HTTP 401
+	t.Run("unverified email token returns 401", func(t *testing.T) {
+		jwt := buildUnsignedEmulatorJWT(t, baseClaims("uid-active", "allowlisted@example.com", false))
+		req := httptest.NewRequest(http.MethodGet, "/api/sessions", nil)
+		req.Header.Set("Authorization", "Bearer "+jwt)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want %d (body: %s)", rec.Code, http.StatusUnauthorized, rec.Body.String())
+		}
+	})
+
+	// 4. Revoked token -> HTTP 401
+	t.Run("revoked user token returns 401", func(t *testing.T) {
+		jwt := buildUnsignedEmulatorJWT(t, baseClaims("uid-revoked", "allowlisted@example.com", true))
+		req := httptest.NewRequest(http.MethodGet, "/api/sessions", nil)
+		req.Header.Set("Authorization", "Bearer "+jwt)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want %d (body: %s)", rec.Code, http.StatusUnauthorized, rec.Body.String())
+		}
+		var resp map[string]string
+		if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+			t.Fatalf("Decode error = %v", err)
+		}
+		if resp["error"] != "Unauthorized: token has been revoked" {
+			t.Errorf("error = %q, want %q", resp["error"], "Unauthorized: token has been revoked")
+		}
+	})
+
+	// 5. Disabled user -> HTTP 401
+	t.Run("disabled user token returns 401", func(t *testing.T) {
+		jwt := buildUnsignedEmulatorJWT(t, baseClaims("uid-disabled", "allowlisted@example.com", true))
+		req := httptest.NewRequest(http.MethodGet, "/api/sessions", nil)
+		req.Header.Set("Authorization", "Bearer "+jwt)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want %d (body: %s)", rec.Code, http.StatusUnauthorized, rec.Body.String())
+		}
+		var resp map[string]string
+		if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+			t.Fatalf("Decode error = %v", err)
+		}
+		if resp["error"] != "Unauthorized: user account is disabled" {
+			t.Errorf("error = %q, want %q", resp["error"], "Unauthorized: user account is disabled")
+		}
+	})
+}
 
 type closeTrackingStore struct {
 	*MemoryStore

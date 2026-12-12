@@ -1366,4 +1366,203 @@ func TestSessionTranscriptSharing(t *testing.T) {
 	if bAfterRec.Code != http.StatusForbidden {
 		t.Errorf("revoked User B GET status = %d, want %d", bAfterRec.Code, http.StatusForbidden)
 	}
+
+	// Malformed recipient entries in PATCH /sharing are rejected with 400
+	for _, badBody := range []string{
+		`{"shared_with":["not an email"]}`,
+		`{"shared_with":["Alice <alice@example.com>"]}`,
+		`{"shared_with":["missing-domain@"]}`,
+		`{"shared_with":["@missing-local.com"]}`,
+		`{"shared_with":["user@nodot"]}`,
+		`{"shared_with":["bad/uid!"]}`,
+	} {
+		badReq := asCaller(
+			httptest.NewRequest(http.MethodPatch, "/api/sessions/sess_shared_1/sharing", bytes.NewReader([]byte(badBody))),
+			"uid-a", "a@example.com", "member",
+		)
+		badReq.Header.Set("Content-Type", "application/json")
+		badRec := httptest.NewRecorder()
+		handler.ServeHTTP(badRec, badReq)
+		if badRec.Code != http.StatusBadRequest {
+			t.Errorf("PATCH /sharing with %s status = %d, want %d (body: %s)", badBody, badRec.Code, http.StatusBadRequest, badRec.Body.String())
+		}
+	}
+
+	// Valid Firebase UID recipient is accepted with case preserved
+	uidShareReq := asCaller(
+		httptest.NewRequest(http.MethodPatch, "/api/sessions/sess_shared_1/sharing", bytes.NewReader([]byte(`{"shared_with":["UidCase_123"]}`))),
+		"uid-a", "a@example.com", "member",
+	)
+	uidShareReq.Header.Set("Content-Type", "application/json")
+	uidShareRec := httptest.NewRecorder()
+	handler.ServeHTTP(uidShareRec, uidShareReq)
+	if uidShareRec.Code != http.StatusOK {
+		t.Fatalf("PATCH /sharing with valid UID status = %d, want %d (body: %s)", uidShareRec.Code, http.StatusOK, uidShareRec.Body.String())
+	}
+	var uidUpdated Session
+	if err := json.NewDecoder(uidShareRec.Body).Decode(&uidUpdated); err != nil {
+		t.Fatalf("decode UID sharing response: %v", err)
+	}
+	if len(uidUpdated.SharedWith) != 1 || uidUpdated.SharedWith[0] != "UidCase_123" {
+		t.Errorf("uidUpdated.SharedWith = %v, want [UidCase_123]", uidUpdated.SharedWith)
+	}
+}
+
+func TestLegacySessionSharedWithNonAdmin(t *testing.T) {
+	ctx := t.Context()
+	store := NewMemoryStore()
+	audioStore := &NoopAudioStore{}
+	srv := NewServer(store, audioStore, nil, nil, nil, nil, web.DefaultWebConfig)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/sessions", srv.handleListSessions)
+	mux.HandleFunc("GET /api/sessions/{id}", srv.handleGetSession)
+	mux.HandleFunc("GET /api/sessions/{id}/audio", srv.handleDownloadAudio)
+	mux.HandleFunc("PATCH /api/sessions/{id}/sharing", srv.handleUpdateSharing)
+	mux.HandleFunc("DELETE /api/sessions/{id}", srv.handleDeleteSession)
+
+	asCaller := func(req *http.Request, uid, email, role string) *http.Request {
+		return req.WithContext(ContextWithCaller(req.Context(), uid, email, role))
+	}
+
+	// Seed a legacy un-backfilled session (empty OwnerUID) with segments and audio
+	_ = store.SaveSession(ctx, &Session{
+		ID:       "sess_legacy_shared",
+		OwnerUID: "",
+		Title:    "Legacy Recording",
+		Status:   StatusCompleted,
+	})
+	_ = store.SaveSegments(ctx, "sess_legacy_shared", []Segment{
+		{Speaker: "Speaker 1", SpeakerID: 0, Text: "Legacy shared transcript", Start: 0, End: 2},
+	})
+	wav := buildPCM16WAV(make([]byte, 3200), 16000, 1)
+	if _, err := audioStore.UploadWAV(ctx, "sess_legacy_shared", wav); err != nil {
+		t.Fatalf("UploadWAV failed: %v", err)
+	}
+
+	// Before sharing, non-admin member gets 403
+	preReq := asCaller(httptest.NewRequest(http.MethodGet, "/api/sessions/sess_legacy_shared", nil), "uid-member", "member@example.com", "member")
+	preRec := httptest.NewRecorder()
+	mux.ServeHTTP(preRec, preReq)
+	if preRec.Code != http.StatusForbidden {
+		t.Fatalf("unshared member GET legacy session status = %d, want %d", preRec.Code, http.StatusForbidden)
+	}
+
+	// Admin shares legacy session with non-admin member via PATCH /api/sessions/{id}/sharing
+	shareReq := asCaller(
+		httptest.NewRequest(http.MethodPatch, "/api/sessions/sess_legacy_shared/sharing", bytes.NewReader([]byte(`{"shared_with":["member@example.com"]}`))),
+		"uid-admin", "admin@example.com", "admin",
+	)
+	shareReq.Header.Set("Content-Type", "application/json")
+	shareRec := httptest.NewRecorder()
+	mux.ServeHTTP(shareRec, shareReq)
+	if shareRec.Code != http.StatusOK {
+		t.Fatalf("admin PATCH /sharing on legacy session status = %d, want %d (body: %s)", shareRec.Code, http.StatusOK, shareRec.Body.String())
+	}
+
+	// Shared non-admin member can list, read detail, and download audio for the legacy session
+	listReq := asCaller(httptest.NewRequest(http.MethodGet, "/api/sessions", nil), "uid-member", "member@example.com", "member")
+	listRec := httptest.NewRecorder()
+	mux.ServeHTTP(listRec, listReq)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("shared member GET /api/sessions status = %d, want %d", listRec.Code, http.StatusOK)
+	}
+	var listed []*Session
+	if err := json.NewDecoder(listRec.Body).Decode(&listed); err != nil {
+		t.Fatalf("decode list: %v", err)
+	}
+	if len(listed) != 1 || listed[0].ID != "sess_legacy_shared" {
+		t.Errorf("shared member GET /api/sessions = %+v, want [sess_legacy_shared]", listed)
+	}
+
+	getReq := asCaller(httptest.NewRequest(http.MethodGet, "/api/sessions/sess_legacy_shared", nil), "uid-member", "member@example.com", "member")
+	getRec := httptest.NewRecorder()
+	mux.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK {
+		t.Errorf("shared member GET legacy session status = %d, want %d (body: %s)", getRec.Code, http.StatusOK, getRec.Body.String())
+	}
+
+	audioReq := asCaller(httptest.NewRequest(http.MethodGet, "/api/sessions/sess_legacy_shared/audio", nil), "uid-member", "member@example.com", "member")
+	audioRec := httptest.NewRecorder()
+	mux.ServeHTTP(audioRec, audioReq)
+	if audioRec.Code != http.StatusOK {
+		t.Errorf("shared member GET legacy session audio status = %d, want %d", audioRec.Code, http.StatusOK)
+	}
+
+	// Shared non-admin member remains read-only (cannot delete or re-share legacy session)
+	delReq := asCaller(httptest.NewRequest(http.MethodDelete, "/api/sessions/sess_legacy_shared", nil), "uid-member", "member@example.com", "member")
+	delRec := httptest.NewRecorder()
+	mux.ServeHTTP(delRec, delReq)
+	if delRec.Code != http.StatusForbidden {
+		t.Errorf("shared member DELETE legacy session status = %d, want %d", delRec.Code, http.StatusForbidden)
+	}
+
+	reshareReq := asCaller(
+		httptest.NewRequest(http.MethodPatch, "/api/sessions/sess_legacy_shared/sharing", bytes.NewReader([]byte(`{"shared_with":[]}`))),
+		"uid-member", "member@example.com", "member",
+	)
+	reshareReq.Header.Set("Content-Type", "application/json")
+	reshareRec := httptest.NewRecorder()
+	mux.ServeHTTP(reshareRec, reshareReq)
+	if reshareRec.Code != http.StatusForbidden {
+		t.Errorf("shared member PATCH /sharing legacy session status = %d, want %d", reshareRec.Code, http.StatusForbidden)
+	}
+
+	// Unshared non-admin still gets 403
+	otherReq := asCaller(httptest.NewRequest(http.MethodGet, "/api/sessions/sess_legacy_shared", nil), "uid-other", "other@example.com", "member")
+	otherRec := httptest.NewRecorder()
+	mux.ServeHTTP(otherRec, otherReq)
+	if otherRec.Code != http.StatusForbidden {
+		t.Errorf("unshared non-admin GET legacy session status = %d, want %d", otherRec.Code, http.StatusForbidden)
+	}
+}
+
+func TestSpeakerRosterAccessibilityMarkup(t *testing.T) {
+	ctx := t.Context()
+	store := NewMemoryStore()
+	auth, err := NewAuthenticator(ctx, "test-proj", store, true)
+	if err != nil {
+		t.Fatalf("NewAuthenticator failed: %v", err)
+	}
+	spaTmpl, err := web.ParseTemplates()
+	if err != nil {
+		t.Fatalf("ParseTemplates failed: %v", err)
+	}
+
+	server := NewServer(store, &NoopAudioStore{}, nil, nil, auth, spaTmpl, web.DefaultWebConfig)
+	handler := server.Routes()
+
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / status = %d, want %d", rec.Code, http.StatusOK)
+	}
+
+	body := rec.Body.String()
+	for _, want := range []string{
+		`class="speaker-save-btn"`,
+		`aria-label="Save name for ' + escapeHtml(sp.displayName) + '"`,
+		`<lustrous-togglable-button class="speaker-me-btn"`,
+		`(sp.isUser ? ' selected' : '')`,
+		`aria-label="Me for ' + escapeHtml(sp.displayName) + '"`,
+		`<span aria-hidden="true"> ✓</span>`,
+		`addEventListener("lustrous-change"`,
+		`'.speaker-me-btn[data-speaker-id="' + speakerId + '"]'`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("GET / SPA template missing speaker roster accessibility marker %q", want)
+		}
+	}
+
+	for _, unwanted := range []string{
+		`<lustrous-button class="speaker-me-btn"`,
+		`<button type="button" class="speaker-me-btn"`,
+		`.speaker-me-btn {`,
+	} {
+		if strings.Contains(body, unwanted) {
+			t.Errorf("GET / SPA template unexpectedly contains %q, want <lustrous-togglable-button>", unwanted)
+		}
+	}
 }
