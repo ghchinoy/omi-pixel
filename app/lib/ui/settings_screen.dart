@@ -17,7 +17,7 @@ import '../theme/lustrous_theme.dart';
 import 'login_screen.dart';
 
 class SettingsScreen extends StatefulWidget {
-  static const String appVersion = '0.4.4+12';
+  static const String appVersion = String.fromEnvironment('APP_VERSION', defaultValue: '0.5.0+13');
 
   const SettingsScreen({super.key});
 
