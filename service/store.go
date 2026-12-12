@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,6 +36,9 @@ type Segment struct {
 
 type Session struct {
 	ID                    string            `json:"id" firestore:"id"`
+	OwnerUID              string            `json:"owner_uid,omitempty" firestore:"owner_uid,omitempty"`
+	OwnerEmail            string            `json:"owner_email,omitempty" firestore:"owner_email,omitempty"`
+	SharedWith            []string          `json:"shared_with,omitempty" firestore:"shared_with,omitempty"`
 	DeviceID              string            `json:"device_id" firestore:"device_id"`
 	Title                 string            `json:"title" firestore:"title"`
 	Summary               string            `json:"summary" firestore:"summary"`
@@ -62,15 +66,79 @@ type SessionDetail struct {
 	Segments []Segment `json:"segments"`
 }
 
+// SessionFilter scopes ListSessions to sessions visible to the caller:
+// owned by CallerUID, shared with CallerEmail/CallerUID, or legacy (empty OwnerUID) for admins.
+type SessionFilter struct {
+	CallerUID   string
+	CallerEmail string
+	IsAdmin     bool
+}
+
+// isSharedWith reports whether the session has been explicitly shared with callerEmail or callerUID.
+func isSharedWith(session *Session, callerUID, callerEmail string) bool {
+	if session == nil || len(session.SharedWith) == 0 {
+		return false
+	}
+	normUID := strings.TrimSpace(callerUID)
+	normEmail := strings.ToLower(strings.TrimSpace(callerEmail))
+	for _, entry := range session.SharedWith {
+		normEntry := strings.ToLower(strings.TrimSpace(entry))
+		if normEntry == "" {
+			continue
+		}
+		if normEmail != "" && normEntry == normEmail {
+			return true
+		}
+		if normUID != "" && strings.TrimSpace(entry) == normUID {
+			return true
+		}
+	}
+	return false
+}
+
+// canReadSession reports whether the caller is allowed to view a session and its transcript/audio.
+// Owners have full access, users listed in SharedWith have read-only access, and admins retain
+// access to legacy unmigrated sessions (empty OwnerUID) until backfilled.
+func canReadSession(session *Session, callerUID, callerEmail string, isAdmin bool) bool {
+	callerUID = strings.TrimSpace(callerUID)
+	if session == nil || callerUID == "" {
+		return false
+	}
+	if session.OwnerUID == "" {
+		if isSharedWith(session, callerUID, callerEmail) {
+			return true
+		}
+		return isAdmin
+	}
+	if session.OwnerUID == callerUID {
+		return true
+	}
+	return isSharedWith(session, callerUID, callerEmail)
+}
+
+// canModifySession reports whether the caller is allowed to mutate, delete, reprocess,
+// or manage sharing on a session. Shared viewers are read-only and cannot modify.
+func canModifySession(session *Session, callerUID string, isAdmin bool) bool {
+	callerUID = strings.TrimSpace(callerUID)
+	if session == nil || callerUID == "" {
+		return false
+	}
+	if session.OwnerUID == "" {
+		return isAdmin
+	}
+	return session.OwnerUID == callerUID
+}
+
 type Store interface {
 	SaveSession(ctx context.Context, session *Session) error
 	GetSession(ctx context.Context, id string) (*Session, error)
-	ListSessions(ctx context.Context, limit int) ([]*Session, error)
+	ListSessions(ctx context.Context, filter SessionFilter, limit int) ([]*Session, error)
 	SaveSegments(ctx context.Context, sessionID string, segments []Segment) error
 	GetSegments(ctx context.Context, sessionID string) ([]Segment, error)
 	GetSessionDetail(ctx context.Context, id string) (*SessionDetail, error)
 	DeleteSession(ctx context.Context, id string) error
 	IsAuthorizedUser(ctx context.Context, email string) (bool, error)
+	GetAuthorizedUserRole(ctx context.Context, email string) (role string, authorized bool, err error)
 	Close() error
 }
 
@@ -79,15 +147,71 @@ type MemoryStore struct {
 	mu              sync.RWMutex
 	sessions        map[string]*Session
 	segments        map[string][]Segment
-	authorizedUsers map[string]bool
+	authorizedUsers map[string]string
 }
 
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
 		sessions:        make(map[string]*Session),
 		segments:        make(map[string][]Segment),
-		authorizedUsers: make(map[string]bool),
+		authorizedUsers: make(map[string]string),
 	}
+}
+
+// SetAuthorizedUser adds or removes an email from the in-memory allowlist (fail-closed by default).
+func (m *MemoryStore) SetAuthorizedUser(email string, authorized bool) {
+	email = strings.ToLower(strings.TrimSpace(email))
+	if email == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.authorizedUsers == nil {
+		m.authorizedUsers = make(map[string]string)
+	}
+	if authorized {
+		if _, exists := m.authorizedUsers[email]; !exists {
+			m.authorizedUsers[email] = "member"
+		}
+	} else {
+		delete(m.authorizedUsers, email)
+	}
+}
+
+// SetUserRole authorizes an email in MemoryStore with a specific role (e.g. "admin" or "member").
+func (m *MemoryStore) SetUserRole(email, role string) {
+	email = strings.ToLower(strings.TrimSpace(email))
+	if email == "" {
+		return
+	}
+	role = strings.ToLower(strings.TrimSpace(role))
+	if role == "" {
+		role = "member"
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.authorizedUsers == nil {
+		m.authorizedUsers = make(map[string]string)
+	}
+	m.authorizedUsers[email] = role
+}
+
+func cloneSession(s *Session) *Session {
+	clone := *s
+	if s.SharedWith != nil {
+		clone.SharedWith = slices.Clone(s.SharedWith)
+	}
+	if s.DuplicateDismissedIDs != nil {
+		clone.DuplicateDismissedIDs = slices.Clone(s.DuplicateDismissedIDs)
+	}
+	if s.SpeakerLabels != nil {
+		clone.SpeakerLabels = maps.Clone(s.SpeakerLabels)
+	}
+	if s.UserSpeakerID != nil {
+		uid := *s.UserSpeakerID
+		clone.UserSpeakerID = &uid
+	}
+	return &clone
 }
 
 func (m *MemoryStore) SaveSession(_ context.Context, s *Session) error {
@@ -98,16 +222,7 @@ func (m *MemoryStore) SaveSession(_ context.Context, s *Session) error {
 		s.CreatedAt = now
 	}
 	s.UpdatedAt = now
-	// Store copy
-	clone := *s
-	if s.SpeakerLabels != nil {
-		clone.SpeakerLabels = maps.Clone(s.SpeakerLabels)
-	}
-	if s.UserSpeakerID != nil {
-		uid := *s.UserSpeakerID
-		clone.UserSpeakerID = &uid
-	}
-	m.sessions[s.ID] = &clone
+	m.sessions[s.ID] = cloneSession(s)
 	return nil
 }
 
@@ -118,26 +233,25 @@ func (m *MemoryStore) GetSession(_ context.Context, id string) (*Session, error)
 	if !ok {
 		return nil, fmt.Errorf("session not found: %s", id)
 	}
-	clone := *s
-	if s.SpeakerLabels != nil {
-		clone.SpeakerLabels = maps.Clone(s.SpeakerLabels)
-	}
-	if s.UserSpeakerID != nil {
-		uid := *s.UserSpeakerID
-		clone.UserSpeakerID = &uid
-	}
+	clone := cloneSession(s)
 	clone.HasAudio = clone.AudioURL != ""
-	return &clone, nil
+	return clone, nil
 }
 
-func (m *MemoryStore) ListSessions(_ context.Context, limit int) ([]*Session, error) {
+func (m *MemoryStore) ListSessions(_ context.Context, filter SessionFilter, limit int) ([]*Session, error) {
+	if strings.TrimSpace(filter.CallerUID) == "" {
+		return []*Session{}, nil
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	list := make([]*Session, 0, len(m.sessions))
 	for _, s := range m.sessions {
-		clone := *s
+		if !canReadSession(s, filter.CallerUID, filter.CallerEmail, filter.IsAdmin) {
+			continue
+		}
+		clone := cloneSession(s)
 		clone.HasAudio = clone.AudioURL != ""
-		list = append(list, &clone)
+		list = append(list, clone)
 	}
 	// Sort newest first
 	for i := 0; i < len(list); i++ {
@@ -218,31 +332,26 @@ func (m *MemoryStore) DeleteSession(_ context.Context, id string) error {
 	return nil
 }
 
-func (m *MemoryStore) SetAuthorizedUser(email string, authorized bool) {
-	email = strings.ToLower(strings.TrimSpace(email))
-	if email == "" {
-		return
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.authorizedUsers == nil {
-		m.authorizedUsers = make(map[string]bool)
-	}
-	if authorized {
-		m.authorizedUsers[email] = true
-	} else {
-		delete(m.authorizedUsers, email)
-	}
+func (m *MemoryStore) IsAuthorizedUser(ctx context.Context, email string) (bool, error) {
+	_, authorized, err := m.GetAuthorizedUserRole(ctx, email)
+	return authorized, err
 }
 
-func (m *MemoryStore) IsAuthorizedUser(_ context.Context, email string) (bool, error) {
+func (m *MemoryStore) GetAuthorizedUserRole(_ context.Context, email string) (string, bool, error) {
 	email = strings.ToLower(strings.TrimSpace(email))
 	if email == "" {
-		return false, nil
+		return "", false, nil
 	}
 	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.authorizedUsers[email], nil
+	role, ok := m.authorizedUsers[email]
+	m.mu.RUnlock()
+	if !ok {
+		return "", false, nil
+	}
+	if role == "" {
+		role = "member"
+	}
+	return role, true, nil
 }
 
 func (m *MemoryStore) Close() error {
@@ -295,13 +404,18 @@ func (f *FirestoreStore) GetSession(ctx context.Context, id string) (*Session, e
 	return &session, nil
 }
 
-func (f *FirestoreStore) ListSessions(ctx context.Context, limit int) ([]*Session, error) {
+func (f *FirestoreStore) ListSessions(ctx context.Context, filter SessionFilter, limit int) ([]*Session, error) {
+	if strings.TrimSpace(filter.CallerUID) == "" {
+		return []*Session{}, nil
+	}
 	if limit <= 0 {
 		limit = 50
 	}
+	// Query by created_at DESC (automatic single-field index — no composite index required,
+	// avoiding FAILED_PRECONDITION on rollout) and filter in-process so owned sessions,
+	// shared sessions, and legacy unmigrated sessions (for admins) are all returned seamlessly.
 	iter := f.client.Collection("omi_sessions").
 		OrderBy("created_at", firestore.Desc).
-		Limit(limit).
 		Documents(ctx)
 	defer iter.Stop()
 
@@ -318,8 +432,14 @@ func (f *FirestoreStore) ListSessions(ctx context.Context, limit int) ([]*Sessio
 		if err := doc.DataTo(&s); err != nil {
 			continue
 		}
+		if !canReadSession(&s, filter.CallerUID, filter.CallerEmail, filter.IsAdmin) {
+			continue
+		}
 		s.HasAudio = s.AudioURL != ""
 		sessions = append(sessions, &s)
+		if len(sessions) >= limit {
+			break
+		}
 	}
 	return sessions, nil
 }
@@ -424,18 +544,32 @@ func (f *FirestoreStore) DeleteSession(ctx context.Context, id string) error {
 }
 
 func (f *FirestoreStore) IsAuthorizedUser(ctx context.Context, email string) (bool, error) {
+	_, authorized, err := f.GetAuthorizedUserRole(ctx, email)
+	return authorized, err
+}
+
+func (f *FirestoreStore) GetAuthorizedUserRole(ctx context.Context, email string) (string, bool, error) {
 	email = strings.ToLower(strings.TrimSpace(email))
 	if email == "" {
-		return false, nil
+		return "", false, nil
 	}
 	doc, err := f.client.Collection("authorized_users").Doc(email).Get(ctx)
 	if err != nil {
 		if status.Code(err) == codes.NotFound {
-			return false, nil
+			return "", false, nil
 		}
-		return false, fmt.Errorf("failed to query authorized_users: %w", err)
+		return "", false, fmt.Errorf("failed to query authorized_users: %w", err)
 	}
-	return doc.Exists(), nil
+	if !doc.Exists() {
+		return "", false, nil
+	}
+	role := "member"
+	if data := doc.Data(); data != nil {
+		if r, ok := data["role"].(string); ok && strings.TrimSpace(r) != "" {
+			role = strings.ToLower(strings.TrimSpace(r))
+		}
+	}
+	return role, true, nil
 }
 
 func (f *FirestoreStore) Close() error {

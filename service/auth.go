@@ -19,7 +19,53 @@ type contextKey string
 const (
 	userEmailContextKey contextKey = "user_email"
 	userUIDContextKey   contextKey = "user_uid"
+	userRoleContextKey  contextKey = "user_role"
 )
+
+// CallerIdentity extracts the authenticated caller's UID and email from ctx.
+func CallerIdentity(ctx context.Context) (uid, email string) {
+	if ctx == nil {
+		return "", ""
+	}
+	if v, ok := ctx.Value(userUIDContextKey).(string); ok {
+		uid = strings.TrimSpace(v)
+	}
+	if v, ok := ctx.Value(userEmailContextKey).(string); ok {
+		email = strings.TrimSpace(v)
+	}
+	return uid, email
+}
+
+// CallerRole extracts the authenticated caller's role from ctx (e.g. "admin" or "member").
+func CallerRole(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if v, ok := ctx.Value(userRoleContextKey).(string); ok {
+		return strings.ToLower(strings.TrimSpace(v))
+	}
+	return ""
+}
+
+// IsCallerAdmin reports whether the authenticated caller has the admin role.
+func IsCallerAdmin(ctx context.Context) bool {
+	return CallerRole(ctx) == "admin"
+}
+
+// ContextWithCaller attaches the authenticated caller's UID, email, and role to ctx.
+func ContextWithCaller(ctx context.Context, uid, email, role string) context.Context {
+	ctx = context.WithValue(ctx, userUIDContextKey, strings.TrimSpace(uid))
+	ctx = context.WithValue(ctx, userEmailContextKey, strings.TrimSpace(email))
+	if r := strings.ToLower(strings.TrimSpace(role)); r != "" {
+		ctx = context.WithValue(ctx, userRoleContextKey, r)
+	}
+	return ctx
+}
+
+type authCacheEntry struct {
+	authorized bool
+	role       string
+}
 
 var (
 	errMissingToken     = errors.New("missing token")
@@ -42,7 +88,7 @@ type Authenticator struct {
 	disabled   bool
 
 	mu        sync.RWMutex
-	cache     map[string]bool
+	cache     map[string]authCacheEntry
 	lastFlush time.Time
 }
 
@@ -50,7 +96,7 @@ type Authenticator struct {
 func NewAuthenticator(ctx context.Context, projectID string, store Store, disabled bool) (*Authenticator, error) {
 	if disabled {
 		log.Println("⚠️  WARNING: Firebase Authentication is DISABLED via AUTH_DISABLED=true.")
-		return &Authenticator{store: store, disabled: true, cache: make(map[string]bool)}, nil
+		return &Authenticator{store: store, disabled: true, cache: make(map[string]authCacheEntry)}, nil
 	}
 
 	app, err := firebase.NewApp(ctx, &firebase.Config{ProjectID: projectID})
@@ -67,7 +113,7 @@ func NewAuthenticator(ctx context.Context, projectID string, store Store, disabl
 		authClient: authClient,
 		store:      store,
 		disabled:   false,
-		cache:      make(map[string]bool),
+		cache:      make(map[string]authCacheEntry),
 		lastFlush:  time.Now(),
 	}, nil
 }
@@ -119,13 +165,14 @@ func (a *Authenticator) VerifyToken(ctx context.Context, idToken string) (string
 	return email, token.UID, nil
 }
 
-// IsAuthorized checks if the user's email is on the Firestore authorized_users allowlist.
-func (a *Authenticator) IsAuthorized(ctx context.Context, email string) (bool, error) {
+// AuthorizeUser checks if the user's email is on the Firestore authorized_users allowlist
+// and returns whether they are authorized along with their role ("admin" or "member").
+func (a *Authenticator) AuthorizeUser(ctx context.Context, email string) (bool, string, error) {
 	if a.disabled {
-		return true, nil
+		return true, "admin", nil
 	}
 	if email == "" {
-		return false, nil
+		return false, "", nil
 	}
 
 	email = strings.ToLower(strings.TrimSpace(email))
@@ -133,28 +180,34 @@ func (a *Authenticator) IsAuthorized(ctx context.Context, email string) (bool, e
 	// Check short-lived memory cache (60s TTL)
 	a.mu.RLock()
 	if time.Since(a.lastFlush) < 60*time.Second {
-		if authz, found := a.cache[email]; found {
+		if entry, found := a.cache[email]; found {
 			a.mu.RUnlock()
-			return authz, nil
+			return entry.authorized, entry.role, nil
 		}
 	}
 	a.mu.RUnlock()
 
 	// Check store
-	isAuthz, err := a.store.IsAuthorizedUser(ctx, email)
+	role, isAuthz, err := a.store.GetAuthorizedUserRole(ctx, email)
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
 
 	a.mu.Lock()
 	if time.Since(a.lastFlush) >= 60*time.Second {
-		a.cache = make(map[string]bool)
+		a.cache = make(map[string]authCacheEntry)
 		a.lastFlush = time.Now()
 	}
-	a.cache[email] = isAuthz
+	a.cache[email] = authCacheEntry{authorized: isAuthz, role: role}
 	a.mu.Unlock()
 
-	return isAuthz, nil
+	return isAuthz, role, nil
+}
+
+// IsAuthorized checks if the user's email is on the Firestore authorized_users allowlist.
+func (a *Authenticator) IsAuthorized(ctx context.Context, email string) (bool, error) {
+	authorized, _, err := a.AuthorizeUser(ctx, email)
+	return authorized, err
 }
 
 // extractBearerToken parses the Bearer JWT strictly from the Authorization HTTP header.
@@ -173,8 +226,7 @@ func extractBearerToken(r *http.Request) string {
 func (a *Authenticator) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if a.disabled {
-			ctx := context.WithValue(r.Context(), userEmailContextKey, "dev-user@localhost")
-			ctx = context.WithValue(ctx, userUIDContextKey, "dev-user-uid")
+			ctx := ContextWithCaller(r.Context(), "dev-user-uid", "dev-user@localhost", "admin")
 			next.ServeHTTP(w, r.WithContext(ctx))
 			return
 		}
@@ -196,9 +248,15 @@ func (a *Authenticator) Middleware(next http.Handler) http.Handler {
 			})
 			return
 		}
+		if strings.TrimSpace(uid) == "" {
+			respondJSON(w, http.StatusUnauthorized, map[string]string{
+				"error": "Unauthorized: missing caller UID in token",
+			})
+			return
+		}
 
-		// 3. Check Authorized Users Allowlist
-		authorized, err := a.IsAuthorized(r.Context(), email)
+		// 3. Check Authorized Users Allowlist & Role
+		authorized, role, err := a.AuthorizeUser(r.Context(), email)
 		if err != nil {
 			log.Printf("[Auth] Error checking allowlist for %s: %v", email, err)
 			respondJSON(w, http.StatusInternalServerError, map[string]string{
@@ -215,8 +273,7 @@ func (a *Authenticator) Middleware(next http.Handler) http.Handler {
 			return
 		}
 
-		ctx := context.WithValue(r.Context(), userEmailContextKey, email)
-		ctx = context.WithValue(ctx, userUIDContextKey, uid)
+		ctx := ContextWithCaller(r.Context(), uid, email, role)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }

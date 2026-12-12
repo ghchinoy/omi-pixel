@@ -48,12 +48,20 @@ func (s *allowlistStore) IsAuthorizedUser(_ context.Context, email string) (bool
 	return s.allowed[strings.ToLower(strings.TrimSpace(email))], nil
 }
 
+func (s *allowlistStore) GetAuthorizedUserRole(_ context.Context, email string) (string, bool, error) {
+	s.authzQueries++
+	if s.allowed[strings.ToLower(strings.TrimSpace(email))] {
+		return "member", true, nil
+	}
+	return "", false, nil
+}
+
 func newTestAuthenticator(verifier idTokenVerifier, store Store) *Authenticator {
 	return &Authenticator{
 		authClient: verifier,
 		store:      store,
 		disabled:   false,
-		cache:      make(map[string]bool),
+		cache:      make(map[string]authCacheEntry),
 		lastFlush:  time.Now(),
 	}
 }
@@ -815,7 +823,7 @@ func TestAuthenticatorMiddleware_NoInternalErrorLeak(t *testing.T) {
 	auth := &Authenticator{
 		store:    store,
 		disabled: false,
-		cache:    make(map[string]bool),
+		cache:    make(map[string]authCacheEntry),
 	}
 
 	handler := auth.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

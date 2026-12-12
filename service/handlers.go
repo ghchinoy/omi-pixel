@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/mail"
 	"regexp"
 	"slices"
 	"strconv"
@@ -25,7 +26,36 @@ const (
 	maxAudioBodyBytes = 50 << 20 // 50 MB
 )
 
-var validSessionIDRe = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+var (
+	validSessionIDRe = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+	// Firebase UIDs are 1-128 characters of ASCII alphanumerics, hyphens, or underscores.
+	validShareUIDRe = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
+)
+
+// normalizeShareRecipient validates and normalizes a shared_with entry.
+// Recipients must be either a bare email address (normalized to lowercase)
+// or a Firebase UID (1-128 chars of [a-zA-Z0-9_-], preserving case).
+func normalizeShareRecipient(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > 254 {
+		return "", false
+	}
+	if strings.Contains(trimmed, "@") {
+		addr, err := mail.ParseAddress(trimmed)
+		if err != nil || addr.Name != "" || addr.Address != trimmed {
+			return "", false
+		}
+		parts := strings.SplitN(trimmed, "@", 2)
+		if len(parts) != 2 || parts[0] == "" || !strings.Contains(parts[1], ".") {
+			return "", false
+		}
+		return strings.ToLower(trimmed), true
+	}
+	if !validShareUIDRe.MatchString(trimmed) {
+		return "", false
+	}
+	return trimmed, true
+}
 
 func isValidSessionID(id string) bool {
 	return validSessionIDRe.MatchString(id)
@@ -62,16 +92,7 @@ func NewServer(store Store, audioStore AudioStore, gemini *GeminiClient, livePro
 	}
 }
 
-func (s *Server) Routes() http.Handler {
-	mux := http.NewServeMux()
-
-	// 1. Public Endpoints (SPA Shell, Client Config & Liveness)
-	mux.HandleFunc("GET /{$}", s.handleWebSPA)
-	mux.HandleFunc("GET /sessions/{id}", s.handleWebSPA)
-	mux.HandleFunc("GET /api/health", s.handleHealth)
-	mux.HandleFunc("GET /api/client-config", s.handleClientConfig)
-
-	// 2. Protected API Endpoints (wrapped with Firebase Auth + Allowlist Middleware)
+func (s *Server) protectedRoutes() http.Handler {
 	apiMux := http.NewServeMux()
 	apiMux.HandleFunc("POST /api/sessions", s.handleCreateSession)
 	apiMux.HandleFunc("GET /api/sessions", s.handleListSessions)
@@ -83,7 +104,22 @@ func (s *Server) Routes() http.Handler {
 	apiMux.HandleFunc("POST /api/sessions/{id}/reprocess", s.handleReprocessSession)
 	apiMux.HandleFunc("POST /api/sessions/{id}/segments", s.handleSaveSegments)
 	apiMux.HandleFunc("PATCH /api/sessions/{id}/speakers", s.handleUpdateSpeakers)
+	apiMux.HandleFunc("PATCH /api/sessions/{id}/sharing", s.handleUpdateSharing)
 	apiMux.HandleFunc("GET /api/live", s.handleLiveWS)
+	return apiMux
+}
+
+func (s *Server) Routes() http.Handler {
+	mux := http.NewServeMux()
+
+	// 1. Public Endpoints (SPA Shell, Client Config & Liveness)
+	mux.HandleFunc("GET /{$}", s.handleWebSPA)
+	mux.HandleFunc("GET /sessions/{id}", s.handleWebSPA)
+	mux.HandleFunc("GET /api/health", s.handleHealth)
+	mux.HandleFunc("GET /api/client-config", s.handleClientConfig)
+
+	// 2. Protected API Endpoints (wrapped with Firebase Auth + Allowlist Middleware)
+	apiMux := s.protectedRoutes()
 
 	var protectedAPI http.Handler
 	if s.auth != nil {
@@ -154,7 +190,21 @@ type CreateSessionRequest struct {
 	StartedAt         time.Time `json:"started_at"`
 }
 
+func (s *Server) requireCaller(w http.ResponseWriter, r *http.Request) (uid, email string, isAdmin, ok bool) {
+	uid, email = CallerIdentity(r.Context())
+	if uid == "" {
+		http.Error(w, "unauthorized: missing caller uid", http.StatusUnauthorized)
+		return "", "", false, false
+	}
+	return uid, strings.ToLower(strings.TrimSpace(email)), IsCallerAdmin(r.Context()), true
+}
+
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
+	callerUID, callerEmail, isAdmin, ok := s.requireCaller(w, r)
+	if !ok {
+		return
+	}
+
 	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 	var req CreateSessionRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -168,6 +218,14 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid session id format", http.StatusBadRequest)
 		return
 	}
+
+	if existing, err := s.store.GetSession(r.Context(), req.ID); err == nil {
+		if !canModifySession(existing, callerUID, isAdmin) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+	}
+
 	if req.StartedAt.IsZero() {
 		req.StartedAt = time.Now().UTC()
 	}
@@ -175,6 +233,8 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 
 	session := &Session{
 		ID:                req.ID,
+		OwnerUID:          callerUID,
+		OwnerEmail:        callerEmail,
 		DeviceID:          req.DeviceID,
 		Title:             req.Title,
 		Language:          req.Language,
@@ -193,7 +253,16 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
-	sessions, err := s.store.ListSessions(r.Context(), 50)
+	callerUID, callerEmail, isAdmin, ok := s.requireCaller(w, r)
+	if !ok {
+		return
+	}
+
+	sessions, err := s.store.ListSessions(r.Context(), SessionFilter{
+		CallerUID:   callerUID,
+		CallerEmail: callerEmail,
+		IsAdmin:     isAdmin,
+	}, 50)
 	if err != nil {
 		log.Printf("Failed to list sessions: %v", err)
 		http.Error(w, "internal server error", http.StatusInternalServerError)
@@ -206,22 +275,11 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	if !isValidSessionID(id) {
-		http.Error(w, "missing or invalid session id", http.StatusBadRequest)
+	callerUID, callerEmail, isAdmin, ok := s.requireCaller(w, r)
+	if !ok {
 		return
 	}
 
-	detail, err := s.store.GetSessionDetail(r.Context(), id)
-	if err != nil {
-		http.Error(w, fmt.Sprintf("session not found: %v", err), http.StatusNotFound)
-		return
-	}
-
-	respondJSON(w, http.StatusOK, detail)
-}
-
-func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if !isValidSessionID(id) {
 		http.Error(w, "missing or invalid session id", http.StatusBadRequest)
@@ -229,6 +287,51 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
+	session, err := s.store.GetSession(ctx, id)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("session not found: %v", err), http.StatusNotFound)
+		return
+	}
+	if !canReadSession(session, callerUID, callerEmail, isAdmin) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+
+	segments, err := s.store.GetSegments(ctx, id)
+	if err != nil {
+		http.Error(w, "failed to load session segments", http.StatusInternalServerError)
+		return
+	}
+
+	respondJSON(w, http.StatusOK, &SessionDetail{
+		Session:  *session,
+		Segments: ApplySpeakerLabels(session, segments),
+	})
+}
+
+func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
+	callerUID, _, isAdmin, ok := s.requireCaller(w, r)
+	if !ok {
+		return
+	}
+
+	id := r.PathValue("id")
+	if !isValidSessionID(id) {
+		http.Error(w, "missing or invalid session id", http.StatusBadRequest)
+		return
+	}
+
+	ctx := r.Context()
+	session, err := s.store.GetSession(ctx, id)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("session not found: %v", err), http.StatusNotFound)
+		return
+	}
+	if !canModifySession(session, callerUID, isAdmin) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+
 	if s.audioStore != nil {
 		if err := s.audioStore.DeleteWAV(ctx, id); err != nil {
 			log.Printf("[handleDeleteSession] Warning: failed deleting WAV for session %s: %v", id, err)
@@ -248,14 +351,25 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUploadAudio(w http.ResponseWriter, r *http.Request) {
+	callerUID, callerEmail, isAdmin, ok := s.requireCaller(w, r)
+	if !ok {
+		return
+	}
+
 	id := r.PathValue("id")
 	if !isValidSessionID(id) {
 		http.Error(w, "missing or invalid session id", http.StatusBadRequest)
 		return
 	}
 
-	r.Body = http.MaxBytesReader(w, r.Body, maxAudioBodyBytes)
 	ctx := r.Context()
+	existingSession, existingErr := s.store.GetSession(ctx, id)
+	if existingErr == nil && !canModifySession(existingSession, callerUID, isAdmin) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxAudioBodyBytes)
 
 	// 1. Extract WAV audio bytes from request body before mutating session state
 	var audioBytes []byte
@@ -296,12 +410,14 @@ func (s *Server) handleUploadAudio(w http.ResponseWriter, r *http.Request) {
 	audioHash := hex.EncodeToString(sum[:])
 
 	// 2. Read existing session or create placeholder; guard against duplicate uploads
-	session, err := s.store.GetSession(ctx, id)
-	if err != nil {
+	session := existingSession
+	if existingErr != nil {
 		session = &Session{
-			ID:        id,
-			Status:    StatusProcessing,
-			StartedAt: time.Now().UTC(),
+			ID:         id,
+			OwnerUID:   callerUID,
+			OwnerEmail: callerEmail,
+			Status:     StatusProcessing,
+			StartedAt:  time.Now().UTC(),
 		}
 	} else if session.Status == StatusCompleted && session.AudioSHA256 != "" {
 		if session.AudioSHA256 == audioHash {
@@ -320,10 +436,18 @@ func (s *Server) handleUploadAudio(w http.ResponseWriter, r *http.Request) {
 		if session.HasAudio || session.AudioURL != "" {
 			// Different audio uploaded for an already-completed session: preserve both as a linked sibling
 			dupID := buildDuplicateSessionID(id, audioHash)
+			if dupExisting, dupErr := s.store.GetSession(ctx, dupID); dupErr == nil {
+				if !canModifySession(dupExisting, callerUID, isAdmin) {
+					http.Error(w, "forbidden", http.StatusForbidden)
+					return
+				}
+			}
 			log.Printf("[handleUploadAudio] Different audio uploaded for completed session %s (old=%dB new=%dB); preserving as sibling %s", id, session.AudioBytes, len(audioBytes), dupID)
 			id = dupID
 			session = &Session{
 				ID:                dupID,
+				OwnerUID:          callerUID,
+				OwnerEmail:        callerEmail,
 				DeviceID:          session.DeviceID,
 				Title:             session.Title,
 				Language:          session.Language,
@@ -465,6 +589,11 @@ func (s *Server) runDiarizationAndPersist(
 }
 
 func (s *Server) handleReprocessSession(w http.ResponseWriter, r *http.Request) {
+	callerUID, _, isAdmin, ok := s.requireCaller(w, r)
+	if !ok {
+		return
+	}
+
 	id := r.PathValue("id")
 	if !isValidSessionID(id) {
 		http.Error(w, "missing or invalid session id", http.StatusBadRequest)
@@ -475,6 +604,10 @@ func (s *Server) handleReprocessSession(w http.ResponseWriter, r *http.Request) 
 	session, err := s.store.GetSession(ctx, id)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("session not found: %v", err), http.StatusNotFound)
+		return
+	}
+	if !canModifySession(session, callerUID, isAdmin) {
+		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
 
@@ -544,6 +677,11 @@ type SaveSegmentsRequest struct {
 }
 
 func (s *Server) handleSaveSegments(w http.ResponseWriter, r *http.Request) {
+	callerUID, callerEmail, isAdmin, ok := s.requireCaller(w, r)
+	if !ok {
+		return
+	}
+
 	id := r.PathValue("id")
 	if !isValidSessionID(id) {
 		http.Error(w, "missing or invalid session id", http.StatusBadRequest)
@@ -566,10 +704,15 @@ func (s *Server) handleSaveSegments(w http.ResponseWriter, r *http.Request) {
 	session, err := s.store.GetSession(ctx, id)
 	if err != nil {
 		session = &Session{
-			ID:        id,
-			Status:    targetStatus,
-			StartedAt: time.Now().UTC(),
+			ID:         id,
+			OwnerUID:   callerUID,
+			OwnerEmail: callerEmail,
+			Status:     targetStatus,
+			StartedAt:  time.Now().UTC(),
 		}
+	} else if !canModifySession(session, callerUID, isAdmin) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
 	}
 
 	if req.Title != "" {
@@ -604,6 +747,11 @@ func (s *Server) handleSaveSegments(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdateSpeakers(w http.ResponseWriter, r *http.Request) {
+	callerUID, _, isAdmin, ok := s.requireCaller(w, r)
+	if !ok {
+		return
+	}
+
 	id := r.PathValue("id")
 	if !isValidSessionID(id) {
 		http.Error(w, "missing or invalid session id", http.StatusBadRequest)
@@ -625,6 +773,10 @@ func (s *Server) handleUpdateSpeakers(w http.ResponseWriter, r *http.Request) {
 	session, err := s.store.GetSession(ctx, id)
 	if err != nil {
 		http.Error(w, "session not found", http.StatusNotFound)
+		return
+	}
+	if !canModifySession(session, callerUID, isAdmin) {
+		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
 
@@ -678,14 +830,106 @@ func (s *Server) handleUpdateSpeakers(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusOK, detail)
 }
 
-func (s *Server) handleDownloadAudio(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleUpdateSharing(w http.ResponseWriter, r *http.Request) {
+	callerUID, callerEmail, isAdmin, ok := s.requireCaller(w, r)
+	if !ok {
+		return
+	}
+
 	id := r.PathValue("id")
 	if !isValidSessionID(id) {
 		http.Error(w, "missing or invalid session id", http.StatusBadRequest)
 		return
 	}
 
-	reader, size, err := s.audioStore.DownloadWAV(r.Context(), id)
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
+	var req struct {
+		SharedWith []string `json:"shared_with"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid JSON payload", http.StatusBadRequest)
+		return
+	}
+
+	ctx := r.Context()
+	session, err := s.store.GetSession(ctx, id)
+	if err != nil {
+		http.Error(w, "session not found", http.StatusNotFound)
+		return
+	}
+	if !canModifySession(session, callerUID, isAdmin) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+
+	if len(req.SharedWith) > 100 {
+		http.Error(w, "shared_with cannot exceed 100 recipients", http.StatusBadRequest)
+		return
+	}
+
+	ownerEmail := strings.ToLower(strings.TrimSpace(session.OwnerEmail))
+	if ownerEmail == "" && session.OwnerUID == callerUID {
+		ownerEmail = callerEmail
+	}
+
+	seen := make(map[string]bool, len(req.SharedWith))
+	normalized := make([]string, 0, len(req.SharedWith))
+	for _, raw := range req.SharedWith {
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		entry, valid := normalizeShareRecipient(raw)
+		if !valid {
+			http.Error(w, "invalid recipient in shared_with: must be a valid email address or UID", http.StatusBadRequest)
+			return
+		}
+		if entry == ownerEmail || entry == session.OwnerUID {
+			continue
+		}
+		if !seen[entry] {
+			seen[entry] = true
+			normalized = append(normalized, entry)
+		}
+	}
+
+	if len(normalized) == 0 {
+		session.SharedWith = nil
+	} else {
+		session.SharedWith = normalized
+	}
+
+	if err := s.store.SaveSession(ctx, session); err != nil {
+		http.Error(w, fmt.Sprintf("failed to update sharing: %v", err), http.StatusInternalServerError)
+		return
+	}
+
+	respondJSON(w, http.StatusOK, session)
+}
+
+func (s *Server) handleDownloadAudio(w http.ResponseWriter, r *http.Request) {
+	callerUID, callerEmail, isAdmin, ok := s.requireCaller(w, r)
+	if !ok {
+		return
+	}
+
+	id := r.PathValue("id")
+	if !isValidSessionID(id) {
+		http.Error(w, "missing or invalid session id", http.StatusBadRequest)
+		return
+	}
+
+	ctx := r.Context()
+	session, err := s.store.GetSession(ctx, id)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("session not found: %v", err), http.StatusNotFound)
+		return
+	}
+	if !canReadSession(session, callerUID, callerEmail, isAdmin) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+
+	reader, size, err := s.audioStore.DownloadWAV(ctx, id)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("audio not found: %v", err), http.StatusNotFound)
 		return
@@ -711,6 +955,11 @@ func buildDuplicateSessionID(baseID, audioHash string) string {
 }
 
 func (s *Server) handleResolveDuplicate(w http.ResponseWriter, r *http.Request) {
+	callerUID, _, isAdmin, ok := s.requireCaller(w, r)
+	if !ok {
+		return
+	}
+
 	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 
 	var req struct {
@@ -745,7 +994,33 @@ func (s *Server) handleResolveDuplicate(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
+	// Verify ownership of EVERY session in delete_ids and keep_ids before deleting or mutating any session.
 	ctx := r.Context()
+	for _, id := range req.DeleteIDs {
+		session, err := s.store.GetSession(ctx, id)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("session not found: %s", id), http.StatusNotFound)
+			return
+		}
+		if !canModifySession(session, callerUID, isAdmin) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+	}
+	keepSessions := make(map[string]*Session, len(req.KeepIDs))
+	for _, id := range req.KeepIDs {
+		session, err := s.store.GetSession(ctx, id)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("session not found: %s", id), http.StatusNotFound)
+			return
+		}
+		if !canModifySession(session, callerUID, isAdmin) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		keepSessions[id] = session
+	}
+
 	deleted := make([]string, 0, len(req.DeleteIDs))
 	for _, id := range req.DeleteIDs {
 		if err := s.store.DeleteSession(ctx, id); err != nil {
@@ -762,8 +1037,8 @@ func (s *Server) handleResolveDuplicate(w http.ResponseWriter, r *http.Request) 
 
 	kept := make([]string, 0, len(req.KeepIDs))
 	for _, id := range req.KeepIDs {
-		session, err := s.store.GetSession(ctx, id)
-		if err != nil {
+		session := keepSessions[id]
+		if session == nil {
 			continue
 		}
 		changed := false
