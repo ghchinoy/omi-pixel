@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -20,9 +21,23 @@ const (
 	userUIDContextKey   contextKey = "user_uid"
 )
 
+var (
+	errMissingToken     = errors.New("missing token")
+	errInvalidToken     = errors.New("invalid or expired token")
+	errTokenRevoked     = errors.New("token has been revoked")
+	errUserDisabled     = errors.New("user account is disabled")
+	errEmailNotVerified = errors.New("email address is not verified")
+	errMissingEmail     = errors.New("token missing email claim")
+)
+
+// idTokenVerifier abstracts Firebase ID token verification for unit testing.
+type idTokenVerifier interface {
+	VerifyIDTokenAndCheckRevoked(ctx context.Context, idToken string) (*auth.Token, error)
+}
+
 // Authenticator validates Firebase ID tokens and checks user authorization allowlist.
 type Authenticator struct {
-	authClient *auth.Client
+	authClient idTokenVerifier
 	store      Store
 	disabled   bool
 
@@ -57,26 +72,50 @@ func NewAuthenticator(ctx context.Context, projectID string, store Store, disabl
 	}, nil
 }
 
-// VerifyToken verifies a Firebase JWT ID token and returns the email and UID.
+// VerifyToken verifies a Firebase JWT ID token, checks revocation/disabled state,
+// requires email_verified == true, and returns the non-empty email and UID.
 func (a *Authenticator) VerifyToken(ctx context.Context, idToken string) (string, string, error) {
 	if a.disabled {
 		return "dev-user@localhost", "dev-user-uid", nil
 	}
 
 	if idToken == "" {
-		return "", "", fmt.Errorf("missing token")
+		return "", "", errMissingToken
 	}
 
 	if a.authClient == nil {
-		return "", "", fmt.Errorf("firebase auth client is not initialized")
+		log.Printf("[Auth] Token verification failed: firebase auth client is not initialized")
+		return "", "", errInvalidToken
 	}
 
-	token, err := a.authClient.VerifyIDToken(ctx, idToken)
+	token, err := a.authClient.VerifyIDTokenAndCheckRevoked(ctx, idToken)
 	if err != nil {
-		return "", "", fmt.Errorf("invalid token: %w", err)
+		log.Printf("[Auth] Token verification failed: %v", err)
+		switch {
+		case auth.IsIDTokenRevoked(err):
+			return "", "", errTokenRevoked
+		case auth.IsUserDisabled(err):
+			return "", "", errUserDisabled
+		default:
+			return "", "", errInvalidToken
+		}
+	}
+
+	if token == nil {
+		return "", "", errInvalidToken
+	}
+
+	verified, ok := token.Claims["email_verified"].(bool)
+	if !ok || !verified {
+		return "", "", errEmailNotVerified
 	}
 
 	email, _ := token.Claims["email"].(string)
+	email = strings.TrimSpace(email)
+	if email == "" {
+		return "", "", errMissingEmail
+	}
+
 	return email, token.UID, nil
 }
 
@@ -152,9 +191,8 @@ func (a *Authenticator) Middleware(next http.Handler) http.Handler {
 		// 2. Verify Firebase ID Token
 		email, uid, err := a.VerifyToken(r.Context(), token)
 		if err != nil {
-			log.Printf("[Auth] Token verification failed: %v", err)
 			respondJSON(w, http.StatusUnauthorized, map[string]string{
-				"error": "Unauthorized: invalid or expired token",
+				"error": fmt.Sprintf("Unauthorized: %v", err),
 			})
 			return
 		}
