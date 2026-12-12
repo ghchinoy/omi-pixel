@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 
@@ -57,18 +58,45 @@ class PendingAudioUpload {
 /// Persists active PCM recording streams and finalized WAV files under
 /// `getApplicationDocumentsDirectory()/omi_recordings` with a durable pending upload queue.
 class RecordingFileStore {
-  RecordingFileStore({Future<Directory> Function()? baseDirProvider})
-      : _baseDirProvider = baseDirProvider ?? getApplicationDocumentsDirectory;
+  RecordingFileStore({
+    Future<Directory> Function()? baseDirProvider,
+    int flushThresholdBytes = defaultFlushThresholdBytes,
+    Duration flushInterval = defaultFlushInterval,
+    @visibleForTesting Future<RandomAccessFile> Function(File file)? fileOpener,
+  })  : _baseDirProvider = baseDirProvider ?? getApplicationDocumentsDirectory,
+        _flushThresholdBytes = flushThresholdBytes,
+        _flushInterval = flushInterval,
+        _fileOpener = fileOpener ?? _defaultFileOpener;
 
   static const String _recordingsSubdir = 'omi_recordings';
   static const String _queueFileName = 'pending_uploads.json';
 
+  /// Default batch size threshold: 16 KB (~0.5 seconds of 16 kHz 16-bit mono PCM).
+  static const int defaultFlushThresholdBytes = 16 * 1024;
+
+  /// Default durability flush cadence: 2 seconds so orphaned `.pcm` files survive crashes.
+  static const Duration defaultFlushInterval = Duration(seconds: 2);
+
+  static Future<RandomAccessFile> _defaultFileOpener(File file) =>
+      file.open(mode: FileMode.write);
+
   final Future<Directory> Function() _baseDirProvider;
+  final int _flushThresholdBytes;
+  final Duration _flushInterval;
+  final Future<RandomAccessFile> Function(File file) _fileOpener;
 
   RandomAccessFile? _activePcmFile;
   File? _activePcmPath;
   String? _activeSessionId;
-  int _chunksSinceFlush = 0;
+
+  final BytesBuilder _pendingBuffer = BytesBuilder();
+  Timer? _flushTimer;
+  Future<void>? _drainFuture;
+  Future<void>? _closeFuture;
+  bool _flushRequested = false;
+  bool _hasUnflushedWrites = false;
+  bool _closing = false;
+  DateTime? _lastDiskFlushAt;
 
   Future<Directory> _recordingsDir() async {
     final base = await _baseDirProvider();
@@ -89,41 +117,134 @@ class RecordingFileStore {
     await closeActivePcmStream();
     final dir = await _recordingsDir();
     final pcmFile = File('${dir.path}/$sessionId.pcm');
+    final raf = await _fileOpener(pcmFile);
     _activePcmPath = pcmFile;
     _activeSessionId = sessionId;
-    _chunksSinceFlush = 0;
-    _activePcmFile = await pcmFile.open(mode: FileMode.write);
+    _pendingBuffer.clear();
+    _flushRequested = false;
+    _hasUnflushedWrites = false;
+    _closing = false;
+    _lastDiskFlushAt = DateTime.now();
+    _activePcmFile = raf;
+    _flushTimer = Timer.periodic(_flushInterval, (_) => _onFlushTimerTick());
     return pcmFile;
   }
 
-  /// Appends a decoded 16kHz PCM chunk directly to the active on-device file.
+  /// Buffers a decoded 16kHz PCM chunk in memory and triggers asynchronous batched disk writes.
   void appendPcmChunk(Uint8List chunk) {
+    if (_activePcmFile == null || _closing || chunk.isEmpty) return;
+    _pendingBuffer.add(chunk);
+    if (_pendingBuffer.length >= _flushThresholdBytes) {
+      _triggerDrain();
+    }
+  }
+
+  void _onFlushTimerTick() {
+    if (_activePcmFile == null || _closing) return;
+    if (_pendingBuffer.isNotEmpty || _hasUnflushedWrites) {
+      _flushRequested = true;
+      _triggerDrain();
+    }
+  }
+
+  void _triggerDrain() {
+    if (_drainFuture != null) return;
     final raf = _activePcmFile;
-    if (raf == null || chunk.isEmpty) return;
+    if (raf == null) return;
+    _drainFuture = _drainLoop(raf);
+  }
+
+  Future<void> _drainLoop(RandomAccessFile raf) async {
     try {
-      raf.writeFromSync(chunk);
-      _chunksSinceFlush++;
-      // Flush periodically (~every 2 seconds at 10-20ms Opus frames) for crash durability
-      if (_chunksSinceFlush >= 100) {
-        raf.flushSync();
-        _chunksSinceFlush = 0;
+      while (true) {
+        if (_pendingBuffer.isNotEmpty) {
+          final batch = _pendingBuffer.takeBytes();
+          await raf.writeFrom(batch);
+          _hasUnflushedWrites = true;
+        }
+
+        final now = DateTime.now();
+        final durabilityDue = _flushRequested ||
+            (_lastDiskFlushAt != null &&
+                now.difference(_lastDiskFlushAt!) >= _flushInterval);
+        if (durabilityDue && _hasUnflushedWrites) {
+          _flushRequested = false;
+          await raf.flush();
+          _hasUnflushedWrites = false;
+          _lastDiskFlushAt = DateTime.now();
+        } else if (_flushRequested && !_hasUnflushedWrites) {
+          _flushRequested = false;
+        }
+
+        if (_pendingBuffer.isEmpty && !(_flushRequested && _hasUnflushedWrites)) {
+          break;
+        }
       }
     } catch (e) {
       debugPrint('[RecordingFileStore] Failed writing PCM chunk for $_activeSessionId: $e');
+    } finally {
+      _drainFuture = null;
     }
   }
 
   /// Closes the active PCM file without deleting it.
-  Future<void> closeActivePcmStream() async {
+  Future<void> closeActivePcmStream() {
+    if (_closeFuture != null) return _closeFuture!;
+    final future = _performCloseActivePcmStream();
+    _closeFuture = future;
+    return future.whenComplete(() {
+      if (identical(_closeFuture, future)) {
+        _closeFuture = null;
+      }
+    });
+  }
+
+  Future<void> _performCloseActivePcmStream() async {
+    _flushTimer?.cancel();
+    _flushTimer = null;
+
     final raf = _activePcmFile;
-    _activePcmFile = null;
-    if (raf != null) {
+    if (raf == null) {
+      _pendingBuffer.clear();
+      _flushRequested = false;
+      _hasUnflushedWrites = false;
+      _lastDiskFlushAt = null;
+      return;
+    }
+
+    _closing = true;
+    try {
+      if (_drainFuture != null) {
+        await _drainFuture;
+      }
+
+      if (_pendingBuffer.isNotEmpty) {
+        final remaining = _pendingBuffer.takeBytes();
+        try {
+          await raf.writeFrom(remaining);
+          _hasUnflushedWrites = true;
+        } catch (e) {
+          debugPrint('[RecordingFileStore] Failed writing final PCM chunk for $_activeSessionId: $e');
+        }
+      }
+
       try {
         await raf.flush();
-      } catch (_) {}
+      } catch (e) {
+        debugPrint('[RecordingFileStore] Failed flushing PCM stream for $_activeSessionId: $e');
+      }
       try {
         await raf.close();
-      } catch (_) {}
+      } catch (e) {
+        debugPrint('[RecordingFileStore] Failed closing PCM stream for $_activeSessionId: $e');
+      }
+    } finally {
+      _activePcmFile = null;
+      _pendingBuffer.clear();
+      _flushRequested = false;
+      _hasUnflushedWrites = false;
+      _lastDiskFlushAt = null;
+      _closing = false;
     }
   }
 
