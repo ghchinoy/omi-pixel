@@ -265,6 +265,23 @@ const spaTemplate = `<!doctype html>
     .turn-speaker-btn:hover {
       opacity: 0.85;
     }
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+    #app-view:focus-visible,
+    #app-view lustrous-text[heading="2"][tabindex="-1"]:focus-visible {
+      outline: 2px solid var(--lustrous-color-primary, #60a5fa);
+      outline-offset: 4px;
+      border-radius: var(--lustrous-radius-s, 6px);
+    }
   </style>
 
   <!-- Firebase App & Auth SDKs (Compat) -->
@@ -292,7 +309,7 @@ const spaTemplate = `<!doctype html>
       </lustrous-flex>
     </header>
 
-    <main id="app-view">
+    <main id="app-view" tabindex="-1">
       <div class="centered-state">
         <lustrous-spinner size="l"></lustrous-spinner>
         <lustrous-text variant="body-medium" muted>Initializing authentication…</lustrous-text>
@@ -301,6 +318,7 @@ const spaTemplate = `<!doctype html>
   </div>
 
   <dialog id="dup-compare-dialog" class="dup-dialog" aria-labelledby="dup-dialog-title"></dialog>
+  <div id="route-announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
   <lustrous-live-region id="app-live-region"></lustrous-live-region>
 
   <script type="module">
@@ -310,6 +328,7 @@ const spaTemplate = `<!doctype html>
       showSnack,
     } from "https://esm.sh/@ghchinoy/lustrous-lit@0.3.0";
 
+    const APP_TITLE = "Omi-Pixel Review";
     let liveRegionCounter = 0;
     function announceStatus(message) {
       const region = document.getElementById("app-live-region");
@@ -317,6 +336,47 @@ const spaTemplate = `<!doctype html>
       liveRegionCounter += 1;
       region.setAttribute("announcement-key", String(liveRegionCounter));
       region.setAttribute("message", message);
+    }
+
+    let routeAnnouncerTimer = null;
+    function announceRoute(message) {
+      const announcer = document.getElementById("route-announcer");
+      if (!announcer || !message) return;
+      if (routeAnnouncerTimer) {
+        clearTimeout(routeAnnouncerTimer);
+        routeAnnouncerTimer = null;
+      }
+      announcer.textContent = "";
+      routeAnnouncerTimer = setTimeout(() => {
+        announcer.textContent = message;
+        routeAnnouncerTimer = null;
+      }, 20);
+    }
+
+    function activateView(viewName, options = {}) {
+      const { moveFocus = false, announce = moveFocus, announcement, token } = options;
+      const cleanName = (viewName || "").trim();
+      document.title = cleanName ? cleanName + " - " + APP_TITLE : APP_TITLE;
+
+      if (moveFocus) {
+        const focusToken = token !== undefined ? token : navigationToken;
+        requestAnimationFrame(() => {
+          if (!isCurrentNavigation(focusToken)) return;
+          const main = document.getElementById("app-view");
+          const heading = main ? main.querySelector('lustrous-text[heading="2"]') : null;
+          const focusTarget = heading || main;
+          if (focusTarget && typeof focusTarget.focus === "function") {
+            focusTarget.focus();
+            if (document.activeElement !== focusTarget && main && focusTarget !== main) {
+              main.focus();
+            }
+          }
+        });
+      }
+
+      if (announce) {
+        announceRoute(announcement || cleanName || APP_TITLE);
+      }
     }
 
     // 1. Theme Initialization (Light / System / Dark)
@@ -354,8 +414,19 @@ const spaTemplate = `<!doctype html>
     let currentUser = null;
     let currentIdToken = null;
     let activePollTimer = null;
+    let navigationToken = 0;
+    let hasBootedAuth = false;
     let cachedSessions = [];
     let currentSearchQuery = "";
+
+    function nextNavigationToken() {
+      navigationToken += 1;
+      return navigationToken;
+    }
+
+    function isCurrentNavigation(token) {
+      return token === navigationToken;
+    }
 
     document.getElementById("brand-home-btn")?.addEventListener("click", () => navigate("/"));
 
@@ -363,7 +434,7 @@ const spaTemplate = `<!doctype html>
       currentUser = { email: "dev-user@localhost", displayName: "Local Dev" };
       currentIdToken = "dev-bypass-token";
       renderHeaderUser(currentUser);
-      routeView();
+      routeView({ moveFocus: false });
     } else if (!firebaseConfig.apiKey) {
       renderConfigMissing();
     } else {
@@ -373,12 +444,14 @@ const spaTemplate = `<!doctype html>
       auth = firebase.auth();
 
       auth.onAuthStateChanged(async (user) => {
+        const isInitialBoot = !hasBootedAuth;
+        hasBootedAuth = true;
         currentUser = user;
         if (user) {
           try {
             currentIdToken = await user.getIdToken();
             renderHeaderUser(user);
-            routeView();
+            routeView({ moveFocus: !isInitialBoot });
           } catch (e) {
             console.error("Failed to get ID token", e);
             renderAuthGate("Failed to obtain authentication token: " + e.message);
@@ -428,21 +501,26 @@ const spaTemplate = `<!doctype html>
     }
 
     function renderConfigMissing() {
+      clearPollTimer();
+      nextNavigationToken();
       const main = document.getElementById("app-view");
       main.innerHTML =
         '<div class="auth-shell">' +
         '<lustrous-box background="surface-bright" border border-radius="xl" shadow="1" padding="2xl">' +
         '<lustrous-flex direction="column" gap="m">' +
         '<lustrous-icon name="settings" tone="primary" size="xl"></lustrous-icon>' +
-        '<lustrous-text variant="headline-small" heading="2">Firebase Web Config Required</lustrous-text>' +
+        '<lustrous-text variant="headline-small" heading="2" tabindex="-1">Firebase Web Config Required</lustrous-text>' +
         '<lustrous-text variant="body-medium" muted>Set your Firebase Web application parameters in <code>infra/.env</code> (or run <code>make run-local-noauth</code> for offline dev):</lustrous-text>' +
         '<pre class="code-snippet">FIREBASE_API_KEY=your-web-api-key\nFIREBASE_APP_ID=your-web-app-id\nFIREBASE_MESSAGING_SENDER_ID=your-sender-id</pre>' +
         '</lustrous-flex>' +
         '</lustrous-box>' +
         '</div>';
+      activateView("Setup Required", { moveFocus: true });
     }
 
     function renderAuthGate(errorMsg) {
+      clearPollTimer();
+      nextNavigationToken();
       const main = document.getElementById("app-view");
       const errorHtml = errorMsg
         ? '<lustrous-banner variant="error" icon="warning">' + escapeHtml(errorMsg) + '</lustrous-banner>'
@@ -452,7 +530,7 @@ const spaTemplate = `<!doctype html>
         '<lustrous-box background="surface-bright" border border-radius="xl" shadow="1" padding="2xl">' +
         '<lustrous-flex direction="column" align="center" gap="l" style="text-align:center;">' +
         '<lustrous-icon name="lock" tone="primary" size="xl"></lustrous-icon>' +
-        '<lustrous-text variant="headline-small" heading="2">Authentication Required</lustrous-text>' +
+        '<lustrous-text variant="headline-small" heading="2" tabindex="-1">Authentication Required</lustrous-text>' +
         '<lustrous-text variant="body-medium" muted>Sign in with your authorized Google account to review Omi wearable conversations, diarized transcripts, and 16kHz WAV recordings.</lustrous-text>' +
         errorHtml +
         '<lustrous-button id="google-signin-btn" variant="accent" icon="lock">Sign in with Google</lustrous-button>' +
@@ -460,6 +538,7 @@ const spaTemplate = `<!doctype html>
         '</lustrous-box>' +
         '</div>';
       document.getElementById("google-signin-btn")?.addEventListener("click", signInWithGoogle);
+      activateView("Sign In", { moveFocus: true });
     }
 
     // 3. API Helpers
@@ -498,20 +577,22 @@ const spaTemplate = `<!doctype html>
     function navigate(path) {
       clearPollTimer();
       window.history.pushState({}, "", path);
-      routeView();
+      routeView({ moveFocus: true });
     }
 
-    window.addEventListener("popstate", routeView);
+    window.addEventListener("popstate", () => routeView({ moveFocus: true }));
 
-    function routeView() {
+    function routeView(options = {}) {
       clearPollTimer();
       if (!currentUser) return;
+      const token = nextNavigationToken();
+      const moveFocus = Boolean(options.moveFocus);
       const path = window.location.pathname;
       if (path.indexOf("/sessions/") === 0) {
         const id = path.substring(10);
-        renderSessionDetail(id);
+        renderSessionDetail(id, false, { moveFocus, token });
       } else {
-        renderSessionList();
+        renderSessionList(false, { moveFocus, token });
       }
     }
 
@@ -526,7 +607,11 @@ const spaTemplate = `<!doctype html>
     }
 
     // 5. Session List View
-    async function renderSessionList(silent = false) {
+    async function renderSessionList(silent = false, options = {}) {
+      const token = options.token !== undefined
+        ? options.token
+        : (silent ? navigationToken : nextNavigationToken());
+      const moveFocus = !silent && Boolean(options.moveFocus);
       const main = document.getElementById("app-view");
       if (!silent) {
         main.innerHTML =
@@ -537,23 +622,33 @@ const spaTemplate = `<!doctype html>
       }
 
       try {
-        cachedSessions = (await apiFetch("/api/sessions")) || [];
-        paintSessionList();
+        const sessions = (await apiFetch("/api/sessions")) || [];
+        if (!isCurrentNavigation(token)) return;
+
+        cachedSessions = sessions;
+        if (silent && document.getElementById("sessions-cards")) {
+          updateSessionCards();
+        } else {
+          paintSessionList();
+        }
+        activateView("Recorded Conversations", { moveFocus, announce: moveFocus, token });
 
         if (cachedSessions.some((item) => item.status === "processing")) {
           clearPollTimer();
           activePollTimer = setTimeout(() => {
-            if (window.location.pathname === "/") {
+            if (isCurrentNavigation(token) && window.location.pathname === "/") {
               renderSessionList(true);
             }
           }, 8000);
         }
       } catch (e) {
+        if (!isCurrentNavigation(token)) return;
         if (e.message === "ACCESS_DENIED") {
           renderAccessDenied();
         } else {
           main.innerHTML =
             '<lustrous-banner variant="error" icon="warning">Failed to load sessions: ' + escapeHtml(e.message) + '</lustrous-banner>';
+          activateView("Error", { moveFocus: !silent, announce: !silent, token });
         }
       }
     }
@@ -564,7 +659,7 @@ const spaTemplate = `<!doctype html>
         '<lustrous-flex direction="column" gap="l">' +
         '<lustrous-flex align="center" justify="space-between" gap="m" wrap="wrap">' +
         '<lustrous-flex direction="column" gap="xs">' +
-        '<lustrous-text variant="headline-small" heading="2">Recorded Conversations</lustrous-text>' +
+        '<lustrous-text variant="headline-small" heading="2" tabindex="-1">Recorded Conversations</lustrous-text>' +
         '<lustrous-text id="sessions-count" variant="body-small" muted></lustrous-text>' +
         '</lustrous-flex>' +
         '<lustrous-flex align="center" gap="s">' +
@@ -685,6 +780,7 @@ const spaTemplate = `<!doctype html>
     // 6. Session Detail View
     let activeDetailSession = null;
     let activeDetailSegments = [];
+    let activeDetailSnapshot = "";
 
     function buildSpeakerRosterStats(session, segs) {
       const labels = (session && session.speaker_labels) ? session.speaker_labels : {};
@@ -798,6 +894,7 @@ const spaTemplate = `<!doctype html>
     function applyUpdatedSpeakerDetail(detail) {
       activeDetailSession = detail.Session || detail;
       activeDetailSegments = detail.segments || [];
+      activeDetailSnapshot = JSON.stringify({ session: activeDetailSession, segments: activeDetailSegments });
       renderSpeakerRosterPanel(activeDetailSession, activeDetailSegments, true);
 
       const turnsEl = document.getElementById("transcript-turns");
@@ -863,7 +960,11 @@ const spaTemplate = `<!doctype html>
       }
     }
 
-    async function renderSessionDetail(sessionId, silent = false) {
+    async function renderSessionDetail(sessionId, silent = false, options = {}) {
+      const token = options.token !== undefined
+        ? options.token
+        : (silent ? navigationToken : nextNavigationToken());
+      const moveFocus = !silent && Boolean(options.moveFocus);
       const main = document.getElementById("app-view");
       if (!silent) {
         main.innerHTML =
@@ -875,10 +976,51 @@ const spaTemplate = `<!doctype html>
 
       try {
         const detail = await apiFetch("/api/sessions/" + sessionId);
+        if (!isCurrentNavigation(token)) return;
+
         const s = detail.Session || detail;
         const segs = detail.segments || [];
+        const sessionTitle = (s.title || "").trim() || "Conversation Session";
+        const snapshot = JSON.stringify({ session: s, segments: segs });
+
+        if (
+          silent &&
+          activeDetailSession &&
+          activeDetailSession.id === s.id &&
+          snapshot === activeDetailSnapshot &&
+          document.getElementById("back-sessions-btn")
+        ) {
+          activateView(sessionTitle, { moveFocus: false, announce: false });
+          if (s.status === "processing") {
+            clearPollTimer();
+            activePollTimer = setTimeout(() => {
+              if (isCurrentNavigation(token) && window.location.pathname === "/sessions/" + sessionId) {
+                renderSessionDetail(sessionId, true);
+              }
+            }, 5000);
+          }
+          return;
+        }
+
+        let savedFocus = null;
+        if (silent && document.activeElement && main && main.contains(document.activeElement)) {
+          const el = document.activeElement;
+          if (el.classList && el.classList.contains("speaker-name-input")) {
+            savedFocus = {
+              type: "speaker-input",
+              speakerId: el.getAttribute("data-speaker-input"),
+              value: el.value,
+              selectionStart: el.selectionStart,
+              selectionEnd: el.selectionEnd,
+            };
+          } else if (el.id) {
+            savedFocus = { type: "id", id: el.id };
+          }
+        }
+
         activeDetailSession = s;
         activeDetailSegments = segs;
+        activeDetailSnapshot = snapshot;
 
         const ts = s.started_at || s.created_at;
         const dateStr = ts ? new Date(ts).toLocaleString() : "-";
@@ -963,7 +1105,7 @@ const spaTemplate = `<!doctype html>
           '<lustrous-box background="surface-bright" border border-radius="xl" padding="xl" shadow="1">' +
           '<lustrous-flex direction="column" gap="s">' +
           '<lustrous-flex align="center" justify="space-between" gap="m" wrap="wrap">' +
-          '<lustrous-text variant="headline-medium" heading="2">' + escapeHtml(s.title || "Conversation Session") + '</lustrous-text>' +
+          '<lustrous-text variant="headline-medium" heading="2" tabindex="-1">' + escapeHtml(sessionTitle) + '</lustrous-text>' +
           '<lustrous-flex align="center" gap="xs">' +
           (isSmart ? '<lustrous-badge tone="cobalt">SMART</lustrous-badge>' : "") +
           '<lustrous-badge tone="' + statusBadgeTone(s.status) + '">' + escapeHtml((s.status || "unknown").toUpperCase()) + '</lustrous-badge>' +
@@ -1059,22 +1201,46 @@ const spaTemplate = `<!doctype html>
           });
         });
 
-        loadAudioPlayer(sessionId);
+        loadAudioPlayer(sessionId, token);
+
+        if (savedFocus) {
+          requestAnimationFrame(() => {
+            if (!isCurrentNavigation(token)) return;
+            if (savedFocus.type === "speaker-input") {
+              const details = document.getElementById("speaker-roster-details");
+              if (details) details.open = true;
+              const input = main.querySelector('.speaker-name-input[data-speaker-input="' + savedFocus.speakerId + '"]');
+              if (input) {
+                input.value = savedFocus.value;
+                input.focus({ preventScroll: true });
+                if (typeof savedFocus.selectionStart === "number" && typeof savedFocus.selectionEnd === "number") {
+                  input.setSelectionRange(savedFocus.selectionStart, savedFocus.selectionEnd);
+                }
+              }
+            } else if (savedFocus.type === "id") {
+              document.getElementById(savedFocus.id)?.focus({ preventScroll: true });
+            }
+          });
+        }
+
+        activateView(sessionTitle, { moveFocus, announce: moveFocus, token });
 
         if (s.status === "processing") {
           clearPollTimer();
           activePollTimer = setTimeout(() => {
-            if (window.location.pathname === "/sessions/" + sessionId) {
+            if (isCurrentNavigation(token) && window.location.pathname === "/sessions/" + sessionId) {
               renderSessionDetail(sessionId, true);
             }
           }, 5000);
         }
       } catch (e) {
+        if (!isCurrentNavigation(token)) return;
         if (e.message === "ACCESS_DENIED") {
           renderAccessDenied();
         } else {
           main.innerHTML =
             '<lustrous-banner variant="error" icon="warning">Failed to load conversation: ' + escapeHtml(e.message) + '</lustrous-banner>';
+          activateView("Error", { moveFocus: !silent, announce: !silent, token });
         }
       }
     }
@@ -1122,7 +1288,7 @@ const spaTemplate = `<!doctype html>
       }
     }
 
-    async function loadAudioPlayer(sessionId) {
+    async function loadAudioPlayer(sessionId, token) {
       const player = document.getElementById("session-audio-player");
       const statusText = document.getElementById("audio-status-text");
       if (!player) return;
@@ -1131,6 +1297,7 @@ const spaTemplate = `<!doctype html>
         const resp = await fetch("/api/sessions/" + sessionId + "/audio", {
           headers: { "Authorization": "Bearer " + currentIdToken },
         });
+        if (token !== undefined && !isCurrentNavigation(token)) return;
 
         if (resp.status === 404) {
           const container = document.getElementById("audio-player-container");
@@ -1144,10 +1311,12 @@ const spaTemplate = `<!doctype html>
         }
 
         const blob = await resp.blob();
+        if (token !== undefined && !isCurrentNavigation(token)) return;
         const blobUrl = URL.createObjectURL(blob);
         player.src = blobUrl;
         if (statusText) statusText.textContent = "Audio loaded (" + (blob.size / 1024 / 1024).toFixed(1) + " MB)";
       } catch (e) {
+        if (token !== undefined && !isCurrentNavigation(token)) return;
         console.error("Failed to load audio stream", e);
         if (statusText) statusText.textContent = "Audio stream error";
       }
@@ -1444,6 +1613,8 @@ const spaTemplate = `<!doctype html>
     }
 
     function renderAccessDenied() {
+      clearPollTimer();
+      nextNavigationToken();
       const main = document.getElementById("app-view");
       const email = currentUser ? currentUser.email : "";
       main.innerHTML =
@@ -1451,7 +1622,7 @@ const spaTemplate = `<!doctype html>
         '<lustrous-box background="surface-bright" border border-radius="xl" shadow="1" padding="2xl">' +
         '<lustrous-flex direction="column" align="center" gap="m" style="text-align:center;">' +
         '<lustrous-icon name="warning" tone="error" size="xl"></lustrous-icon>' +
-        '<lustrous-text variant="headline-small" heading="2">Access Denied</lustrous-text>' +
+        '<lustrous-text variant="headline-small" heading="2" tabindex="-1">Access Denied</lustrous-text>' +
         '<lustrous-text variant="body-medium" muted>Your account (' + escapeHtml(email) + ') is authenticated, but is not on the authorized users allowlist.</lustrous-text>' +
         '<pre class="code-snippet">make authorize EMAIL=' + escapeHtml(email || "you@gmail.com") + '</pre>' +
         '<lustrous-button id="denied-signout-btn" variant="outline">Sign Out</lustrous-button>' +
@@ -1459,6 +1630,7 @@ const spaTemplate = `<!doctype html>
         '</lustrous-box>' +
         '</div>';
       document.getElementById("denied-signout-btn")?.addEventListener("click", signOut);
+      activateView("Access Denied", { moveFocus: true });
     }
 
     function escapeHtml(str) {
