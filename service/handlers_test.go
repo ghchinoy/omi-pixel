@@ -1566,3 +1566,58 @@ func TestSpeakerRosterAccessibilityMarkup(t *testing.T) {
 		}
 	}
 }
+
+func TestWebSPALiveRegionMarkup(t *testing.T) {
+	ctx := t.Context()
+	store := NewMemoryStore()
+	auth, err := NewAuthenticator(ctx, "test-proj", store, true)
+	if err != nil {
+		t.Fatalf("NewAuthenticator failed: %v", err)
+	}
+	spaTmpl, err := web.ParseTemplates()
+	if err != nil {
+		t.Fatalf("ParseTemplates failed: %v", err)
+	}
+
+	server := NewServer(store, &NoopAudioStore{}, nil, nil, auth, spaTmpl, web.DefaultWebConfig)
+	handler := server.Routes()
+
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / status = %d, want %d", rec.Code, http.StatusOK)
+	}
+
+	body := rec.Body.String()
+	requiredMarkers := []string{
+		`<lustrous-live-region id="app-live-region" region-role="status"></lustrous-live-region>`,
+		`id="dup-dialog-content"`,
+		`<lustrous-live-region id="dup-live-region" region-role="status"></lustrous-live-region>`,
+		`function announceStatus(`,
+		`function renderLoadingState(`,
+		`function renderStatusBanner(`,
+		`function activateView(`,
+		`updateSessionCards({ announceSearch: false })`,
+		`loadAudioPlayer(sessionId, token, { silent })`,
+	}
+	for _, marker := range requiredMarkers {
+		if !strings.Contains(body, marker) {
+			t.Errorf("GET / body missing live-region marker %q", marker)
+		}
+	}
+	forbiddenMarkers := []string{
+		`id="sr-live-polite"`,
+		`id="sr-live-assertive"`,
+		`id="dup-sr-live-polite"`,
+		`id="dup-sr-live-assertive"`,
+	}
+	for _, marker := range forbiddenMarkers {
+		if strings.Contains(body, marker) {
+			t.Errorf("GET / body should not contain duplicate live-region marker %q", marker)
+		}
+	}
+}
+
+
