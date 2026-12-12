@@ -859,3 +859,46 @@ func TestGeminiTranscribe1EndpointsAndInteractionsParser(t *testing.T) {
 		t.Errorf("plain transcript = %q, missing expected turns", plain)
 	}
 }
+
+func TestWebSPALiveRegionMarkup(t *testing.T) {
+	ctx := t.Context()
+	store := NewMemoryStore()
+	auth, err := NewAuthenticator(ctx, "test-proj", store, true)
+	if err != nil {
+		t.Fatalf("NewAuthenticator failed: %v", err)
+	}
+	spaTmpl, err := web.ParseTemplates()
+	if err != nil {
+		t.Fatalf("ParseTemplates failed: %v", err)
+	}
+
+	server := NewServer(store, &NoopAudioStore{}, nil, nil, auth, spaTmpl, web.DefaultWebConfig)
+	handler := server.Routes()
+
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / status = %d, want %d", rec.Code, http.StatusOK)
+	}
+
+	body := rec.Body.String()
+	requiredMarkers := []string{
+		`.sr-only {`,
+		`id="sr-live-polite" class="sr-only" role="status" aria-live="polite" aria-atomic="true"`,
+		`id="sr-live-assertive" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"`,
+		`id="dup-dialog-content"`,
+		`id="dup-sr-live-polite" class="sr-only" role="status" aria-live="polite" aria-atomic="true"`,
+		`id="dup-sr-live-assertive" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"`,
+		`function announceStatus(`,
+		`function renderLoadingState(`,
+		`function renderStatusBanner(`,
+	}
+	for _, marker := range requiredMarkers {
+		if !strings.Contains(body, marker) {
+			t.Errorf("GET / body missing live-region marker %q", marker)
+		}
+	}
+}
+

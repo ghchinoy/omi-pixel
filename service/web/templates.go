@@ -265,6 +265,17 @@ const spaTemplate = `<!doctype html>
     .turn-speaker-btn:hover {
       opacity: 0.85;
     }
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
   </style>
 
   <!-- Firebase App & Auth SDKs (Compat) -->
@@ -293,14 +304,20 @@ const spaTemplate = `<!doctype html>
     </header>
 
     <main id="app-view">
-      <div class="centered-state">
+      <div class="centered-state" role="status">
         <lustrous-spinner size="l"></lustrous-spinner>
         <lustrous-text variant="body-medium" muted>Initializing authentication…</lustrous-text>
       </div>
     </main>
   </div>
 
-  <dialog id="dup-compare-dialog" class="dup-dialog" aria-labelledby="dup-dialog-title"></dialog>
+  <dialog id="dup-compare-dialog" class="dup-dialog" aria-labelledby="dup-dialog-title">
+    <div id="dup-dialog-content"></div>
+    <div id="dup-sr-live-polite" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+    <div id="dup-sr-live-assertive" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"></div>
+  </dialog>
+  <div id="sr-live-polite" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+  <div id="sr-live-assertive" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"></div>
   <lustrous-live-region id="app-live-region"></lustrous-live-region>
 
   <script type="module">
@@ -310,13 +327,113 @@ const spaTemplate = `<!doctype html>
       showSnack,
     } from "https://esm.sh/@ghchinoy/lustrous-lit@0.3.0";
 
-    let liveRegionCounter = 0;
-    function announceStatus(message) {
-      const region = document.getElementById("app-live-region");
-      if (!region || !message) return;
-      liveRegionCounter += 1;
-      region.setAttribute("announcement-key", String(liveRegionCounter));
-      region.setAttribute("message", message);
+    const liveRegionDebounceTimers = new Map();
+    const liveRegionPendingFrames = new Map();
+    const liveRegionLastByDedupeKey = new Map();
+
+    function getLiveRegionElement(politeness) {
+      const dupDialog = document.getElementById("dup-compare-dialog");
+      const inModal = Boolean(dupDialog && dupDialog.open);
+      if (politeness === "assertive") {
+        return document.getElementById(inModal ? "dup-sr-live-assertive" : "sr-live-assertive");
+      }
+      return document.getElementById(inModal ? "dup-sr-live-polite" : "sr-live-polite");
+    }
+
+    function commitLiveAnnouncement(politeness, text, dedupeKey) {
+      const region = getLiveRegionElement(politeness);
+      if (!region) return;
+      if (dedupeKey) {
+        if (liveRegionLastByDedupeKey.get(dedupeKey) === text) {
+          return;
+        }
+        liveRegionLastByDedupeKey.set(dedupeKey, text);
+      }
+      const prevFrame = liveRegionPendingFrames.get(region.id);
+      if (prevFrame) {
+        cancelAnimationFrame(prevFrame);
+      }
+      region.textContent = "";
+      const frameId = requestAnimationFrame(() => {
+        liveRegionPendingFrames.delete(region.id);
+        region.textContent = text;
+      });
+      liveRegionPendingFrames.set(region.id, frameId);
+    }
+
+    function announceStatus(message, options = {}) {
+      const text = typeof message === "string" ? message.trim() : "";
+      if (!text) return;
+      const politeness = options.politeness === "assertive" ? "assertive" : "polite";
+      const debounceMs = typeof options.debounceMs === "number" && options.debounceMs > 0 ? options.debounceMs : 0;
+      const dedupeKey = typeof options.dedupeKey === "string" && options.dedupeKey ? options.dedupeKey : "";
+      const timerKey = dedupeKey || politeness;
+
+      if (liveRegionDebounceTimers.has(timerKey)) {
+        clearTimeout(liveRegionDebounceTimers.get(timerKey));
+        liveRegionDebounceTimers.delete(timerKey);
+      }
+
+      if (debounceMs > 0) {
+        const timerId = setTimeout(() => {
+          liveRegionDebounceTimers.delete(timerKey);
+          commitLiveAnnouncement(politeness, text, dedupeKey);
+        }, debounceMs);
+        liveRegionDebounceTimers.set(timerKey, timerId);
+      } else {
+        commitLiveAnnouncement(politeness, text, dedupeKey);
+      }
+    }
+
+    function clearModalLiveRegions() {
+      const polite = document.getElementById("dup-sr-live-polite");
+      const assertive = document.getElementById("dup-sr-live-assertive");
+      if (polite) polite.textContent = "";
+      if (assertive) assertive.textContent = "";
+      for (const key of Array.from(liveRegionLastByDedupeKey.keys())) {
+        if (key.startsWith("modal-")) {
+          liveRegionLastByDedupeKey.delete(key);
+        }
+      }
+    }
+
+    function renderLoadingState(message, options = {}) {
+      const text = message || "Loading…";
+      if (options.announce !== false) {
+        announceStatus(text, {
+          politeness: "polite",
+          dedupeKey: options.dedupeKey,
+          debounceMs: options.debounceMs,
+        });
+      }
+      return (
+        '<div class="centered-state" role="status">' +
+        '<lustrous-spinner size="l"></lustrous-spinner>' +
+        '<lustrous-text variant="body-medium" muted>' + escapeHtml(text) + '</lustrous-text>' +
+        '</div>'
+      );
+    }
+
+    function renderStatusBanner(options = {}) {
+      const variant = options.variant || "info";
+      const politeness = options.politeness || (variant === "error" ? "assertive" : "polite");
+      const role = options.role || (politeness === "assertive" ? "alert" : "status");
+      const attrs = ['role="' + escapeHtml(role) + '"', 'variant="' + escapeHtml(variant) + '"'];
+      if (options.id) attrs.push('id="' + escapeHtml(options.id) + '"');
+      if (options.icon) attrs.push('icon="' + escapeHtml(options.icon) + '"');
+      if (options.heading) attrs.push('heading="' + escapeHtml(options.heading) + '"');
+      if (options.primaryAction) attrs.push('primary-action="' + escapeHtml(options.primaryAction) + '"');
+
+      const innerHtml = options.bodyHtml !== undefined ? options.bodyHtml : escapeHtml(options.message || "");
+      const announcement = options.announceText || [options.heading, options.message].filter(Boolean).join(". ");
+      if (options.announce !== false && announcement) {
+        announceStatus(announcement, {
+          politeness,
+          dedupeKey: options.dedupeKey,
+          debounceMs: options.debounceMs,
+        });
+      }
+      return '<lustrous-banner ' + attrs.join(" ") + '>' + innerHtml + '</lustrous-banner>';
     }
 
     // 1. Theme Initialization (Light / System / Dark)
@@ -356,6 +473,8 @@ const spaTemplate = `<!doctype html>
     let activePollTimer = null;
     let cachedSessions = [];
     let currentSearchQuery = "";
+    let lastSessionStatuses = new Map();
+    let lastDetailSessionStatus = { id: null, status: null };
 
     document.getElementById("brand-home-btn")?.addEventListener("click", () => navigate("/"));
 
@@ -445,7 +564,7 @@ const spaTemplate = `<!doctype html>
     function renderAuthGate(errorMsg) {
       const main = document.getElementById("app-view");
       const errorHtml = errorMsg
-        ? '<lustrous-banner variant="error" icon="warning">' + escapeHtml(errorMsg) + '</lustrous-banner>'
+        ? renderStatusBanner({ variant: "error", icon: "warning", message: errorMsg })
         : "";
       main.innerHTML =
         '<div class="auth-shell">' +
@@ -529,16 +648,41 @@ const spaTemplate = `<!doctype html>
     async function renderSessionList(silent = false) {
       const main = document.getElementById("app-view");
       if (!silent) {
-        main.innerHTML =
-          '<div class="centered-state">' +
-          '<lustrous-spinner size="l"></lustrous-spinner>' +
-          '<lustrous-text variant="body-medium" muted>Loading conversations…</lustrous-text>' +
-          '</div>';
+        liveRegionLastByDedupeKey.delete("session-search-results");
+        main.innerHTML = renderLoadingState("Loading conversations…");
       }
 
       try {
-        cachedSessions = (await apiFetch("/api/sessions")) || [];
-        paintSessionList();
+        const nextSessions = (await apiFetch("/api/sessions")) || [];
+        const changedTransitions = [];
+        if (silent) {
+          for (const item of nextSessions) {
+            const prevStatus = lastSessionStatuses.get(item.id);
+            if (prevStatus && prevStatus !== item.status) {
+              changedTransitions.push({
+                title: item.title || "Untitled Conversation",
+                status: item.status,
+              });
+            }
+          }
+        }
+        lastSessionStatuses = new Map(nextSessions.map((item) => [item.id, item.status]));
+        cachedSessions = nextSessions;
+        paintSessionList({ silent });
+
+        if (silent && changedTransitions.length > 0) {
+          const failedItem = changedTransitions.find((t) => t.status === "failed");
+          if (failedItem) {
+            announceStatus("Conversation " + failedItem.title + " failed processing.", {
+              politeness: "assertive",
+            });
+          } else {
+            const first = changedTransitions[0];
+            announceStatus("Conversation " + first.title + " status changed to " + first.status + ".", {
+              politeness: "polite",
+            });
+          }
+        }
 
         if (cachedSessions.some((item) => item.status === "processing")) {
           clearPollTimer();
@@ -552,13 +696,16 @@ const spaTemplate = `<!doctype html>
         if (e.message === "ACCESS_DENIED") {
           renderAccessDenied();
         } else {
-          main.innerHTML =
-            '<lustrous-banner variant="error" icon="warning">Failed to load sessions: ' + escapeHtml(e.message) + '</lustrous-banner>';
+          main.innerHTML = renderStatusBanner({
+            variant: "error",
+            icon: "warning",
+            message: "Failed to load sessions: " + e.message,
+          });
         }
       }
     }
 
-    function paintSessionList() {
+    function paintSessionList(options = {}) {
       const main = document.getElementById("app-view");
       main.innerHTML =
         '<lustrous-flex direction="column" gap="l">' +
@@ -580,22 +727,22 @@ const spaTemplate = `<!doctype html>
       if (searchEl) {
         searchEl.addEventListener("input", (e) => {
           currentSearchQuery = e.target.value || "";
-          updateSessionCards();
+          updateSessionCards({ announceSearch: true });
         });
         searchEl.addEventListener("lustrous-search", (e) => {
           currentSearchQuery = e.detail?.value || "";
-          updateSessionCards();
+          updateSessionCards({ announceSearch: true });
         });
         searchEl.addEventListener("lustrous-clear", () => {
           currentSearchQuery = "";
-          updateSessionCards();
+          updateSessionCards({ announceSearch: true });
         });
       }
       document.getElementById("refresh-list-btn")?.addEventListener("click", () => renderSessionList());
-      updateSessionCards();
+      updateSessionCards({ announceSearch: !options.silent });
     }
 
-    function updateSessionCards() {
+    function updateSessionCards(options = {}) {
       const container = document.getElementById("sessions-cards");
       const countEl = document.getElementById("sessions-count");
       if (!container) return;
@@ -609,8 +756,23 @@ const spaTemplate = `<!doctype html>
           )
         : cachedSessions;
 
+      const countText = filtered.length + " of " + cachedSessions.length + " session(s)";
       if (countEl) {
-        countEl.textContent = filtered.length + " of " + cachedSessions.length + " session(s)";
+        countEl.textContent = countText;
+      }
+
+      if (options.announceSearch !== false) {
+        let searchAnnouncement = countText;
+        if (cachedSessions.length === 0) {
+          searchAnnouncement = countText + ". No recorded sessions yet.";
+        } else if (filtered.length === 0) {
+          searchAnnouncement = countText + '. No conversations match "' + currentSearchQuery + '".';
+        }
+        announceStatus(searchAnnouncement, {
+          politeness: "polite",
+          debounceMs: 300,
+          dedupeKey: "session-search-results",
+        });
       }
 
       const dupPairs = findDuplicatePairs(cachedSessions);
@@ -828,7 +990,6 @@ const spaTemplate = `<!doctype html>
         applyUpdatedSpeakerDetail(detail);
         const msg = labels[String(speakerId)] ? "Speaker renamed to " + labels[String(speakerId)] : "Speaker name cleared";
         showSnack(msg, { variant: "positive" });
-        announceStatus(msg);
       } catch (e) {
         showSnack("Failed to update speaker: " + e.message, { variant: "error" });
       }
@@ -846,7 +1007,6 @@ const spaTemplate = `<!doctype html>
         applyUpdatedSpeakerDetail(detail);
         const msg = markAsMe ? "Marked speaker as Me" : "Cleared Me assignment";
         showSnack(msg, { variant: "positive" });
-        announceStatus(msg);
       } catch (e) {
         showSnack("Failed to update speaker: " + e.message, { variant: "error" });
       }
@@ -866,11 +1026,9 @@ const spaTemplate = `<!doctype html>
     async function renderSessionDetail(sessionId, silent = false) {
       const main = document.getElementById("app-view");
       if (!silent) {
-        main.innerHTML =
-          '<div class="centered-state">' +
-          '<lustrous-spinner size="l"></lustrous-spinner>' +
-          '<lustrous-text variant="body-medium" muted>Loading conversation…</lustrous-text>' +
-          '</div>';
+        liveRegionLastByDedupeKey.delete("session-detail-status:" + sessionId);
+        liveRegionLastByDedupeKey.delete("audio-status:" + sessionId);
+        main.innerHTML = renderLoadingState("Loading conversation…");
       }
 
       try {
@@ -880,6 +1038,12 @@ const spaTemplate = `<!doctype html>
         activeDetailSession = s;
         activeDetailSegments = segs;
 
+        const statusChanged =
+          lastDetailSessionStatus.id !== sessionId ||
+          lastDetailSessionStatus.status !== s.status;
+        lastDetailSessionStatus = { id: sessionId, status: s.status };
+        const shouldAnnounceStatus = !silent || statusChanged;
+
         const ts = s.started_at || s.created_at;
         const dateStr = ts ? new Date(ts).toLocaleString() : "-";
         const durStr = s.duration_seconds > 0 ? s.duration_seconds.toFixed(1) + "s" : "";
@@ -888,18 +1052,34 @@ const spaTemplate = `<!doctype html>
 
         let statusBannerHtml = "";
         if (s.status === "processing") {
-          statusBannerHtml =
-            '<lustrous-banner variant="warning" heading="Diarizing in Background…">' +
-            '<lustrous-flex align="center" gap="m">' +
-            '<lustrous-spinner size="s"></lustrous-spinner>' +
-            '<lustrous-text variant="body-medium" shimmer>Gemini Transcribe 1 is separating speakers and generating a summary. This page refreshes automatically.</lustrous-text>' +
-            '</lustrous-flex>' +
-            '</lustrous-banner>';
+          statusBannerHtml = renderStatusBanner({
+            variant: "warning",
+            heading: "Diarizing in Background…",
+            bodyHtml:
+              '<lustrous-flex align="center" gap="m">' +
+              '<lustrous-spinner size="s"></lustrous-spinner>' +
+              '<lustrous-text variant="body-medium" shimmer>Gemini Transcribe 1 is separating speakers and generating a summary. This page refreshes automatically.</lustrous-text>' +
+              '</lustrous-flex>',
+            announceText: "Diarizing in Background. Gemini Transcribe 1 is separating speakers and generating a summary. This page refreshes automatically.",
+            announce: shouldAnnounceStatus,
+            dedupeKey: "session-detail-status:" + sessionId,
+          });
         } else if (s.status === "failed" && s.has_audio) {
-          statusBannerHtml =
-            '<lustrous-banner id="retry-diarize-banner" variant="error" icon="warning" heading="Diarization Failed" primary-action="Retry Diarization">' +
-            'Audio is safely stored in Cloud Storage. Retry diarization whenever ready.' +
-            '</lustrous-banner>';
+          statusBannerHtml = renderStatusBanner({
+            id: "retry-diarize-banner",
+            variant: "error",
+            icon: "warning",
+            heading: "Diarization Failed",
+            primaryAction: "Retry Diarization",
+            message: "Audio is safely stored in Cloud Storage. Retry diarization whenever ready.",
+            announce: shouldAnnounceStatus,
+            dedupeKey: "session-detail-status:" + sessionId,
+          });
+        } else if (silent && statusChanged && s.status === "completed") {
+          announceStatus("Conversation diarization completed.", {
+            politeness: "polite",
+            dedupeKey: "session-detail-status:" + sessionId,
+          });
         }
 
         const summaryHtml = s.summary
@@ -1059,7 +1239,7 @@ const spaTemplate = `<!doctype html>
           });
         });
 
-        loadAudioPlayer(sessionId);
+        loadAudioPlayer(sessionId, { silent });
 
         if (s.status === "processing") {
           clearPollTimer();
@@ -1073,8 +1253,11 @@ const spaTemplate = `<!doctype html>
         if (e.message === "ACCESS_DENIED") {
           renderAccessDenied();
         } else {
-          main.innerHTML =
-            '<lustrous-banner variant="error" icon="warning">Failed to load conversation: ' + escapeHtml(e.message) + '</lustrous-banner>';
+          main.innerHTML = renderStatusBanner({
+            variant: "error",
+            icon: "warning",
+            message: "Failed to load conversation: " + e.message,
+          });
         }
       }
     }
@@ -1096,7 +1279,6 @@ const spaTemplate = `<!doctype html>
       try {
         await navigator.clipboard.writeText(lines.join("\n"));
         showSnack("Transcript copied to clipboard", { variant: "positive" });
-        announceStatus("Transcript copied to clipboard");
       } catch (e) {
         showSnack("Failed to copy transcript", { variant: "error" });
       }
@@ -1122,12 +1304,18 @@ const spaTemplate = `<!doctype html>
       }
     }
 
-    async function loadAudioPlayer(sessionId) {
+    async function loadAudioPlayer(sessionId, options = {}) {
       const player = document.getElementById("session-audio-player");
       const statusText = document.getElementById("audio-status-text");
       if (!player) return;
+      const silent = Boolean(options.silent);
+      const dedupeKey = "audio-status:" + sessionId;
 
       try {
+        if (!silent) {
+          if (statusText) statusText.textContent = "Loading audio…";
+          announceStatus("Loading session audio…", { politeness: "polite", dedupeKey });
+        }
         const resp = await fetch("/api/sessions/" + sessionId + "/audio", {
           headers: { "Authorization": "Bearer " + currentIdToken },
         });
@@ -1139,17 +1327,23 @@ const spaTemplate = `<!doctype html>
         }
 
         if (!resp.ok) {
-          if (statusText) statusText.textContent = "Audio unavailable (HTTP " + resp.status + ")";
+          const errMsg = "Audio unavailable (HTTP " + resp.status + ")";
+          if (statusText) statusText.textContent = errMsg;
+          announceStatus(errMsg, { politeness: "assertive", dedupeKey });
           return;
         }
 
         const blob = await resp.blob();
         const blobUrl = URL.createObjectURL(blob);
         player.src = blobUrl;
-        if (statusText) statusText.textContent = "Audio loaded (" + (blob.size / 1024 / 1024).toFixed(1) + " MB)";
+        const readyMsg = "Audio loaded (" + (blob.size / 1024 / 1024).toFixed(1) + " MB)";
+        if (statusText) statusText.textContent = readyMsg;
+        announceStatus(readyMsg, { politeness: "polite", dedupeKey });
       } catch (e) {
         console.error("Failed to load audio stream", e);
-        if (statusText) statusText.textContent = "Audio stream error";
+        const errMsg = "Audio stream error";
+        if (statusText) statusText.textContent = errMsg;
+        announceStatus(errMsg, { politeness: "assertive", dedupeKey });
       }
     }
 
@@ -1286,29 +1480,39 @@ const spaTemplate = `<!doctype html>
       });
     }
 
-    async function loadModalAudioPlayer(playerId, statusId, sessionId) {
+    async function loadModalAudioPlayer(playerId, statusId, sessionId, label) {
       const player = document.getElementById(playerId);
       const statusEl = document.getElementById(statusId);
       if (!player) return;
+      const prefix = label ? label + ": " : "";
+      const dedupeKey = "modal-audio:" + playerId;
       try {
-        if (statusEl) statusEl.textContent = "Loading audio…";
+        const loadingMsg = "Loading audio…";
+        if (statusEl) statusEl.textContent = loadingMsg;
+        announceStatus(prefix + loadingMsg, { politeness: "polite", dedupeKey });
         const headers = {};
         if (currentIdToken) {
           headers["Authorization"] = "Bearer " + currentIdToken;
         }
         const resp = await fetch("/api/sessions/" + sessionId + "/audio", { headers });
         if (!resp.ok) {
-          if (statusEl) statusEl.textContent = "Audio unavailable (HTTP " + resp.status + ")";
+          const errMsg = "Audio unavailable (HTTP " + resp.status + ")";
+          if (statusEl) statusEl.textContent = errMsg;
+          announceStatus(prefix + errMsg, { politeness: "assertive", dedupeKey });
           return;
         }
         const blob = await resp.blob();
         const url = URL.createObjectURL(blob);
         activeDupBlobUrls.push(url);
         player.src = url;
-        if (statusEl) statusEl.textContent = "Audio ready (" + (blob.size / (1024 * 1024)).toFixed(2) + " MB)";
+        const readyMsg = "Audio ready (" + (blob.size / (1024 * 1024)).toFixed(2) + " MB)";
+        if (statusEl) statusEl.textContent = readyMsg;
+        announceStatus(prefix + readyMsg, { politeness: "polite", dedupeKey });
       } catch (e) {
         console.error("Failed to load duplicate modal audio", e);
-        if (statusEl) statusEl.textContent = "Audio load error";
+        const errMsg = "Audio load error";
+        if (statusEl) statusEl.textContent = errMsg;
+        announceStatus(prefix + errMsg, { politeness: "assertive", dedupeKey });
       }
     }
 
@@ -1323,19 +1527,21 @@ const spaTemplate = `<!doctype html>
 
     async function openDuplicateCompareModal(idA, idB, reason) {
       const dialog = document.getElementById("dup-compare-dialog");
-      if (!dialog) return;
+      const content = document.getElementById("dup-dialog-content");
+      if (!dialog || !content) return;
 
       cleanupDupBlobUrls();
-      dialog.innerHTML =
-        '<div class="dup-dialog-inner">' +
-        '<div class="centered-state">' +
-        '<lustrous-spinner size="l"></lustrous-spinner>' +
-        '<lustrous-text variant="body-medium" muted>Loading recording details for comparison…</lustrous-text>' +
-        '</div>' +
-        '</div>';
-
-      dialog.onclose = cleanupDupBlobUrls;
+      clearModalLiveRegions();
+      dialog.onclose = () => {
+        cleanupDupBlobUrls();
+        clearModalLiveRegions();
+      };
       if (!dialog.open) dialog.showModal();
+
+      content.innerHTML =
+        '<div class="dup-dialog-inner">' +
+        renderLoadingState("Loading recording details for comparison…") +
+        '</div>';
 
       try {
         const [a, b] = await Promise.all([
@@ -1344,9 +1550,13 @@ const spaTemplate = `<!doctype html>
         ]);
         renderDuplicateCompareContent(dialog, a, b, reason);
       } catch (e) {
-        dialog.innerHTML =
+        content.innerHTML =
           '<div class="dup-dialog-inner">' +
-          '<lustrous-banner variant="error" icon="warning">Failed to load comparison: ' + escapeHtml(e.message) + '</lustrous-banner>' +
+          renderStatusBanner({
+            variant: "error",
+            icon: "warning",
+            message: "Failed to load comparison: " + e.message,
+          }) +
           '<div class="dup-actions"><lustrous-button id="dup-close-btn" variant="outline" size="s">Close</lustrous-button></div>' +
           '</div>';
         document.getElementById("dup-close-btn")?.addEventListener("click", () => dialog.close());
@@ -1388,7 +1598,9 @@ const spaTemplate = `<!doctype html>
         );
       }
 
-      dialog.innerHTML =
+      const content = document.getElementById("dup-dialog-content");
+      if (!content) return;
+      content.innerHTML =
         '<div class="dup-dialog-inner">' +
         '<lustrous-flex align="center" justify="space-between" gap="s" wrap="wrap">' +
         '<lustrous-flex direction="column" gap="xs">' +
@@ -1413,8 +1625,8 @@ const spaTemplate = `<!doctype html>
         '</div>' +
         '</div>';
 
-      if (a.has_audio) loadModalAudioPlayer("dup-audio-a", "dup-audio-status-a", a.id);
-      if (b.has_audio) loadModalAudioPlayer("dup-audio-b", "dup-audio-status-b", b.id);
+      if (a.has_audio) loadModalAudioPlayer("dup-audio-a", "dup-audio-status-a", a.id, "Recording A");
+      if (b.has_audio) loadModalAudioPlayer("dup-audio-b", "dup-audio-status-b", b.id, "Recording B");
 
       document.getElementById("dup-close-btn")?.addEventListener("click", () => dialog.close());
       document.getElementById("dup-keep-a-btn")?.addEventListener("click", () =>
