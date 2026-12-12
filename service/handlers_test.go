@@ -887,11 +887,11 @@ func TestSpeakerRosterAccessibilityMarkup(t *testing.T) {
 	for _, want := range []string{
 		`class="speaker-save-btn"`,
 		`aria-label="Save name for ' + escapeHtml(sp.displayName) + '"`,
-		`<button type="button" class="speaker-me-btn"`,
-		`aria-pressed="' + (sp.isUser ? 'true' : 'false') + '"`,
+		`<lustrous-togglable-button class="speaker-me-btn"`,
+		`(sp.isUser ? ' selected' : '')`,
 		`aria-label="Me for ' + escapeHtml(sp.displayName) + '"`,
 		`<span aria-hidden="true"> ✓</span>`,
-		`.speaker-me-btn[aria-pressed="true"]`,
+		`addEventListener("lustrous-change"`,
 		`'.speaker-me-btn[data-speaker-id="' + speakerId + '"]'`,
 	} {
 		if !strings.Contains(body, want) {
@@ -899,8 +899,14 @@ func TestSpeakerRosterAccessibilityMarkup(t *testing.T) {
 		}
 	}
 
-	if strings.Contains(body, `<lustrous-button class="speaker-me-btn"`) {
-		t.Errorf("GET / SPA template still renders .speaker-me-btn as <lustrous-button>, want native <button>")
+	for _, unwanted := range []string{
+		`<lustrous-button class="speaker-me-btn"`,
+		`<button type="button" class="speaker-me-btn"`,
+		`.speaker-me-btn {`,
+	} {
+		if strings.Contains(body, unwanted) {
+			t.Errorf("GET / SPA template unexpectedly contains %q, want <lustrous-togglable-button>", unwanted)
+		}
 	}
 }
 

@@ -253,40 +253,6 @@ const spaTemplate = `<!doctype html>
       outline: 2px solid var(--lustrous-color-primary, #60a5fa);
       outline-offset: 1px;
     }
-    .speaker-me-btn {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      gap: 4px;
-      height: 36px;
-      padding: 0 var(--lustrous-space-m, 12px);
-      border-radius: var(--lustrous-radius-s, 8px);
-      border: 1px solid transparent;
-      background: transparent;
-      color: var(--lustrous-color-on-surface, #e2e8f0);
-      font-family: var(--lustrous-font-sans, system-ui, -apple-system, sans-serif);
-      font-size: 0.875rem;
-      font-weight: 600;
-      line-height: 1;
-      white-space: nowrap;
-      cursor: pointer;
-      transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
-    }
-    .speaker-me-btn:hover {
-      background: var(--lustrous-color-surface-container-high, rgba(148, 163, 184, 0.16));
-    }
-    .speaker-me-btn:focus-visible {
-      outline: 2px solid var(--lustrous-color-primary, #60a5fa);
-      outline-offset: 2px;
-    }
-    .speaker-me-btn[aria-pressed="true"] {
-      background: var(--lustrous-color-primary, #60a5fa);
-      color: var(--lustrous-color-on-primary, #0b0f17);
-      border-color: var(--lustrous-color-primary, #60a5fa);
-    }
-    .speaker-me-btn[aria-pressed="true"]:hover {
-      filter: brightness(1.06);
-    }
     .turn-speaker-btn {
       display: inline-flex;
       align-items: center;
@@ -776,9 +742,9 @@ const spaTemplate = `<!doctype html>
           'value="' + escapeHtml(sp.customLabel) + '" placeholder="' + escapeHtml(defaultName) + '" ' +
           'aria-label="Name for ' + escapeHtml(defaultName) + '" maxlength="80" />' +
           '<lustrous-button class="speaker-save-btn" data-speaker-id="' + sp.speakerId + '" variant="outline" size="s" aria-label="Save name for ' + escapeHtml(sp.displayName) + '">Save</lustrous-button>' +
-          '<button type="button" class="speaker-me-btn" data-speaker-id="' + sp.speakerId + '" aria-pressed="' + (sp.isUser ? 'true' : 'false') + '" aria-label="Me for ' + escapeHtml(sp.displayName) + '">' +
+          '<lustrous-togglable-button class="speaker-me-btn" data-speaker-id="' + sp.speakerId + '" size="s"' + (sp.isUser ? ' selected' : '') + ' aria-label="Me for ' + escapeHtml(sp.displayName) + '">' +
           'Me' + (sp.isUser ? '<span aria-hidden="true"> ✓</span>' : '') +
-          '</button>' +
+          '</lustrous-togglable-button>' +
           '</div>' +
           '</div>';
       }
@@ -821,10 +787,11 @@ const spaTemplate = `<!doctype html>
         });
       });
       container.querySelectorAll(".speaker-me-btn").forEach((btn) => {
-        btn.addEventListener("click", () => {
+        btn.addEventListener("lustrous-change", (e) => {
+          e.preventDefault();
           const sid = Number(btn.getAttribute("data-speaker-id"));
-          const isCurrentlyMe = activeDetailSession && activeDetailSession.user_speaker_id === sid;
-          toggleUserSpeaker(session.id, sid, !isCurrentlyMe);
+          const markAsMe = Boolean(e.detail && e.detail.selected);
+          toggleUserSpeaker(session.id, sid, markAsMe);
         });
       });
     }
@@ -838,7 +805,12 @@ const spaTemplate = `<!doctype html>
         const restoreFocus = () => {
           const rosterEl = document.getElementById("speaker-roster-container");
           const focusTarget = rosterEl ? rosterEl.querySelector(focusSelector) : null;
-          if (focusTarget) focusTarget.focus();
+          if (!focusTarget) return;
+          if (focusTarget.updateComplete && typeof focusTarget.updateComplete.then === "function") {
+            focusTarget.updateComplete.then(() => focusTarget.focus());
+          } else {
+            focusTarget.focus();
+          }
         };
         restoreFocus();
         requestAnimationFrame(restoreFocus);
