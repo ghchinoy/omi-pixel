@@ -265,17 +265,6 @@ const spaTemplate = `<!doctype html>
     .turn-speaker-btn:hover {
       opacity: 0.85;
     }
-    .sr-only {
-      position: absolute;
-      width: 1px;
-      height: 1px;
-      padding: 0;
-      margin: -1px;
-      overflow: hidden;
-      clip: rect(0, 0, 0, 0);
-      white-space: nowrap;
-      border: 0;
-    }
     #app-view:focus-visible,
     #app-view lustrous-text[heading="2"][tabindex="-1"]:focus-visible {
       outline: 2px solid var(--lustrous-color-primary, #60a5fa);
@@ -318,7 +307,6 @@ const spaTemplate = `<!doctype html>
   </div>
 
   <dialog id="dup-compare-dialog" class="dup-dialog" aria-labelledby="dup-dialog-title"></dialog>
-  <div id="route-announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
   <lustrous-live-region id="app-live-region"></lustrous-live-region>
 
   <script type="module">
@@ -336,21 +324,6 @@ const spaTemplate = `<!doctype html>
       liveRegionCounter += 1;
       region.setAttribute("announcement-key", String(liveRegionCounter));
       region.setAttribute("message", message);
-    }
-
-    let routeAnnouncerTimer = null;
-    function announceRoute(message) {
-      const announcer = document.getElementById("route-announcer");
-      if (!announcer || !message) return;
-      if (routeAnnouncerTimer) {
-        clearTimeout(routeAnnouncerTimer);
-        routeAnnouncerTimer = null;
-      }
-      announcer.textContent = "";
-      routeAnnouncerTimer = setTimeout(() => {
-        announcer.textContent = message;
-        routeAnnouncerTimer = null;
-      }, 20);
     }
 
     function activateView(viewName, options = {}) {
@@ -375,7 +348,7 @@ const spaTemplate = `<!doctype html>
       }
 
       if (announce) {
-        announceRoute(announcement || cleanName || APP_TITLE);
+        announceStatus(announcement || cleanName || APP_TITLE);
       }
     }
 
