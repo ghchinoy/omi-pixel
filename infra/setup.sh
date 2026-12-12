@@ -81,6 +81,15 @@ else
   echo "==> Firestore database '${DATABASE}' already exists."
 fi
 
+echo "==> Ensuring Firestore composite index on 'omi_sessions' (owner_uid ASC, created_at DESC)..."
+gcloud firestore indexes composite create \
+  --database="${DATABASE}" \
+  --project="${GOOGLE_CLOUD_PROJECT}" \
+  --collection-group=omi_sessions \
+  --field-config=field-path=owner_uid,order=ascending \
+  --field-config=field-path=created_at,order=descending \
+  --quiet 2>/dev/null || echo "==> Firestore composite index on 'omi_sessions' already exists or is building."
+
 echo "==> Checking Google Cloud Storage bucket '${BUCKET}'..."
 if ! gcloud storage buckets describe "gs://${BUCKET}" --project="${GOOGLE_CLOUD_PROJECT}" >/dev/null 2>&1; then
   echo "==> Creating Cloud Storage Bucket 'gs://${BUCKET}' in ${REGION}..."

@@ -393,6 +393,7 @@ func TestDeleteSessionAndOrphanFallbackRecovery(t *testing.T) {
 	// 1. Seed a recording session and test LiveProxy orphan recovery with fallback PCM
 	orphan := &Session{
 		ID:       "sess_orphan_1",
+		OwnerUID: "dev-user-uid",
 		DeviceID: "omi-1",
 		Title:    "Abandoned Recording",
 		Status:   StatusRecording,
@@ -403,7 +404,8 @@ func TestDeleteSessionAndOrphanFallbackRecovery(t *testing.T) {
 
 	lp := NewLiveProxy(nil, "test-proj", "global", "gemini-3.5-transcribe-live")
 	lp.SetPersistence(store, audioStore)
-	lp.recoverOrphanedSession(ctx, "sess_orphan_1", make([]byte, 32000)) // 1 second of 16kHz PCM
+	callerCtx := ContextWithCaller(ctx, "dev-user-uid", "dev-user@localhost", "admin")
+	lp.recoverOrphanedSession(callerCtx, "sess_orphan_1", make([]byte, 32000)) // 1 second of 16kHz PCM
 
 	recovered, err := store.GetSession(ctx, "sess_orphan_1")
 	if err != nil {
@@ -694,12 +696,14 @@ func TestLiveProxyWaitAndRecoverOrphanedSession(t *testing.T) {
 
 	_ = store.SaveSession(ctx, &Session{
 		ID:        "sess_sync_orphan",
+		OwnerUID:  "dev-user-uid",
 		Status:    StatusRecording,
 		StartedAt: time.Now().UTC(),
 	})
 
 	pcm := make([]byte, 32000) // 1s of 16kHz PCM
-	lp.waitAndRecoverOrphanedSession("sess_sync_orphan", pcm)
+	callerCtx := ContextWithCaller(ctx, "dev-user-uid", "dev-user@localhost", "member")
+	lp.waitAndRecoverOrphanedSession(callerCtx, "sess_sync_orphan", pcm)
 
 	got, err := store.GetSession(ctx, "sess_sync_orphan")
 	if err != nil {
@@ -857,5 +861,261 @@ func TestGeminiTranscribe1EndpointsAndInteractionsParser(t *testing.T) {
 	}
 	if !strings.Contains(plain, "How are you doing today, Katie?") || !strings.Contains(plain, "Not too bad.") {
 		t.Errorf("plain transcript = %q, missing expected turns", plain)
+	}
+}
+
+func TestSessionOwnershipIsolationAcrossUsers(t *testing.T) {
+	ctx := t.Context()
+	store := NewMemoryStore()
+	audioStore := &NoopAudioStore{}
+	liveProxy := NewLiveProxy(nil, "test-proj", "global", "gemini-3.5-transcribe-live")
+	liveProxy.SetPersistence(store, audioStore)
+	spaTmpl, err := web.ParseTemplates()
+	if err != nil {
+		t.Fatalf("web.ParseTemplates() error = %v", err)
+	}
+	// Pass auth=nil so we can inject distinct authenticated callers per request via ContextWithCaller.
+	server := NewServer(store, audioStore, nil, liveProxy, nil, spaTmpl, web.DefaultWebConfig)
+	handler := server.Routes()
+
+	asCaller := func(req *http.Request, uid, email, role string) *http.Request {
+		return req.WithContext(ContextWithCaller(req.Context(), uid, email, role))
+	}
+
+	// 1. User A creates sess_owner_a, saves segment with marker, and uploads WAV.
+	createBody, _ := json.Marshal(CreateSessionRequest{
+		ID:       "sess_owner_a",
+		DeviceID: "omi-user-a",
+		Title:    "Private Meeting A",
+		Language: "en",
+	})
+	req := asCaller(httptest.NewRequest(http.MethodPost, "/api/sessions", bytes.NewReader(createBody)), "uid-a", "a@example.com", "member")
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("User A POST /api/sessions status = %d, want %d (body: %s)", rec.Code, http.StatusCreated, rec.Body.String())
+	}
+	var created Session
+	if err := json.NewDecoder(rec.Body).Decode(&created); err != nil {
+		t.Fatalf("Decode created session: %v", err)
+	}
+	if created.OwnerUID != "uid-a" {
+		t.Fatalf("created.OwnerUID = %q, want %q", created.OwnerUID, "uid-a")
+	}
+
+	segBody, _ := json.Marshal(SaveSegmentsRequest{
+		Title: "Private Meeting A",
+		Segments: []Segment{
+			{Speaker: "Speaker 1", SpeakerID: 0, Text: "inert-transcript-marker-user-a", Start: 0, End: 2},
+		},
+	})
+	req = asCaller(httptest.NewRequest(http.MethodPost, "/api/sessions/sess_owner_a/segments", bytes.NewReader(segBody)), "uid-a", "a@example.com", "member")
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("User A POST /segments status = %d, want %d (body: %s)", rec.Code, http.StatusOK, rec.Body.String())
+	}
+
+	wavA := buildPCM16WAV(make([]byte, 3200), 16000, 1)
+	if _, err := audioStore.UploadWAV(ctx, "sess_owner_a", wavA); err != nil {
+		t.Fatalf("UploadWAV(sess_owner_a) error = %v", err)
+	}
+
+	// User B creates their own session to verify list isolation and resolve-duplicate atomicity.
+	createB, _ := json.Marshal(CreateSessionRequest{ID: "sess_owner_b", Title: "Meeting B"})
+	req = asCaller(httptest.NewRequest(http.MethodPost, "/api/sessions", bytes.NewReader(createB)), "uid-b", "b@example.com", "member")
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("User B POST /api/sessions status = %d, want %d", rec.Code, http.StatusCreated)
+	}
+
+	// 2. User B GET /api/sessions must NOT contain sess_owner_a (only sess_owner_b).
+	req = asCaller(httptest.NewRequest(http.MethodGet, "/api/sessions", nil), "uid-b", "b@example.com", "member")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("User B GET /api/sessions status = %d, want %d", rec.Code, http.StatusOK)
+	}
+	var listB []*Session
+	if err := json.NewDecoder(rec.Body).Decode(&listB); err != nil {
+		t.Fatalf("Decode User B list: %v", err)
+	}
+	for _, s := range listB {
+		if s.ID == "sess_owner_a" {
+			t.Errorf("User B GET /api/sessions leaked sess_owner_a")
+		}
+	}
+	if len(listB) != 1 || listB[0].ID != "sess_owner_b" {
+		t.Errorf("User B GET /api/sessions = %+v, want only [sess_owner_b]", listB)
+	}
+
+	// 3. User B single-session operations on sess_owner_a must all return 403 Forbidden.
+	crossUserCases := []struct {
+		name   string
+		method string
+		path   string
+		body   []byte
+	}{
+		{name: "get_session", method: http.MethodGet, path: "/api/sessions/sess_owner_a"},
+		{name: "download_audio", method: http.MethodGet, path: "/api/sessions/sess_owner_a/audio"},
+		{name: "patch_speakers", method: http.MethodPatch, path: "/api/sessions/sess_owner_a/speakers", body: []byte(`{"speaker_labels":{"0":"Mallory"}}`)},
+		{name: "delete_session", method: http.MethodDelete, path: "/api/sessions/sess_owner_a"},
+		{name: "reprocess_session", method: http.MethodPost, path: "/api/sessions/sess_owner_a/reprocess"},
+		{name: "upload_audio", method: http.MethodPost, path: "/api/sessions/sess_owner_a/audio?async=true", body: wavA},
+		{name: "save_segments", method: http.MethodPost, path: "/api/sessions/sess_owner_a/segments", body: []byte(`{"title":"Hijacked","segments":[{"text":"evil"}]}`)},
+		{name: "create_overwrite", method: http.MethodPost, path: "/api/sessions", body: createBody},
+		{name: "live_ws_foreign_session", method: http.MethodGet, path: "/api/live?session=sess_owner_a"},
+	}
+
+	for _, tc := range crossUserCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var rBody *bytes.Reader
+			if tc.body != nil {
+				rBody = bytes.NewReader(tc.body)
+			} else {
+				rBody = bytes.NewReader(nil)
+			}
+			r := asCaller(httptest.NewRequest(tc.method, tc.path, rBody), "uid-b", "b@example.com", "member")
+			if tc.method == http.MethodPost || tc.method == http.MethodPatch {
+				r.Header.Set("Content-Type", "application/json")
+			}
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, r)
+			if w.Code != http.StatusForbidden {
+				t.Errorf("%s %s by uid-b status = %d, want %d (body: %s)", tc.method, tc.path, w.Code, http.StatusForbidden, w.Body.String())
+			}
+		})
+	}
+
+	// 4. User B resolve-duplicate referencing sess_owner_a in delete_ids OR keep_ids must return 403
+	//    and must NOT delete User B's own sess_owner_b or User A's sess_owner_a.
+	for _, payload := range []string{
+		`{"keep_ids":["sess_owner_b"],"delete_ids":["sess_owner_a"]}`,
+		`{"keep_ids":["sess_owner_a"],"delete_ids":["sess_owner_b"]}`,
+	} {
+		r := asCaller(httptest.NewRequest(http.MethodPost, "/api/sessions/resolve-duplicate", bytes.NewReader([]byte(payload))), "uid-b", "b@example.com", "member")
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		if w.Code != http.StatusForbidden {
+			t.Errorf("resolve-duplicate(%s) by uid-b status = %d, want %d", payload, w.Code, http.StatusForbidden)
+		}
+	}
+	if _, err := store.GetSession(ctx, "sess_owner_b"); err != nil {
+		t.Errorf("sess_owner_b should not have been deleted by rejected resolve-duplicate: %v", err)
+	}
+
+	// 5. Even an admin account cannot read another user's owned session.
+	req = asCaller(httptest.NewRequest(http.MethodGet, "/api/sessions/sess_owner_a", nil), "uid-admin", "admin@example.com", "admin")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("admin GET /api/sessions/sess_owner_a status = %d, want %d", rec.Code, http.StatusForbidden)
+	}
+
+	// 6. Requests with empty caller UID must be rejected with 401 Unauthorized.
+	req = httptest.NewRequest(http.MethodGet, "/api/sessions/sess_owner_a", nil)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Errorf("empty caller UID GET /api/sessions/sess_owner_a status = %d, want %d", rec.Code, http.StatusUnauthorized)
+	}
+
+	// 7. User A still gets 200 with original marker text and audio intact.
+	req = asCaller(httptest.NewRequest(http.MethodGet, "/api/sessions/sess_owner_a", nil), "uid-a", "a@example.com", "member")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("User A GET /api/sessions/sess_owner_a status = %d, want %d (body: %s)", rec.Code, http.StatusOK, rec.Body.String())
+	}
+	var detailA SessionDetail
+	if err := json.NewDecoder(rec.Body).Decode(&detailA); err != nil {
+		t.Fatalf("Decode User A detail: %v", err)
+	}
+	if len(detailA.Segments) != 1 || detailA.Segments[0].Text != "inert-transcript-marker-user-a" {
+		t.Errorf("User A segments = %+v, want inert-transcript-marker-user-a", detailA.Segments)
+	}
+
+	req = asCaller(httptest.NewRequest(http.MethodGet, "/api/sessions/sess_owner_a/audio", nil), "uid-a", "a@example.com", "member")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("User A GET /api/sessions/sess_owner_a/audio status = %d, want %d", rec.Code, http.StatusOK)
+	}
+}
+
+func TestLegacySessionRestrictedToAdminsAndLiveOrphanOwnership(t *testing.T) {
+	ctx := t.Context()
+	store := NewMemoryStore()
+	audioStore := &NoopAudioStore{}
+	liveProxy := NewLiveProxy(nil, "test-proj", "global", "gemini-3.5-transcribe-live")
+	liveProxy.SetPersistence(store, audioStore)
+	spaTmpl, err := web.ParseTemplates()
+	if err != nil {
+		t.Fatalf("web.ParseTemplates() error = %v", err)
+	}
+	server := NewServer(store, audioStore, nil, liveProxy, nil, spaTmpl, web.DefaultWebConfig)
+	handler := server.Routes()
+
+	// Seed a legacy session with empty OwnerUID
+	if err := store.SaveSession(ctx, &Session{
+		ID:     "sess_legacy_1",
+		Title:  "Pre-migration Session",
+		Status: StatusCompleted,
+	}); err != nil {
+		t.Fatalf("SaveSession(sess_legacy_1) error = %v", err)
+	}
+
+	// Non-admin member is denied access to legacy session
+	memberReq := httptest.NewRequest(http.MethodGet, "/api/sessions/sess_legacy_1", nil)
+	memberReq = memberReq.WithContext(ContextWithCaller(memberReq.Context(), "uid-member", "member@example.com", "member"))
+	memberRec := httptest.NewRecorder()
+	handler.ServeHTTP(memberRec, memberReq)
+	if memberRec.Code != http.StatusForbidden {
+		t.Errorf("member GET legacy session status = %d, want %d", memberRec.Code, http.StatusForbidden)
+	}
+
+	// Admin is allowed access to legacy session
+	adminReq := httptest.NewRequest(http.MethodGet, "/api/sessions/sess_legacy_1", nil)
+	adminReq = adminReq.WithContext(ContextWithCaller(adminReq.Context(), "uid-admin", "admin@example.com", "admin"))
+	adminRec := httptest.NewRecorder()
+	handler.ServeHTTP(adminRec, adminReq)
+	if adminRec.Code != http.StatusOK {
+		t.Errorf("admin GET legacy session status = %d, want %d", adminRec.Code, http.StatusOK)
+	}
+
+	// LiveProxy orphan recovery must reject cross-user caller and empty caller UID
+	if err := store.SaveSession(ctx, &Session{
+		ID:       "sess_live_a",
+		OwnerUID: "uid-a",
+		Status:   StatusRecording,
+	}); err != nil {
+		t.Fatalf("SaveSession(sess_live_a) error = %v", err)
+	}
+	pcm := make([]byte, 3200)
+
+	// Cross-user attempt (uid-b) must not mutate sess_live_a or upload WAV
+	liveProxy.recoverOrphanedSession(ContextWithCaller(ctx, "uid-b", "b@example.com", "member"), "sess_live_a", pcm)
+	s, _ := store.GetSession(ctx, "sess_live_a")
+	if s.Status != StatusRecording || s.HasAudio {
+		t.Errorf("cross-user orphan recovery mutated session: %+v", s)
+	}
+
+	// Empty caller UID attempt must not mutate sess_live_a
+	liveProxy.recoverOrphanedSession(ctx, "sess_live_a", pcm)
+	s, _ = store.GetSession(ctx, "sess_live_a")
+	if s.Status != StatusRecording || s.HasAudio {
+		t.Errorf("empty-UID orphan recovery mutated session: %+v", s)
+	}
+
+	// Owner (uid-a) succeeds
+	liveProxy.recoverOrphanedSession(ContextWithCaller(ctx, "uid-a", "a@example.com", "member"), "sess_live_a", pcm)
+	s, _ = store.GetSession(ctx, "sess_live_a")
+	if s.Status != StatusFailed || !s.HasAudio {
+		t.Errorf("owner orphan recovery did not recover session: %+v", s)
 	}
 }

@@ -115,8 +115,11 @@ func (lp *LiveProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 
-	if lp.vertexAuth == nil || lp.projectID == "" {
-		http.Error(w, "Vertex AI credentials or GOOGLE_CLOUD_PROJECT not configured", http.StatusServiceUnavailable)
+	callerUID, callerEmail := CallerIdentity(r.Context())
+	callerRole := CallerRole(r.Context())
+	isAdmin := callerRole == "admin"
+	if callerUID == "" {
+		http.Error(w, "unauthorized: missing caller uid", http.StatusUnauthorized)
 		return
 	}
 
@@ -125,6 +128,20 @@ func (lp *LiveProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 	clientSessionID := r.URL.Query().Get("session")
 	if !isValidSessionID(clientSessionID) {
 		clientSessionID = ""
+	}
+
+	if clientSessionID != "" && lp.store != nil {
+		if existing, err := lp.store.GetSession(r.Context(), clientSessionID); err == nil {
+			if !canAccessSession(existing, callerUID, isAdmin) {
+				http.Error(w, "forbidden", http.StatusForbidden)
+				return
+			}
+		}
+	}
+
+	if lp.vertexAuth == nil || lp.projectID == "" {
+		http.Error(w, "Vertex AI credentials or GOOGLE_CLOUD_PROJECT not configured", http.StatusServiceUnavailable)
+		return
 	}
 
 	// 1. Upgrade client connection
@@ -362,11 +379,19 @@ func (lp *LiveProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 		pcmCopy := append([]byte(nil), fallbackPCM.Bytes()...)
 		lp.bgWg.Add(1)
 		defer lp.bgWg.Done()
-		lp.waitAndRecoverOrphanedSession(clientSessionID, pcmCopy)
+		callerCtx := ContextWithCaller(context.Background(), callerUID, callerEmail, callerRole)
+		lp.waitAndRecoverOrphanedSession(callerCtx, clientSessionID, pcmCopy)
 	}
 }
 
-func (lp *LiveProxy) waitAndRecoverOrphanedSession(sessionID string, pcmBytes []byte) {
+func (lp *LiveProxy) waitAndRecoverOrphanedSession(callerCtx context.Context, sessionID string, pcmBytes []byte) {
+	callerUID, _ := CallerIdentity(callerCtx)
+	isAdmin := IsCallerAdmin(callerCtx)
+	if callerUID == "" {
+		log.Printf("[LiveProxy] Rejecting orphan recovery for session %s: missing caller UID", sessionID)
+		return
+	}
+
 	grace := lp.orphanGracePeriod
 	if grace <= 0 {
 		grace = defaultOrphanGrace
@@ -389,12 +414,18 @@ func (lp *LiveProxy) waitAndRecoverOrphanedSession(sessionID string, pcmBytes []
 		checkCtx, checkCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		session, err := lp.store.GetSession(checkCtx, sessionID)
 		checkCancel()
-		if err == nil && session.Status != StatusRecording {
-			return
+		if err == nil {
+			if !canAccessSession(session, callerUID, isAdmin) {
+				log.Printf("[LiveProxy] Aborting orphan recovery for session %s: caller %q does not own session", sessionID, callerUID)
+				return
+			}
+			if session.Status != StatusRecording {
+				return
+			}
 		}
 	}
 
-	bgCtx, bgCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	bgCtx, bgCancel := context.WithTimeout(callerCtx, 30*time.Second)
 	defer bgCancel()
 	lp.recoverOrphanedSession(bgCtx, sessionID, pcmBytes)
 }
@@ -403,8 +434,18 @@ func (lp *LiveProxy) recoverOrphanedSession(ctx context.Context, sessionID strin
 	if lp.store == nil || sessionID == "" {
 		return
 	}
+	callerUID, _ := CallerIdentity(ctx)
+	isAdmin := IsCallerAdmin(ctx)
+	if callerUID == "" {
+		log.Printf("[LiveProxy] Rejecting orphan recovery for session %s: missing caller UID", sessionID)
+		return
+	}
 	session, err := lp.store.GetSession(ctx, sessionID)
 	if err != nil {
+		return
+	}
+	if !canAccessSession(session, callerUID, isAdmin) {
+		log.Printf("[LiveProxy] Rejecting orphan recovery for session %s: caller %q does not own session", sessionID, callerUID)
 		return
 	}
 	// If the mobile client already uploaded audio or finalized the session, do nothing.

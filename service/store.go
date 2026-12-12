@@ -35,6 +35,7 @@ type Segment struct {
 
 type Session struct {
 	ID                    string            `json:"id" firestore:"id"`
+	OwnerUID              string            `json:"owner_uid,omitempty" firestore:"owner_uid,omitempty"`
 	DeviceID              string            `json:"device_id" firestore:"device_id"`
 	Title                 string            `json:"title" firestore:"title"`
 	Summary               string            `json:"summary" firestore:"summary"`
@@ -65,12 +66,13 @@ type SessionDetail struct {
 type Store interface {
 	SaveSession(ctx context.Context, session *Session) error
 	GetSession(ctx context.Context, id string) (*Session, error)
-	ListSessions(ctx context.Context, limit int) ([]*Session, error)
+	ListSessions(ctx context.Context, ownerUID string, limit int) ([]*Session, error)
 	SaveSegments(ctx context.Context, sessionID string, segments []Segment) error
 	GetSegments(ctx context.Context, sessionID string) ([]Segment, error)
 	GetSessionDetail(ctx context.Context, id string) (*SessionDetail, error)
 	DeleteSession(ctx context.Context, id string) error
 	IsAuthorizedUser(ctx context.Context, email string) (bool, error)
+	GetAuthorizedUserRole(ctx context.Context, email string) (role string, authorized bool, err error)
 	Close() error
 }
 
@@ -79,13 +81,22 @@ type MemoryStore struct {
 	mu       sync.RWMutex
 	sessions map[string]*Session
 	segments map[string][]Segment
+	roles    map[string]string
 }
 
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
 		sessions: make(map[string]*Session),
 		segments: make(map[string][]Segment),
+		roles:    make(map[string]string),
 	}
+}
+
+// SetUserRole sets a role override (e.g. "admin" or "member") for an email in MemoryStore.
+func (m *MemoryStore) SetUserRole(email, role string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.roles[strings.ToLower(strings.TrimSpace(email))] = strings.ToLower(strings.TrimSpace(role))
 }
 
 func (m *MemoryStore) SaveSession(_ context.Context, s *Session) error {
@@ -128,11 +139,18 @@ func (m *MemoryStore) GetSession(_ context.Context, id string) (*Session, error)
 	return &clone, nil
 }
 
-func (m *MemoryStore) ListSessions(_ context.Context, limit int) ([]*Session, error) {
+func (m *MemoryStore) ListSessions(_ context.Context, ownerUID string, limit int) ([]*Session, error) {
+	ownerUID = strings.TrimSpace(ownerUID)
+	if ownerUID == "" {
+		return []*Session{}, nil
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	list := make([]*Session, 0, len(m.sessions))
 	for _, s := range m.sessions {
+		if s.OwnerUID != ownerUID {
+			continue
+		}
 		clone := *s
 		clone.HasAudio = clone.AudioURL != ""
 		list = append(list, &clone)
@@ -216,9 +234,23 @@ func (m *MemoryStore) DeleteSession(_ context.Context, id string) error {
 	return nil
 }
 
-func (m *MemoryStore) IsAuthorizedUser(_ context.Context, email string) (bool, error) {
-	// In-memory store allows any non-empty email
-	return strings.TrimSpace(email) != "", nil
+func (m *MemoryStore) IsAuthorizedUser(ctx context.Context, email string) (bool, error) {
+	_, authorized, err := m.GetAuthorizedUserRole(ctx, email)
+	return authorized, err
+}
+
+func (m *MemoryStore) GetAuthorizedUserRole(_ context.Context, email string) (string, bool, error) {
+	email = strings.ToLower(strings.TrimSpace(email))
+	if email == "" {
+		return "", false, nil
+	}
+	m.mu.RLock()
+	role, ok := m.roles[email]
+	m.mu.RUnlock()
+	if ok && role != "" {
+		return role, true, nil
+	}
+	return "member", true, nil
 }
 
 func (m *MemoryStore) Close() error {
@@ -271,11 +303,16 @@ func (f *FirestoreStore) GetSession(ctx context.Context, id string) (*Session, e
 	return &session, nil
 }
 
-func (f *FirestoreStore) ListSessions(ctx context.Context, limit int) ([]*Session, error) {
+func (f *FirestoreStore) ListSessions(ctx context.Context, ownerUID string, limit int) ([]*Session, error) {
+	ownerUID = strings.TrimSpace(ownerUID)
+	if ownerUID == "" {
+		return []*Session{}, nil
+	}
 	if limit <= 0 {
 		limit = 50
 	}
 	iter := f.client.Collection("omi_sessions").
+		Where("owner_uid", "==", ownerUID).
 		OrderBy("created_at", firestore.Desc).
 		Limit(limit).
 		Documents(ctx)
@@ -400,18 +437,32 @@ func (f *FirestoreStore) DeleteSession(ctx context.Context, id string) error {
 }
 
 func (f *FirestoreStore) IsAuthorizedUser(ctx context.Context, email string) (bool, error) {
+	_, authorized, err := f.GetAuthorizedUserRole(ctx, email)
+	return authorized, err
+}
+
+func (f *FirestoreStore) GetAuthorizedUserRole(ctx context.Context, email string) (string, bool, error) {
 	email = strings.ToLower(strings.TrimSpace(email))
 	if email == "" {
-		return false, nil
+		return "", false, nil
 	}
 	doc, err := f.client.Collection("authorized_users").Doc(email).Get(ctx)
 	if err != nil {
 		if status.Code(err) == codes.NotFound {
-			return false, nil
+			return "", false, nil
 		}
-		return false, fmt.Errorf("failed to query authorized_users: %w", err)
+		return "", false, fmt.Errorf("failed to query authorized_users: %w", err)
 	}
-	return doc.Exists(), nil
+	if !doc.Exists() {
+		return "", false, nil
+	}
+	role := "member"
+	if data := doc.Data(); data != nil {
+		if r, ok := data["role"].(string); ok && strings.TrimSpace(r) != "" {
+			role = strings.ToLower(strings.TrimSpace(r))
+		}
+	}
+	return role, true, nil
 }
 
 func (f *FirestoreStore) Close() error {
