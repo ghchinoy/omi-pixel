@@ -349,7 +349,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               hintText: 'https://omi-pixel-service-xyz.a.run.app',
               border: OutlineInputBorder(),
               prefixIcon: Icon(Icons.cloud),
-              helperText: 'Proxies Gemini 3.5 Live WS & executes batch diarization',
+              helperText: 'Provides Gemini Live streaming & batch diarization',
             ),
           ),
           const SizedBox(height: 12),
