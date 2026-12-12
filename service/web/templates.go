@@ -299,15 +299,18 @@ const spaTemplate = `<!doctype html>
     </header>
 
     <main id="app-view" tabindex="-1">
-      <div class="centered-state">
+      <div class="centered-state" role="status">
         <lustrous-spinner size="l"></lustrous-spinner>
         <lustrous-text variant="body-medium" muted>Initializing authentication…</lustrous-text>
       </div>
     </main>
   </div>
 
-  <dialog id="dup-compare-dialog" class="dup-dialog" aria-labelledby="dup-dialog-title"></dialog>
-  <lustrous-live-region id="app-live-region"></lustrous-live-region>
+  <dialog id="dup-compare-dialog" class="dup-dialog" aria-labelledby="dup-dialog-title">
+    <div id="dup-dialog-content"></div>
+    <lustrous-live-region id="dup-live-region" region-role="status"></lustrous-live-region>
+  </dialog>
+  <lustrous-live-region id="app-live-region" region-role="status"></lustrous-live-region>
 
   <script type="module">
     import {
@@ -318,12 +321,98 @@ const spaTemplate = `<!doctype html>
 
     const APP_TITLE = "Omi-Pixel Review";
     let liveRegionCounter = 0;
-    function announceStatus(message) {
-      const region = document.getElementById("app-live-region");
-      if (!region || !message) return;
+    const liveRegionDebounceTimers = new Map();
+    const liveRegionLastByDedupeKey = new Map();
+
+    function getActiveLiveRegion() {
+      const dupDialog = document.getElementById("dup-compare-dialog");
+      const inModal = Boolean(dupDialog && dupDialog.open);
+      return document.getElementById(inModal ? "dup-live-region" : "app-live-region");
+    }
+
+    function commitLiveAnnouncement(text, dedupeKey) {
+      const region = getActiveLiveRegion();
+      if (!region) return;
+      if (dedupeKey) {
+        if (liveRegionLastByDedupeKey.get(dedupeKey) === text) {
+          return;
+        }
+        liveRegionLastByDedupeKey.set(dedupeKey, text);
+      }
       liveRegionCounter += 1;
       region.setAttribute("announcement-key", String(liveRegionCounter));
-      region.setAttribute("message", message);
+      region.setAttribute("message", text);
+    }
+
+    function announceStatus(message, options = {}) {
+      const text = typeof message === "string" ? message.trim() : "";
+      if (!text) return;
+      const debounceMs = typeof options.debounceMs === "number" && options.debounceMs > 0 ? options.debounceMs : 0;
+      const dedupeKey = typeof options.dedupeKey === "string" && options.dedupeKey ? options.dedupeKey : "";
+      const timerKey = dedupeKey || "default";
+
+      if (liveRegionDebounceTimers.has(timerKey)) {
+        clearTimeout(liveRegionDebounceTimers.get(timerKey));
+        liveRegionDebounceTimers.delete(timerKey);
+      }
+
+      if (debounceMs > 0) {
+        const timerId = setTimeout(() => {
+          liveRegionDebounceTimers.delete(timerKey);
+          commitLiveAnnouncement(text, dedupeKey);
+        }, debounceMs);
+        liveRegionDebounceTimers.set(timerKey, timerId);
+      } else {
+        commitLiveAnnouncement(text, dedupeKey);
+      }
+    }
+
+    function clearModalLiveRegion() {
+      const region = document.getElementById("dup-live-region");
+      if (region) {
+        region.setAttribute("message", "");
+      }
+      for (const key of Array.from(liveRegionLastByDedupeKey.keys())) {
+        if (key.startsWith("modal-")) {
+          liveRegionLastByDedupeKey.delete(key);
+        }
+      }
+    }
+
+    function renderLoadingState(message, options = {}) {
+      const text = message || "Loading…";
+      if (options.announce !== false) {
+        announceStatus(text, {
+          dedupeKey: options.dedupeKey,
+          debounceMs: options.debounceMs,
+        });
+      }
+      return (
+        '<div class="centered-state" role="status">' +
+        '<lustrous-spinner size="l"></lustrous-spinner>' +
+        '<lustrous-text variant="body-medium" muted>' + escapeHtml(text) + '</lustrous-text>' +
+        '</div>'
+      );
+    }
+
+    function renderStatusBanner(options = {}) {
+      const variant = options.variant || "info";
+      const role = options.role || (variant === "error" ? "alert" : "status");
+      const attrs = ['role="' + escapeHtml(role) + '"', 'variant="' + escapeHtml(variant) + '"'];
+      if (options.id) attrs.push('id="' + escapeHtml(options.id) + '"');
+      if (options.icon) attrs.push('icon="' + escapeHtml(options.icon) + '"');
+      if (options.heading) attrs.push('heading="' + escapeHtml(options.heading) + '"');
+      if (options.primaryAction) attrs.push('primary-action="' + escapeHtml(options.primaryAction) + '"');
+
+      const innerHtml = options.bodyHtml !== undefined ? options.bodyHtml : escapeHtml(options.message || "");
+      const announcement = options.announceText || [options.heading, options.message].filter(Boolean).join(". ");
+      if (options.announce !== false && announcement) {
+        announceStatus(announcement, {
+          dedupeKey: options.dedupeKey,
+          debounceMs: options.debounceMs,
+        });
+      }
+      return '<lustrous-banner ' + attrs.join(" ") + '>' + innerHtml + '</lustrous-banner>';
     }
 
     function activateView(viewName, options = {}) {
@@ -391,6 +480,8 @@ const spaTemplate = `<!doctype html>
     let hasBootedAuth = false;
     let cachedSessions = [];
     let currentSearchQuery = "";
+    let lastSessionStatuses = new Map();
+    let lastDetailSessionStatus = { id: null, status: null };
 
     function nextNavigationToken() {
       navigationToken += 1;
@@ -496,7 +587,7 @@ const spaTemplate = `<!doctype html>
       nextNavigationToken();
       const main = document.getElementById("app-view");
       const errorHtml = errorMsg
-        ? '<lustrous-banner variant="error" icon="warning">' + escapeHtml(errorMsg) + '</lustrous-banner>'
+        ? renderStatusBanner({ variant: "error", icon: "warning", message: errorMsg })
         : "";
       main.innerHTML =
         '<div class="auth-shell">' +
@@ -511,7 +602,7 @@ const spaTemplate = `<!doctype html>
         '</lustrous-box>' +
         '</div>';
       document.getElementById("google-signin-btn")?.addEventListener("click", signInWithGoogle);
-      activateView("Sign In", { moveFocus: true });
+      activateView("Sign In", { moveFocus: true, announce: !errorMsg });
     }
 
     // 3. API Helpers
@@ -587,24 +678,44 @@ const spaTemplate = `<!doctype html>
       const moveFocus = !silent && Boolean(options.moveFocus);
       const main = document.getElementById("app-view");
       if (!silent) {
-        main.innerHTML =
-          '<div class="centered-state">' +
-          '<lustrous-spinner size="l"></lustrous-spinner>' +
-          '<lustrous-text variant="body-medium" muted>Loading conversations…</lustrous-text>' +
-          '</div>';
+        liveRegionLastByDedupeKey.delete("session-search-results");
+        main.innerHTML = renderLoadingState("Loading conversations…");
       }
 
       try {
-        const sessions = (await apiFetch("/api/sessions")) || [];
+        const nextSessions = (await apiFetch("/api/sessions")) || [];
         if (!isCurrentNavigation(token)) return;
 
-        cachedSessions = sessions;
+        const changedTransitions = [];
+        if (silent) {
+          for (const item of nextSessions) {
+            const prevStatus = lastSessionStatuses.get(item.id);
+            if (prevStatus && prevStatus !== item.status) {
+              changedTransitions.push({
+                title: item.title || "Untitled Conversation",
+                status: item.status,
+              });
+            }
+          }
+        }
+        lastSessionStatuses = new Map(nextSessions.map((item) => [item.id, item.status]));
+        cachedSessions = nextSessions;
         if (silent && document.getElementById("sessions-cards")) {
-          updateSessionCards();
+          updateSessionCards({ announceSearch: false });
         } else {
-          paintSessionList();
+          paintSessionList({ silent });
         }
         activateView("Recorded Conversations", { moveFocus, announce: moveFocus, token });
+
+        if (silent && changedTransitions.length > 0) {
+          const failedItem = changedTransitions.find((t) => t.status === "failed");
+          if (failedItem) {
+            announceStatus("Conversation " + failedItem.title + " failed processing.");
+          } else {
+            const first = changedTransitions[0];
+            announceStatus("Conversation " + first.title + " status changed to " + first.status + ".");
+          }
+        }
 
         if (cachedSessions.some((item) => item.status === "processing")) {
           clearPollTimer();
@@ -619,14 +730,17 @@ const spaTemplate = `<!doctype html>
         if (e.message === "ACCESS_DENIED") {
           renderAccessDenied();
         } else {
-          main.innerHTML =
-            '<lustrous-banner variant="error" icon="warning">Failed to load sessions: ' + escapeHtml(e.message) + '</lustrous-banner>';
-          activateView("Error", { moveFocus: !silent, announce: !silent, token });
+          main.innerHTML = renderStatusBanner({
+            variant: "error",
+            icon: "warning",
+            message: "Failed to load sessions: " + e.message,
+          });
+          activateView("Error", { moveFocus: !silent, announce: false, token });
         }
       }
     }
 
-    function paintSessionList() {
+    function paintSessionList(options = {}) {
       const main = document.getElementById("app-view");
       main.innerHTML =
         '<lustrous-flex direction="column" gap="l">' +
@@ -648,22 +762,22 @@ const spaTemplate = `<!doctype html>
       if (searchEl) {
         searchEl.addEventListener("input", (e) => {
           currentSearchQuery = e.target.value || "";
-          updateSessionCards();
+          updateSessionCards({ announceSearch: true });
         });
         searchEl.addEventListener("lustrous-search", (e) => {
           currentSearchQuery = e.detail?.value || "";
-          updateSessionCards();
+          updateSessionCards({ announceSearch: true });
         });
         searchEl.addEventListener("lustrous-clear", () => {
           currentSearchQuery = "";
-          updateSessionCards();
+          updateSessionCards({ announceSearch: true });
         });
       }
       document.getElementById("refresh-list-btn")?.addEventListener("click", () => renderSessionList());
-      updateSessionCards();
+      updateSessionCards({ announceSearch: !options.silent });
     }
 
-    function updateSessionCards() {
+    function updateSessionCards(options = {}) {
       const container = document.getElementById("sessions-cards");
       const countEl = document.getElementById("sessions-count");
       if (!container) return;
@@ -677,8 +791,22 @@ const spaTemplate = `<!doctype html>
           )
         : cachedSessions;
 
+      const countText = filtered.length + " of " + cachedSessions.length + " session(s)";
       if (countEl) {
-        countEl.textContent = filtered.length + " of " + cachedSessions.length + " session(s)";
+        countEl.textContent = countText;
+      }
+
+      if (options.announceSearch !== false) {
+        let searchAnnouncement = countText;
+        if (cachedSessions.length === 0) {
+          searchAnnouncement = countText + ". No recorded sessions yet.";
+        } else if (filtered.length === 0) {
+          searchAnnouncement = countText + '. No conversations match "' + currentSearchQuery + '".';
+        }
+        announceStatus(searchAnnouncement, {
+          debounceMs: 300,
+          dedupeKey: "session-search-results",
+        });
       }
 
       const dupPairs = findDuplicatePairs(cachedSessions);
@@ -914,7 +1042,6 @@ const spaTemplate = `<!doctype html>
         applyUpdatedSpeakerDetail(detail);
         const msg = labels[String(speakerId)] ? "Speaker renamed to " + labels[String(speakerId)] : "Speaker name cleared";
         showSnack(msg, { variant: "positive" });
-        announceStatus(msg);
       } catch (e) {
         showSnack("Failed to update speaker: " + e.message, { variant: "error" });
       }
@@ -932,7 +1059,6 @@ const spaTemplate = `<!doctype html>
         applyUpdatedSpeakerDetail(detail, '.speaker-me-btn[data-speaker-id="' + speakerId + '"]');
         const msg = markAsMe ? "Marked speaker as Me" : "Cleared Me assignment";
         showSnack(msg, { variant: "positive" });
-        announceStatus(msg);
       } catch (e) {
         showSnack("Failed to update speaker: " + e.message, { variant: "error" });
       }
@@ -956,11 +1082,9 @@ const spaTemplate = `<!doctype html>
       const moveFocus = !silent && Boolean(options.moveFocus);
       const main = document.getElementById("app-view");
       if (!silent) {
-        main.innerHTML =
-          '<div class="centered-state">' +
-          '<lustrous-spinner size="l"></lustrous-spinner>' +
-          '<lustrous-text variant="body-medium" muted>Loading conversation…</lustrous-text>' +
-          '</div>';
+        liveRegionLastByDedupeKey.delete("session-detail-status:" + sessionId);
+        liveRegionLastByDedupeKey.delete("audio-status:" + sessionId);
+        main.innerHTML = renderLoadingState("Loading conversation…");
       }
 
       try {
@@ -1011,6 +1135,12 @@ const spaTemplate = `<!doctype html>
         activeDetailSegments = segs;
         activeDetailSnapshot = snapshot;
 
+        const statusChanged =
+          lastDetailSessionStatus.id !== sessionId ||
+          lastDetailSessionStatus.status !== s.status;
+        lastDetailSessionStatus = { id: sessionId, status: s.status };
+        const shouldAnnounceStatus = !silent || statusChanged;
+
         const ts = s.started_at || s.created_at;
         const dateStr = ts ? new Date(ts).toLocaleString() : "-";
         const durStr = s.duration_seconds > 0 ? s.duration_seconds.toFixed(1) + "s" : "";
@@ -1019,18 +1149,33 @@ const spaTemplate = `<!doctype html>
 
         let statusBannerHtml = "";
         if (s.status === "processing") {
-          statusBannerHtml =
-            '<lustrous-banner variant="warning" heading="Diarizing in Background…">' +
-            '<lustrous-flex align="center" gap="m">' +
-            '<lustrous-spinner size="s"></lustrous-spinner>' +
-            '<lustrous-text variant="body-medium" shimmer>Gemini Transcribe 1 is separating speakers and generating a summary. This page refreshes automatically.</lustrous-text>' +
-            '</lustrous-flex>' +
-            '</lustrous-banner>';
+          statusBannerHtml = renderStatusBanner({
+            variant: "warning",
+            heading: "Diarizing in Background…",
+            bodyHtml:
+              '<lustrous-flex align="center" gap="m">' +
+              '<lustrous-spinner size="s"></lustrous-spinner>' +
+              '<lustrous-text variant="body-medium" shimmer>Gemini Transcribe 1 is separating speakers and generating a summary. This page refreshes automatically.</lustrous-text>' +
+              '</lustrous-flex>',
+            announceText: "Diarizing in Background. Gemini Transcribe 1 is separating speakers and generating a summary. This page refreshes automatically.",
+            announce: shouldAnnounceStatus,
+            dedupeKey: "session-detail-status:" + sessionId,
+          });
         } else if (s.status === "failed" && s.has_audio) {
-          statusBannerHtml =
-            '<lustrous-banner id="retry-diarize-banner" variant="error" icon="warning" heading="Diarization Failed" primary-action="Retry Diarization">' +
-            'Audio is safely stored in Cloud Storage. Retry diarization whenever ready.' +
-            '</lustrous-banner>';
+          statusBannerHtml = renderStatusBanner({
+            id: "retry-diarize-banner",
+            variant: "error",
+            icon: "warning",
+            heading: "Diarization Failed",
+            primaryAction: "Retry Diarization",
+            message: "Audio is safely stored in Cloud Storage. Retry diarization whenever ready.",
+            announce: shouldAnnounceStatus,
+            dedupeKey: "session-detail-status:" + sessionId,
+          });
+        } else if (silent && statusChanged && s.status === "completed") {
+          announceStatus("Conversation diarization completed.", {
+            dedupeKey: "session-detail-status:" + sessionId,
+          });
         }
 
         const summaryHtml = s.summary
@@ -1190,7 +1335,7 @@ const spaTemplate = `<!doctype html>
           });
         });
 
-        loadAudioPlayer(sessionId, token);
+        loadAudioPlayer(sessionId, token, { silent });
 
         if (savedFocus) {
           requestAnimationFrame(() => {
@@ -1227,9 +1372,12 @@ const spaTemplate = `<!doctype html>
         if (e.message === "ACCESS_DENIED") {
           renderAccessDenied();
         } else {
-          main.innerHTML =
-            '<lustrous-banner variant="error" icon="warning">Failed to load conversation: ' + escapeHtml(e.message) + '</lustrous-banner>';
-          activateView("Error", { moveFocus: !silent, announce: !silent, token });
+          main.innerHTML = renderStatusBanner({
+            variant: "error",
+            icon: "warning",
+            message: "Failed to load conversation: " + e.message,
+          });
+          activateView("Error", { moveFocus: !silent, announce: false, token });
         }
       }
     }
@@ -1251,7 +1399,6 @@ const spaTemplate = `<!doctype html>
       try {
         await navigator.clipboard.writeText(lines.join("\n"));
         showSnack("Transcript copied to clipboard", { variant: "positive" });
-        announceStatus("Transcript copied to clipboard");
       } catch (e) {
         showSnack("Failed to copy transcript", { variant: "error" });
       }
@@ -1277,12 +1424,18 @@ const spaTemplate = `<!doctype html>
       }
     }
 
-    async function loadAudioPlayer(sessionId, token) {
+    async function loadAudioPlayer(sessionId, token, options = {}) {
       const player = document.getElementById("session-audio-player");
       const statusText = document.getElementById("audio-status-text");
       if (!player) return;
+      const silent = Boolean(options.silent);
+      const dedupeKey = "audio-status:" + sessionId;
 
       try {
+        if (!silent) {
+          if (statusText) statusText.textContent = "Loading audio…";
+          announceStatus("Loading session audio…", { dedupeKey });
+        }
         const resp = await fetch("/api/sessions/" + sessionId + "/audio", {
           headers: { "Authorization": "Bearer " + currentIdToken },
         });
@@ -1295,7 +1448,9 @@ const spaTemplate = `<!doctype html>
         }
 
         if (!resp.ok) {
-          if (statusText) statusText.textContent = "Audio unavailable (HTTP " + resp.status + ")";
+          const errMsg = "Audio unavailable (HTTP " + resp.status + ")";
+          if (statusText) statusText.textContent = errMsg;
+          announceStatus(errMsg, { dedupeKey });
           return;
         }
 
@@ -1303,11 +1458,15 @@ const spaTemplate = `<!doctype html>
         if (token !== undefined && !isCurrentNavigation(token)) return;
         const blobUrl = URL.createObjectURL(blob);
         player.src = blobUrl;
-        if (statusText) statusText.textContent = "Audio loaded (" + (blob.size / 1024 / 1024).toFixed(1) + " MB)";
+        const readyMsg = "Audio loaded (" + (blob.size / 1024 / 1024).toFixed(1) + " MB)";
+        if (statusText) statusText.textContent = readyMsg;
+        announceStatus(readyMsg, { dedupeKey });
       } catch (e) {
         if (token !== undefined && !isCurrentNavigation(token)) return;
         console.error("Failed to load audio stream", e);
-        if (statusText) statusText.textContent = "Audio stream error";
+        const errMsg = "Audio stream error";
+        if (statusText) statusText.textContent = errMsg;
+        announceStatus(errMsg, { dedupeKey });
       }
     }
 
@@ -1444,29 +1603,39 @@ const spaTemplate = `<!doctype html>
       });
     }
 
-    async function loadModalAudioPlayer(playerId, statusId, sessionId) {
+    async function loadModalAudioPlayer(playerId, statusId, sessionId, label) {
       const player = document.getElementById(playerId);
       const statusEl = document.getElementById(statusId);
       if (!player) return;
+      const prefix = label ? label + ": " : "";
+      const dedupeKey = "modal-audio:" + playerId;
       try {
-        if (statusEl) statusEl.textContent = "Loading audio…";
+        const loadingMsg = "Loading audio…";
+        if (statusEl) statusEl.textContent = loadingMsg;
+        announceStatus(prefix + loadingMsg, { dedupeKey });
         const headers = {};
         if (currentIdToken) {
           headers["Authorization"] = "Bearer " + currentIdToken;
         }
         const resp = await fetch("/api/sessions/" + sessionId + "/audio", { headers });
         if (!resp.ok) {
-          if (statusEl) statusEl.textContent = "Audio unavailable (HTTP " + resp.status + ")";
+          const errMsg = "Audio unavailable (HTTP " + resp.status + ")";
+          if (statusEl) statusEl.textContent = errMsg;
+          announceStatus(prefix + errMsg, { dedupeKey });
           return;
         }
         const blob = await resp.blob();
         const url = URL.createObjectURL(blob);
         activeDupBlobUrls.push(url);
         player.src = url;
-        if (statusEl) statusEl.textContent = "Audio ready (" + (blob.size / (1024 * 1024)).toFixed(2) + " MB)";
+        const readyMsg = "Audio ready (" + (blob.size / (1024 * 1024)).toFixed(2) + " MB)";
+        if (statusEl) statusEl.textContent = readyMsg;
+        announceStatus(prefix + readyMsg, { dedupeKey });
       } catch (e) {
         console.error("Failed to load duplicate modal audio", e);
-        if (statusEl) statusEl.textContent = "Audio load error";
+        const errMsg = "Audio load error";
+        if (statusEl) statusEl.textContent = errMsg;
+        announceStatus(prefix + errMsg, { dedupeKey });
       }
     }
 
@@ -1481,19 +1650,21 @@ const spaTemplate = `<!doctype html>
 
     async function openDuplicateCompareModal(idA, idB, reason) {
       const dialog = document.getElementById("dup-compare-dialog");
-      if (!dialog) return;
+      const content = document.getElementById("dup-dialog-content");
+      if (!dialog || !content) return;
 
       cleanupDupBlobUrls();
-      dialog.innerHTML =
-        '<div class="dup-dialog-inner">' +
-        '<div class="centered-state">' +
-        '<lustrous-spinner size="l"></lustrous-spinner>' +
-        '<lustrous-text variant="body-medium" muted>Loading recording details for comparison…</lustrous-text>' +
-        '</div>' +
-        '</div>';
-
-      dialog.onclose = cleanupDupBlobUrls;
+      clearModalLiveRegion();
+      dialog.onclose = () => {
+        cleanupDupBlobUrls();
+        clearModalLiveRegion();
+      };
       if (!dialog.open) dialog.showModal();
+
+      content.innerHTML =
+        '<div class="dup-dialog-inner">' +
+        renderLoadingState("Loading recording details for comparison…") +
+        '</div>';
 
       try {
         const [a, b] = await Promise.all([
@@ -1502,9 +1673,13 @@ const spaTemplate = `<!doctype html>
         ]);
         renderDuplicateCompareContent(dialog, a, b, reason);
       } catch (e) {
-        dialog.innerHTML =
+        content.innerHTML =
           '<div class="dup-dialog-inner">' +
-          '<lustrous-banner variant="error" icon="warning">Failed to load comparison: ' + escapeHtml(e.message) + '</lustrous-banner>' +
+          renderStatusBanner({
+            variant: "error",
+            icon: "warning",
+            message: "Failed to load comparison: " + e.message,
+          }) +
           '<div class="dup-actions"><lustrous-button id="dup-close-btn" variant="outline" size="s">Close</lustrous-button></div>' +
           '</div>';
         document.getElementById("dup-close-btn")?.addEventListener("click", () => dialog.close());
@@ -1546,7 +1721,9 @@ const spaTemplate = `<!doctype html>
         );
       }
 
-      dialog.innerHTML =
+      const content = document.getElementById("dup-dialog-content");
+      if (!content) return;
+      content.innerHTML =
         '<div class="dup-dialog-inner">' +
         '<lustrous-flex align="center" justify="space-between" gap="s" wrap="wrap">' +
         '<lustrous-flex direction="column" gap="xs">' +
@@ -1571,8 +1748,8 @@ const spaTemplate = `<!doctype html>
         '</div>' +
         '</div>';
 
-      if (a.has_audio) loadModalAudioPlayer("dup-audio-a", "dup-audio-status-a", a.id);
-      if (b.has_audio) loadModalAudioPlayer("dup-audio-b", "dup-audio-status-b", b.id);
+      if (a.has_audio) loadModalAudioPlayer("dup-audio-a", "dup-audio-status-a", a.id, "Recording A");
+      if (b.has_audio) loadModalAudioPlayer("dup-audio-b", "dup-audio-status-b", b.id, "Recording B");
 
       document.getElementById("dup-close-btn")?.addEventListener("click", () => dialog.close());
       document.getElementById("dup-keep-a-btn")?.addEventListener("click", () =>
