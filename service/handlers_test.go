@@ -785,3 +785,76 @@ func TestUpdateSpeakersEndpointAndDynamicResolution(t *testing.T) {
 		t.Errorf("invalid speaker_id status = %d, want %d", badRec.Code, http.StatusBadRequest)
 	}
 }
+
+func TestGeminiTranscribe1EndpointsAndInteractionsParser(t *testing.T) {
+	if !UsesInteractionsAPI("gemini-transcribe-1") {
+		t.Errorf("UsesInteractionsAPI(gemini-transcribe-1) = false, want true")
+	}
+	if UsesInteractionsAPI("gemini-3.5-transcribe") {
+		t.Errorf("UsesInteractionsAPI(gemini-3.5-transcribe) = true, want false")
+	}
+
+	gotInterURL := VertexInteractionsURL("my-proj", "us")
+	wantInterURL := "https://aiplatform.us.rep.googleapis.com/v1beta1/projects/my-proj/locations/us/interactions"
+	if gotInterURL != wantInterURL {
+		t.Errorf("VertexInteractionsURL(my-proj, us) = %q, want %q", gotInterURL, wantInterURL)
+	}
+
+	gotLiveUS := VertexLiveWSURLForLocation("us")
+	wantLiveUS := "wss://aiplatform.us.rep.googleapis.com/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent"
+	if gotLiveUS != wantLiveUS {
+		t.Errorf("VertexLiveWSURLForLocation(us) = %q, want %q", gotLiveUS, wantLiveUS)
+	}
+
+	gotLiveGlobal := VertexLiveWSURLForLocation("global")
+	wantLiveGlobal := "wss://aiplatform.googleapis.com/ws/google.cloud.aiplatform.v1.LlmBidiService/BidiGenerateContent"
+	if gotLiveGlobal != wantLiveGlobal {
+		t.Errorf("VertexLiveWSURLForLocation(global) = %q, want %q", gotLiveGlobal, wantLiveGlobal)
+	}
+
+	sampleJSON := `{
+		"status": "completed",
+		"steps": [
+			{
+				"type": "model_output",
+				"content": [
+					{
+						"type": "text",
+						"text": "How are you doing today, Katie?",
+						"annotations": [
+							{"type": "word_info", "text": "How", "start_offset": "0.340s", "end_offset": "0.420s", "speaker": "spk:0"},
+							{"type": "word_info", "text": "are", "start_offset": "0.420s", "end_offset": "0.500s", "speaker": "spk:0"},
+							{"type": "word_info", "text": "Katie?", "start_offset": "1.060s", "end_offset": "1.400s", "speaker": "spk:0"}
+						]
+					},
+					{
+						"type": "text",
+						"text": "Not too bad. How about you?",
+						"annotations": [
+							{"type": "word_info", "text": "Not", "start_offset": "1.500s", "end_offset": "1.700s", "speaker": "spk:1"},
+							{"type": "word_info", "text": "bad.", "start_offset": "1.800s", "end_offset": "2.100s", "speaker": "spk:1"}
+						]
+					}
+				]
+			}
+		]
+	}`
+
+	var parsed interactionsResponse
+	if err := json.Unmarshal([]byte(sampleJSON), &parsed); err != nil {
+		t.Fatalf("unmarshal sample interactions response: %v", err)
+	}
+	segs, plain := ParseInteractionsSegments(&parsed)
+	if len(segs) != 2 {
+		t.Fatalf("len(segs) = %d, want 2 (%+v)", len(segs), segs)
+	}
+	if segs[0].Speaker != "Speaker 1" || segs[0].SpeakerID != 0 || segs[0].Text != "How are you doing today, Katie?" || segs[0].Start != 0.34 || segs[0].End != 1.4 {
+		t.Errorf("segs[0] = %+v, unexpected", segs[0])
+	}
+	if segs[1].Speaker != "Speaker 2" || segs[1].SpeakerID != 1 || segs[1].Text != "Not too bad. How about you?" || segs[1].Start != 1.5 || segs[1].End != 2.1 {
+		t.Errorf("segs[1] = %+v, unexpected", segs[1])
+	}
+	if !strings.Contains(plain, "How are you doing today, Katie?") || !strings.Contains(plain, "Not too bad.") {
+		t.Errorf("plain transcript = %q, missing expected turns", plain)
+	}
+}

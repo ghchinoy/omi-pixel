@@ -41,13 +41,14 @@ func NormalizeTranscriptionMode(mode string) string {
 }
 
 type GeminiClient struct {
-	vertexAuth      *VertexAuth
-	projectID       string
-	location        string
-	transcribeModel string
-	titleModel      string
-	summaryModel    string
-	httpClient      *http.Client
+	vertexAuth         *VertexAuth
+	projectID          string
+	location           string
+	transcribeLocation string
+	transcribeModel    string
+	titleModel         string
+	summaryModel       string
+	httpClient         *http.Client
 }
 
 func NewGeminiClient(auth *VertexAuth, projectID, location, transcribeModel, titleModel, summaryModel string) *GeminiClient {
@@ -55,7 +56,7 @@ func NewGeminiClient(auth *VertexAuth, projectID, location, transcribeModel, tit
 		location = "global"
 	}
 	if transcribeModel == "" {
-		transcribeModel = "gemini-3.5-transcribe"
+		transcribeModel = "gemini-transcribe-1"
 	}
 	if titleModel == "" {
 		titleModel = "gemini-3.5-flash-lite"
@@ -63,16 +64,29 @@ func NewGeminiClient(auth *VertexAuth, projectID, location, transcribeModel, tit
 	if summaryModel == "" {
 		summaryModel = DefaultSummaryModel
 	}
+	txLoc := location
+	if UsesInteractionsAPI(transcribeModel) {
+		txLoc = "us"
+	}
 	return &GeminiClient{
-		vertexAuth:      auth,
-		projectID:       projectID,
-		location:        location,
-		transcribeModel: transcribeModel,
-		titleModel:      titleModel,
-		summaryModel:    summaryModel,
+		vertexAuth:         auth,
+		projectID:          projectID,
+		location:           location,
+		transcribeLocation: txLoc,
+		transcribeModel:    transcribeModel,
+		titleModel:         titleModel,
+		summaryModel:       summaryModel,
 		httpClient: &http.Client{
 			Timeout: 240 * time.Second, // Long timeout for large audio files
 		},
+	}
+}
+
+// SetTranscribeLocation overrides the Vertex AI location used for transcription requests
+// (e.g., "us" for Enterprise gemini-transcribe-1 Interactions API).
+func (g *GeminiClient) SetTranscribeLocation(loc string) {
+	if clean := strings.TrimSpace(loc); clean != "" {
+		g.transcribeLocation = clean
 	}
 }
 
@@ -183,119 +197,136 @@ func (g *GeminiClient) DiarizeAudio(ctx context.Context, audioWavBytes []byte, g
 	if NormalizeTranscriptionMode(transcriptionMode) == "smart" {
 		smartCh = make(chan smartOut, 1)
 		go func() {
-			text, sErr := g.transcribeSmart(ctx, token, audioPart)
+			var text string
+			var sErr error
+			if UsesInteractionsAPI(g.transcribeModel) {
+				text, sErr = g.transcribeInteractionsSmart(ctx, token, gcsURI, audioWavBytes)
+			} else {
+				text, sErr = g.transcribeSmart(ctx, token, audioPart)
+			}
 			smartCh <- smartOut{text: text, err: sErr}
 		}()
 	}
 
-	reqBody := vertexGenerateRequest{
-		Contents: []vertexContent{
-			{
-				Role:  "user",
-				Parts: []vertexPart{audioPart},
-			},
-		},
-		GenerationConfig: &vertexGenerationConfig{
-			AudioTranscriptionConfig: &vertexAudioTranscriptionConfig{
-				Diarization:   true,
-				WordTimestamp: true,
-				LanguageCodes: langCodes,
-			},
-		},
-	}
-
-	payloadBytes, err := json.Marshal(reqBody)
-	if err != nil {
-		return nil, fmt.Errorf("failed to marshal vertex request: %w", err)
-	}
-
-	endpoint := VertexBatchRESTURL(g.projectID, g.location, g.transcribeModel)
-
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payloadBytes))
-	if err != nil {
-		return nil, fmt.Errorf("failed to create http request: %w", err)
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Authorization", "Bearer "+token)
-
-	resp, err := g.httpClient.Do(httpReq)
-	if err != nil {
-		return nil, fmt.Errorf("vertex http request failed: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	respBytes, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read vertex response body: %w", err)
-	}
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("vertex api error (HTTP %d): %s", resp.StatusCode, string(respBytes))
-	}
-
-	var vResp vertexGenerateResponse
-	if err := json.Unmarshal(respBytes, &vResp); err != nil {
-		return nil, fmt.Errorf("failed to parse vertex json response: %w", err)
-	}
-
-	if vResp.Error != nil {
-		return nil, fmt.Errorf("vertex error: %s (code %d)", vResp.Error.Message, vResp.Error.Code)
-	}
-
-	if len(vResp.Candidates) == 0 || len(vResp.Candidates[0].Content.Parts) == 0 {
-		return nil, fmt.Errorf("no transcription candidates returned by vertex")
-	}
-
 	var segments []Segment
 	var fullTranscript strings.Builder
-	currentOffset := 0.0
 
-	for _, part := range vResp.Candidates[0].Content.Parts {
-		var text string
-		var rawSpeaker string
-		var startSec, endSec float64
+	if UsesInteractionsAPI(g.transcribeModel) {
+		var iErr error
+		var plainText string
+		segments, plainText, iErr = g.transcribeInteractions(ctx, token, gcsURI, audioWavBytes, langCodes)
+		if iErr != nil {
+			return nil, iErr
+		}
+		fullTranscript.WriteString(plainText)
+	} else {
+		reqBody := vertexGenerateRequest{
+			Contents: []vertexContent{
+				{
+					Role:  "user",
+					Parts: []vertexPart{audioPart},
+				},
+			},
+			GenerationConfig: &vertexGenerationConfig{
+				AudioTranscriptionConfig: &vertexAudioTranscriptionConfig{
+					Diarization:   true,
+					WordTimestamp: true,
+					LanguageCodes: langCodes,
+				},
+			},
+		}
 
-		if part.AudioTranscription != nil {
-			text = strings.TrimSpace(part.AudioTranscription.Text)
-			rawSpeaker = part.AudioTranscription.SpeakerLabel
+		payloadBytes, err := json.Marshal(reqBody)
+		if err != nil {
+			return nil, fmt.Errorf("failed to marshal vertex request: %w", err)
+		}
 
-			words := part.AudioTranscription.Words
-			if len(words) > 0 {
-				startSec = ParseOffsetSeconds(words[0].StartOffset)
-				endSec = ParseOffsetSeconds(words[len(words)-1].EndOffset)
-				if endSec < startSec {
-					endSec = startSec + 1.0
+		endpoint := VertexBatchRESTURL(g.projectID, g.location, g.transcribeModel)
+
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payloadBytes))
+		if err != nil {
+			return nil, fmt.Errorf("failed to create http request: %w", err)
+		}
+		httpReq.Header.Set("Content-Type", "application/json")
+		httpReq.Header.Set("Authorization", "Bearer "+token)
+
+		resp, err := g.httpClient.Do(httpReq)
+		if err != nil {
+			return nil, fmt.Errorf("vertex http request failed: %w", err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+
+		respBytes, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read vertex response body: %w", err)
+		}
+
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("vertex api error (HTTP %d): %s", resp.StatusCode, string(respBytes))
+		}
+
+		var vResp vertexGenerateResponse
+		if err := json.Unmarshal(respBytes, &vResp); err != nil {
+			return nil, fmt.Errorf("failed to parse vertex json response: %w", err)
+		}
+
+		if vResp.Error != nil {
+			return nil, fmt.Errorf("vertex error: %s (code %d)", vResp.Error.Message, vResp.Error.Code)
+		}
+
+		if len(vResp.Candidates) == 0 || len(vResp.Candidates[0].Content.Parts) == 0 {
+			return nil, fmt.Errorf("no transcription candidates returned by vertex")
+		}
+
+		currentOffset := 0.0
+
+		for _, part := range vResp.Candidates[0].Content.Parts {
+			var text string
+			var rawSpeaker string
+			var startSec, endSec float64
+
+			if part.AudioTranscription != nil {
+				text = strings.TrimSpace(part.AudioTranscription.Text)
+				rawSpeaker = part.AudioTranscription.SpeakerLabel
+
+				words := part.AudioTranscription.Words
+				if len(words) > 0 {
+					startSec = ParseOffsetSeconds(words[0].StartOffset)
+					endSec = ParseOffsetSeconds(words[len(words)-1].EndOffset)
+					if endSec < startSec {
+						endSec = startSec + 1.0
+					}
+					currentOffset = endSec
+				} else {
+					startSec = currentOffset
+					endSec = currentOffset + 2.0
+					currentOffset = endSec
 				}
-				currentOffset = endSec
-			} else {
-				startSec = currentOffset
-				endSec = currentOffset + 2.0
-				currentOffset = endSec
 			}
+
+			if text == "" {
+				text = strings.TrimSpace(part.Text)
+			}
+
+			if text == "" {
+				continue
+			}
+
+			speakerLabel, speakerID := ParseSpeakerLabel(rawSpeaker)
+
+			segments = append(segments, Segment{
+				Speaker:   speakerLabel,
+				SpeakerID: speakerID,
+				Text:      text,
+				Start:     startSec,
+				End:       endSec,
+			})
+
+			if fullTranscript.Len() > 0 {
+				fullTranscript.WriteString(" ")
+			}
+			fullTranscript.WriteString(text)
 		}
-
-		if text == "" {
-			text = strings.TrimSpace(part.Text)
-		}
-
-		if text == "" {
-			continue
-		}
-
-		speakerLabel, speakerID := ParseSpeakerLabel(rawSpeaker)
-
-		segments = append(segments, Segment{
-			Speaker:   speakerLabel,
-			SpeakerID: speakerID,
-			Text:      text,
-			Start:     startSec,
-			End:       endSec,
-		})
-
-		if fullTranscript.Len() > 0 {
-			fullTranscript.WriteString(" ")
-		}
-		fullTranscript.WriteString(text)
 	}
 
 	// Build speaker-labeled transcript text for title & summary generation
@@ -366,6 +397,290 @@ func (g *GeminiClient) DiarizeAudio(ctx context.Context, audioWavBytes []byte, g
 
 // transcribeSmart runs a standalone batch gemini-3.5-transcribe pass in mode=SMART
 // (with diarization=false, wordTimestamp=false, and omitted languageCodes as required by Vertex AI).
+// Interactions API request/response types for Enterprise gemini-transcribe-1.
+type interactionsCreateRequest struct {
+	Model            string                        `json:"model"`
+	Input            []interactionsAudioInput      `json:"input"`
+	Store            bool                          `json:"store"`
+	GenerationConfig *interactionsGenerationConfig `json:"generation_config,omitempty"`
+}
+
+type interactionsAudioInput struct {
+	Type     string `json:"type"`
+	MimeType string `json:"mime_type"`
+	URI      string `json:"uri,omitempty"`
+	Data     string `json:"data,omitempty"`
+}
+
+type interactionsGenerationConfig struct {
+	TranscriptionConfig *interactionsTranscriptionConfig `json:"transcription_config,omitempty"`
+}
+
+type interactionsTranscriptionConfig struct {
+	LanguageCodes []string                   `json:"language_codes,omitempty"`
+	Mode          *interactionsTranscribeMod `json:"mode,omitempty"`
+}
+
+type interactionsTranscribeMod struct {
+	Type                   string   `json:"type"`
+	DiarizationMode        string   `json:"diarization_mode,omitempty"`
+	TimestampGranularities []string `json:"timestamp_granularities,omitempty"`
+}
+
+type interactionsWordAnnotation struct {
+	Type        string `json:"type"`
+	Text        string `json:"text"`
+	StartOffset string `json:"start_offset"`
+	EndOffset   string `json:"end_offset"`
+	Speaker     string `json:"speaker"`
+}
+
+type interactionsContentItem struct {
+	Type        string                       `json:"type"`
+	Text        string                       `json:"text"`
+	Annotations []interactionsWordAnnotation `json:"annotations,omitempty"`
+}
+
+type interactionsResponse struct {
+	Status string `json:"status"`
+	Steps  []struct {
+		Type    string                    `json:"type"`
+		Content []interactionsContentItem `json:"content"`
+	} `json:"steps"`
+	Error *struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	} `json:"error,omitempty"`
+}
+
+func buildInteractionsAudioInput(gcsURI string, audioWavBytes []byte) interactionsAudioInput {
+	if gcsURI != "" && strings.HasPrefix(gcsURI, "gs://") {
+		return interactionsAudioInput{
+			Type:     "audio",
+			MimeType: "audio/wav",
+			URI:      gcsURI,
+		}
+	}
+	return interactionsAudioInput{
+		Type:     "audio",
+		MimeType: "audio/wav",
+		Data:     base64.StdEncoding.EncodeToString(audioWavBytes),
+	}
+}
+
+func (g *GeminiClient) callInteractions(ctx context.Context, token string, reqBody interactionsCreateRequest) (*interactionsResponse, error) {
+	payloadBytes, err := json.Marshal(reqBody)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal interactions request: %w", err)
+	}
+
+	endpoint := VertexInteractionsURL(g.projectID, g.transcribeLocation)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payloadBytes))
+	if err != nil {
+		return nil, fmt.Errorf("failed to create interactions http request: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Authorization", "Bearer "+token)
+
+	resp, err := g.httpClient.Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("vertex interactions http request failed: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	respBytes, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read interactions response body: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("vertex interactions api error (HTTP %d): %s", resp.StatusCode, string(respBytes))
+	}
+
+	var iResp interactionsResponse
+	if err := json.Unmarshal(respBytes, &iResp); err != nil {
+		return nil, fmt.Errorf("failed to parse interactions json response: %w", err)
+	}
+	if iResp.Error != nil {
+		return nil, fmt.Errorf("vertex interactions error: %s (code %d)", iResp.Error.Message, iResp.Error.Code)
+	}
+	if iResp.Status != "" && iResp.Status != "completed" {
+		return nil, fmt.Errorf("vertex interactions did not complete (status=%q)", iResp.Status)
+	}
+	return &iResp, nil
+}
+
+// ParseInteractionsSegments converts a gemini-transcribe-1 Interactions API response
+// into speaker-diarized Segments and the concatenated plain transcript.
+func ParseInteractionsSegments(iResp *interactionsResponse) ([]Segment, string) {
+	if iResp == nil {
+		return nil, ""
+	}
+	var segments []Segment
+	var fullTranscript strings.Builder
+	currentOffset := 0.0
+
+	for _, step := range iResp.Steps {
+		if step.Type != "" && step.Type != "model_output" {
+			continue
+		}
+		for _, item := range step.Content {
+			var wordAnns []interactionsWordAnnotation
+			for _, ann := range item.Annotations {
+				if ann.Type == "word_info" {
+					wordAnns = append(wordAnns, ann)
+				}
+			}
+
+			if len(wordAnns) == 0 {
+				text := strings.TrimSpace(item.Text)
+				if text == "" {
+					continue
+				}
+				startSec := currentOffset
+				endSec := currentOffset + 2.0
+				currentOffset = endSec
+				segments = append(segments, Segment{
+					Speaker:   "Speaker 1",
+					SpeakerID: 0,
+					Text:      text,
+					Start:     startSec,
+					End:       endSec,
+				})
+				if fullTranscript.Len() > 0 {
+					fullTranscript.WriteString(" ")
+				}
+				fullTranscript.WriteString(text)
+				continue
+			}
+
+			// Group contiguous word_info annotations by speaker
+			type spkRun struct {
+				rawSpeaker string
+				words      []string
+				startSec   float64
+				endSec     float64
+			}
+			var runs []spkRun
+			for _, w := range wordAnns {
+				wText := strings.TrimSpace(w.Text)
+				if wText == "" {
+					continue
+				}
+				wStart := ParseOffsetSeconds(w.StartOffset)
+				wEnd := ParseOffsetSeconds(w.EndOffset)
+				if wEnd < wStart {
+					wEnd = wStart + 0.2
+				}
+				if len(runs) > 0 && runs[len(runs)-1].rawSpeaker == w.Speaker {
+					last := &runs[len(runs)-1]
+					last.words = append(last.words, wText)
+					if wEnd > last.endSec {
+						last.endSec = wEnd
+					}
+				} else {
+					runs = append(runs, spkRun{
+						rawSpeaker: w.Speaker,
+						words:      []string{wText},
+						startSec:   wStart,
+						endSec:     wEnd,
+					})
+				}
+			}
+
+			for idx, run := range runs {
+				text := strings.Join(run.words, " ")
+				// When the entire content item belongs to a single speaker, prefer item.Text
+				// to preserve exact punctuation and spacing emitted by the model.
+				if len(runs) == 1 && idx == 0 && strings.TrimSpace(item.Text) != "" {
+					text = strings.TrimSpace(item.Text)
+				}
+				if text == "" {
+					continue
+				}
+				speakerLabel, speakerID := ParseSpeakerLabel(run.rawSpeaker)
+				if run.endSec > currentOffset {
+					currentOffset = run.endSec
+				}
+				segments = append(segments, Segment{
+					Speaker:   speakerLabel,
+					SpeakerID: speakerID,
+					Text:      text,
+					Start:     run.startSec,
+					End:       run.endSec,
+				})
+				if fullTranscript.Len() > 0 {
+					fullTranscript.WriteString(" ")
+				}
+				fullTranscript.WriteString(text)
+			}
+		}
+	}
+
+	return segments, fullTranscript.String()
+}
+
+func (g *GeminiClient) transcribeInteractions(ctx context.Context, token, gcsURI string, audioWavBytes []byte, langCodes []string) ([]Segment, string, error) {
+	reqBody := interactionsCreateRequest{
+		Model: g.transcribeModel,
+		Input: []interactionsAudioInput{buildInteractionsAudioInput(gcsURI, audioWavBytes)},
+		Store: false,
+		GenerationConfig: &interactionsGenerationConfig{
+			TranscriptionConfig: &interactionsTranscriptionConfig{
+				LanguageCodes: langCodes,
+				Mode: &interactionsTranscribeMod{
+					Type:                   "verbatim",
+					DiarizationMode:        "speaker",
+					TimestampGranularities: []string{"word"},
+				},
+			},
+		},
+	}
+
+	iResp, err := g.callInteractions(ctx, token, reqBody)
+	if err != nil {
+		return nil, "", err
+	}
+	segments, plain := ParseInteractionsSegments(iResp)
+	return segments, plain, nil
+}
+
+func (g *GeminiClient) transcribeInteractionsSmart(ctx context.Context, token, gcsURI string, audioWavBytes []byte) (string, error) {
+	reqBody := interactionsCreateRequest{
+		Model: g.transcribeModel,
+		Input: []interactionsAudioInput{buildInteractionsAudioInput(gcsURI, audioWavBytes)},
+		Store: false,
+		GenerationConfig: &interactionsGenerationConfig{
+			TranscriptionConfig: &interactionsTranscriptionConfig{
+				Mode: &interactionsTranscribeMod{
+					Type: "smart",
+				},
+			},
+		},
+	}
+
+	iResp, err := g.callInteractions(ctx, token, reqBody)
+	if err != nil {
+		return "", err
+	}
+	var out strings.Builder
+	for _, step := range iResp.Steps {
+		if step.Type != "" && step.Type != "model_output" {
+			continue
+		}
+		for _, item := range step.Content {
+			t := strings.TrimSpace(item.Text)
+			if t == "" {
+				continue
+			}
+			if out.Len() > 0 {
+				out.WriteString(" ")
+			}
+			out.WriteString(t)
+		}
+	}
+	return out.String(), nil
+}
+
 func (g *GeminiClient) transcribeSmart(ctx context.Context, token string, audioPart vertexPart) (string, error) {
 	reqBody := vertexGenerateRequest{
 		Contents: []vertexContent{

@@ -27,11 +27,19 @@ func main() {
 	}
 	geminiModel := os.Getenv("GEMINI_MODEL")
 	if geminiModel == "" {
-		geminiModel = "gemini-3.5-transcribe"
+		geminiModel = "gemini-transcribe-1"
 	}
 	liveModel := os.Getenv("GEMINI_LIVE_MODEL")
 	if liveModel == "" {
-		liveModel = "gemini-3.5-transcribe-live"
+		liveModel = "gemini-transcribe-live-1"
+	}
+	transcribeLocation := os.Getenv("TRANSCRIBE_LOCATION")
+	if transcribeLocation == "" {
+		if UsesInteractionsAPI(geminiModel) || UsesInteractionsAPI(liveModel) {
+			transcribeLocation = "us"
+		} else {
+			transcribeLocation = location
+		}
 	}
 	titleModel := os.Getenv("TITLE_MODEL")
 	if titleModel == "" {
@@ -94,11 +102,12 @@ func main() {
 	}
 
 	geminiClient := NewGeminiClient(vertexAuth, projectID, location, geminiModel, titleModel, summaryModel)
-	liveProxy := NewLiveProxy(vertexAuth, projectID, location, liveModel)
+	geminiClient.SetTranscribeLocation(transcribeLocation)
+	liveProxy := NewLiveProxy(vertexAuth, projectID, transcribeLocation, liveModel)
 	liveProxy.SetPersistence(store, audioStore)
 
-	log.Printf("Gemini Transcribe configured: Batch=%s, Live=%s, Title=%s, Summary=%s (Vertex AI %s)",
-		geminiModel, liveModel, titleModel, summaryModel, location)
+	log.Printf("Gemini Transcribe configured: Batch=%s, Live=%s (TranscribeLoc=%s), Title=%s, Summary=%s (VertexLoc=%s)",
+		geminiModel, liveModel, transcribeLocation, titleModel, summaryModel, location)
 
 	spaTmpl, err := web.ParseTemplates()
 	if err != nil {

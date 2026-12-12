@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -46,9 +47,49 @@ func (va *VertexAuth) Token(ctx context.Context) (string, error) {
 	return tok.AccessToken, nil
 }
 
-// VertexLiveWSURL returns the WebSocket URL for Vertex Multimodal Live / BidiGenerateContent.
+// UsesInteractionsAPI returns true when the model uses the Vertex AI Enterprise
+// Interactions API (e.g., gemini-transcribe-1) rather than :generateContent.
+func UsesInteractionsAPI(model string) bool {
+	return strings.HasPrefix(strings.TrimSpace(model), "gemini-transcribe-")
+}
+
+// VertexLiveWSURL returns the global WebSocket URL for Vertex Multimodal Live / BidiGenerateContent.
 func VertexLiveWSURL() string {
-	return "wss://aiplatform.googleapis.com/ws/google.cloud.aiplatform.v1.LlmBidiService/BidiGenerateContent"
+	return VertexLiveWSURLForLocation("global")
+}
+
+// VertexLiveWSURLForLocation returns the WebSocket URL for Vertex Multimodal Live / BidiGenerateContent.
+// Enterprise multi-region locations such as "us" or "eu" route through the Regional Endpoint (REP)
+// on v1beta1 (e.g. wss://aiplatform.us.rep.googleapis.com/ws/...v1beta1...).
+func VertexLiveWSURLForLocation(location string) string {
+	loc := strings.TrimSpace(location)
+	if loc == "" || loc == "global" {
+		return "wss://aiplatform.googleapis.com/ws/google.cloud.aiplatform.v1.LlmBidiService/BidiGenerateContent"
+	}
+	return fmt.Sprintf(
+		"wss://aiplatform.%s.rep.googleapis.com/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent",
+		loc,
+	)
+}
+
+// VertexInteractionsURL returns the REST endpoint for the Vertex AI Enterprise Interactions API.
+func VertexInteractionsURL(projectID, location string) string {
+	loc := strings.TrimSpace(location)
+	if loc == "" {
+		loc = "us"
+	}
+	if loc == "global" {
+		return fmt.Sprintf(
+			"https://aiplatform.googleapis.com/v1beta1/projects/%s/locations/global/interactions",
+			projectID,
+		)
+	}
+	return fmt.Sprintf(
+		"https://aiplatform.%s.rep.googleapis.com/v1beta1/projects/%s/locations/%s/interactions",
+		loc,
+		projectID,
+		loc,
+	)
 }
 
 // VertexBatchRESTURL returns the REST endpoint for batch generateContent.
@@ -73,7 +114,7 @@ func VertexModelPath(projectID, location, model string) string {
 		location = "global"
 	}
 	if model == "" {
-		model = "gemini-3.5-transcribe-live"
+		model = "gemini-transcribe-live-1"
 	}
 	return fmt.Sprintf("projects/%s/locations/%s/publishers/google/models/%s", projectID, location, model)
 }

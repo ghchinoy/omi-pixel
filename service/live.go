@@ -36,11 +36,15 @@ type LiveProxy struct {
 }
 
 func NewLiveProxy(auth *VertexAuth, projectID, location, liveModel string) *LiveProxy {
-	if location == "" {
-		location = "global"
-	}
 	if liveModel == "" {
-		liveModel = "gemini-3.5-transcribe-live"
+		liveModel = "gemini-transcribe-live-1"
+	}
+	if location == "" {
+		if UsesInteractionsAPI(liveModel) {
+			location = "us"
+		} else {
+			location = "global"
+		}
 	}
 	return &LiveProxy{
 		vertexAuth:        auth,
@@ -147,7 +151,7 @@ func (lp *LiveProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 3. Connect upstream to Vertex AI Live API WebSocket
-	vertexURL := VertexLiveWSURL()
+	vertexURL := VertexLiveWSURLForLocation(lp.location)
 	modelPath := VertexModelPath(lp.projectID, lp.location, lp.liveModel)
 
 	dialOpts := &websocket.DialOptions{
