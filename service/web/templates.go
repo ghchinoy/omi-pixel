@@ -870,10 +870,10 @@ const spaTemplate = `<!doctype html>
           '<input type="text" class="speaker-name-input" data-speaker-input="' + sp.speakerId + '" ' +
           'value="' + escapeHtml(sp.customLabel) + '" placeholder="' + escapeHtml(defaultName) + '" ' +
           'aria-label="Name for ' + escapeHtml(defaultName) + '" maxlength="80" />' +
-          '<lustrous-button class="speaker-save-btn" data-speaker-id="' + sp.speakerId + '" variant="outline" size="s">Save</lustrous-button>' +
-          '<lustrous-button class="speaker-me-btn" data-speaker-id="' + sp.speakerId + '" variant="' + (sp.isUser ? 'primary' : 'ghost') + '" size="s">' +
-          (sp.isUser ? 'Me ✓' : 'Me') +
-          '</lustrous-button>' +
+          '<lustrous-button class="speaker-save-btn" data-speaker-id="' + sp.speakerId + '" variant="outline" size="s" aria-label="Save name for ' + escapeHtml(sp.displayName) + '">Save</lustrous-button>' +
+          '<lustrous-togglable-button class="speaker-me-btn" data-speaker-id="' + sp.speakerId + '" size="s"' + (sp.isUser ? ' selected' : '') + ' aria-label="Me for ' + escapeHtml(sp.displayName) + '">' +
+          'Me' + (sp.isUser ? '<span aria-hidden="true"> ✓</span>' : '') +
+          '</lustrous-togglable-button>' +
           '</div>' +
           '</div>';
       }
@@ -916,18 +916,34 @@ const spaTemplate = `<!doctype html>
         });
       });
       container.querySelectorAll(".speaker-me-btn").forEach((btn) => {
-        btn.addEventListener("click", () => {
+        btn.addEventListener("lustrous-change", (e) => {
+          e.preventDefault();
           const sid = Number(btn.getAttribute("data-speaker-id"));
-          const isCurrentlyMe = activeDetailSession && activeDetailSession.user_speaker_id === sid;
-          toggleUserSpeaker(session.id, sid, !isCurrentlyMe);
+          const markAsMe = Boolean(e.detail && e.detail.selected);
+          toggleUserSpeaker(session.id, sid, markAsMe);
         });
       });
     }
 
-    function applyUpdatedSpeakerDetail(detail) {
+    function applyUpdatedSpeakerDetail(detail, focusSelector = null) {
       activeDetailSession = detail.Session || detail;
       activeDetailSegments = detail.segments || [];
       renderSpeakerRosterPanel(activeDetailSession, activeDetailSegments, true);
+
+      if (focusSelector) {
+        const restoreFocus = () => {
+          const rosterEl = document.getElementById("speaker-roster-container");
+          const focusTarget = rosterEl ? rosterEl.querySelector(focusSelector) : null;
+          if (!focusTarget) return;
+          if (focusTarget.updateComplete && typeof focusTarget.updateComplete.then === "function") {
+            focusTarget.updateComplete.then(() => focusTarget.focus());
+          } else {
+            focusTarget.focus();
+          }
+        };
+        restoreFocus();
+        requestAnimationFrame(restoreFocus);
+      }
 
       const turnsEl = document.getElementById("transcript-turns");
       if (turnsEl) {
@@ -971,7 +987,7 @@ const spaTemplate = `<!doctype html>
           body: JSON.stringify(payload),
         });
         const detail = await resp.json();
-        applyUpdatedSpeakerDetail(detail);
+        applyUpdatedSpeakerDetail(detail, '.speaker-me-btn[data-speaker-id="' + speakerId + '"]');
         const msg = markAsMe ? "Marked speaker as Me" : "Cleared Me assignment";
         showSnack(msg, { variant: "positive" });
       } catch (e) {

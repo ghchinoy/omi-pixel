@@ -76,15 +76,17 @@ type Store interface {
 
 // MemoryStore provides an in-memory fallback
 type MemoryStore struct {
-	mu       sync.RWMutex
-	sessions map[string]*Session
-	segments map[string][]Segment
+	mu              sync.RWMutex
+	sessions        map[string]*Session
+	segments        map[string][]Segment
+	authorizedUsers map[string]bool
 }
 
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
-		sessions: make(map[string]*Session),
-		segments: make(map[string][]Segment),
+		sessions:        make(map[string]*Session),
+		segments:        make(map[string][]Segment),
+		authorizedUsers: make(map[string]bool),
 	}
 }
 
@@ -216,9 +218,31 @@ func (m *MemoryStore) DeleteSession(_ context.Context, id string) error {
 	return nil
 }
 
+func (m *MemoryStore) SetAuthorizedUser(email string, authorized bool) {
+	email = strings.ToLower(strings.TrimSpace(email))
+	if email == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.authorizedUsers == nil {
+		m.authorizedUsers = make(map[string]bool)
+	}
+	if authorized {
+		m.authorizedUsers[email] = true
+	} else {
+		delete(m.authorizedUsers, email)
+	}
+}
+
 func (m *MemoryStore) IsAuthorizedUser(_ context.Context, email string) (bool, error) {
-	// In-memory store allows any non-empty email
-	return strings.TrimSpace(email) != "", nil
+	email = strings.ToLower(strings.TrimSpace(email))
+	if email == "" {
+		return false, nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.authorizedUsers[email], nil
 }
 
 func (m *MemoryStore) Close() error {
