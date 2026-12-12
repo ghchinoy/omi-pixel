@@ -85,9 +85,15 @@ func (s *Server) Routes() http.Handler {
 	apiMux.HandleFunc("PATCH /api/sessions/{id}/speakers", s.handleUpdateSpeakers)
 	apiMux.HandleFunc("GET /api/live", s.handleLiveWS)
 
-	var protectedAPI http.Handler = apiMux
+	var protectedAPI http.Handler
 	if s.auth != nil {
 		protectedAPI = s.auth.Middleware(apiMux)
+	} else {
+		protectedAPI = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			respondJSON(w, http.StatusInternalServerError, map[string]string{
+				"error": "Authentication middleware is not configured",
+			})
+		})
 	}
 
 	// Mount protected API routes on main mux

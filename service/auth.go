@@ -67,6 +67,10 @@ func (a *Authenticator) VerifyToken(ctx context.Context, idToken string) (string
 		return "", "", fmt.Errorf("missing token")
 	}
 
+	if a.authClient == nil {
+		return "", "", fmt.Errorf("firebase auth client is not initialized")
+	}
+
 	token, err := a.authClient.VerifyIDToken(ctx, idToken)
 	if err != nil {
 		return "", "", fmt.Errorf("invalid token: %w", err)
@@ -148,8 +152,9 @@ func (a *Authenticator) Middleware(next http.Handler) http.Handler {
 		// 2. Verify Firebase ID Token
 		email, uid, err := a.VerifyToken(r.Context(), token)
 		if err != nil {
+			log.Printf("[Auth] Token verification failed: %v", err)
 			respondJSON(w, http.StatusUnauthorized, map[string]string{
-				"error": fmt.Sprintf("Unauthorized: %v", err),
+				"error": "Unauthorized: invalid or expired token",
 			})
 			return
 		}
