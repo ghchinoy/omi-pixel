@@ -1281,5 +1281,109 @@ void main() {
       expect(find.textContaining('Audio active •'), findsOneWidget);
       expect(find.textContaining('(51 pkts)'), findsOneWidget);
     });
+
+    test('SessionManager treats BLE-connected VAD silence as quiet (no warning) while preserving zero-byte stall warning', () async {
+      final sm = SessionManager.instance;
+      final t0 = DateTime.utc(2026, 12, 13, 3, 15, 0);
+      sm.resetAudioHealthForTesting(now: t0);
+      addTearDown(() => sm.resetAudioHealthForTesting());
+
+      final warnings = <String>[];
+      final warnSub = sm.warningStream.listen(warnings.add);
+      addTearDown(warnSub.cancel);
+
+      // 1. Zero-byte stall at t+5s -> stalled=true + warning emitted
+      sm.evaluateAudioHealthTickForTesting(
+        elapsedSeconds: 5,
+        now: t0.add(const Duration(seconds: 5)),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(sm.currentAudioHealth.stalled, isTrue);
+      expect(sm.currentAudioHealth.quiet, isFalse);
+      expect(sm.currentAudioHealth.hasWarning, isTrue);
+      expect(warnings, hasLength(1));
+      expect(warnings.single, contains('No audio packets received from Omi yet'));
+
+      // 2. Audio arrives at t+6s -> recovers cleanly
+      sm.recordAudioPacketHealthForTesting(640, now: t0.add(const Duration(seconds: 6)));
+      await Future<void>.delayed(Duration.zero);
+      expect(sm.currentAudioHealth.stalled, isFalse);
+      expect(sm.currentAudioHealth.quiet, isFalse);
+      expect(sm.currentAudioHealth.hasWarning, isFalse);
+
+      // 3. Omi hardware VAD pauses BLE packets for 6s while BLE stays connected -> quiet=true, NO warning
+      sm.evaluateAudioHealthTickForTesting(
+        elapsedSeconds: 12,
+        now: t0.add(const Duration(seconds: 12)),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(sm.currentAudioHealth.bleConnected, isTrue);
+      expect(sm.currentAudioHealth.stalled, isFalse);
+      expect(sm.currentAudioHealth.quiet, isTrue);
+      expect(sm.currentAudioHealth.hasWarning, isFalse);
+      expect(warnings, hasLength(1)); // No new warning emitted!
+
+      // 4. Speech resumes at t+13s -> immediately exits quiet state
+      sm.recordAudioPacketHealthForTesting(640, now: t0.add(const Duration(seconds: 13)));
+      await Future<void>.delayed(Duration.zero);
+      expect(sm.currentAudioHealth.quiet, isFalse);
+      expect(sm.currentAudioHealth.stalled, isFalse);
+      expect(sm.currentAudioHealth.packetCount, 2);
+      expect(warnings, hasLength(1));
+    });
+
+    testWidgets('LiveScreen renders calm Listening (quiet) pill with no SnackBar toast and auto-clears recovered zero-byte warning', (WidgetTester tester) async {
+      final sm = SessionManager.instance;
+      final t0 = DateTime.utc(2026, 12, 13, 3, 20, 0);
+      sm.setRecordingStateForTesting(true, elapsedSeconds: 5);
+      sm.resetAudioHealthForTesting(now: t0);
+      addTearDown(() {
+        sm.setRecordingStateForTesting(false);
+        sm.resetAudioHealthForTesting();
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: LustrousTheme.light(),
+          home: const LiveScreen(),
+        ),
+      );
+      await tester.pump();
+
+      // Trigger zero-byte stall first -> shows warning banner & SnackBar
+      sm.evaluateAudioHealthTickForTesting(
+        elapsedSeconds: 5,
+        now: t0.add(const Duration(seconds: 5)),
+      );
+      await tester.pump();
+      expect(find.text('No audio received from Omi (0 B)'), findsOneWidget);
+      expect(find.byType(SnackBar), findsOneWidget);
+
+      // Dismiss SnackBar and send first audio packet -> warning banner auto-clears
+      ScaffoldMessenger.of(tester.element(find.byType(LiveScreen))).clearSnackBars();
+      sm.recordAudioPacketHealthForTesting(1024, now: t0.add(const Duration(seconds: 6)));
+      await tester.pump();
+      expect(find.textContaining('Audio active • 1.0 KB'), findsOneWidget);
+      expect(find.textContaining('No audio packets received from Omi yet'), findsNothing);
+
+      // Silence for 6 seconds (Omi VAD) -> calm Listening (quiet) pill, NO SnackBar, NO warning banner
+      sm.evaluateAudioHealthTickForTesting(
+        elapsedSeconds: 12,
+        now: t0.add(const Duration(seconds: 12)),
+      );
+      await tester.pump();
+      expect(find.text('Listening (quiet) • 1.0 KB'), findsOneWidget);
+      expect(find.byIcon(Icons.hearing), findsOneWidget);
+      expect(find.byType(SnackBar), findsNothing);
+      expect(find.textContaining('appears stalled'), findsNothing);
+
+      // Speech resumes -> returns immediately to Audio active
+      sm.recordAudioPacketHealthForTesting(1024, now: t0.add(const Duration(seconds: 13)));
+      await tester.pump();
+      expect(find.textContaining('Audio active • 2.0 KB'), findsOneWidget);
+
+      // Drain DiagnosticLogService's 3s debounce flush timer before test teardown.
+      await tester.pump(const Duration(seconds: 4));
+    });
   });
 }
