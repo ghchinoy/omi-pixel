@@ -2,16 +2,24 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"cloud.google.com/go/storage"
+	"google.golang.org/api/option"
 	"omi-pixel-service/web"
 )
 
@@ -1620,6 +1628,618 @@ func TestWebSPALiveRegionMarkup(t *testing.T) {
 	}
 }
 
+type delayedStore struct {
+	*MemoryStore
+
+	getSessionDelay  time.Duration
+	saveSessionDelay time.Duration
+	getSegmentsDelay time.Duration
+
+	getSessionErr  error
+	saveSessionErr error
+	getSegmentsErr error
+
+	getSessionCalls       atomic.Int32
+	saveSessionCalls      atomic.Int32
+	getSegmentsCalls      atomic.Int32
+	getSessionDetailCalls atomic.Int32
+	segmentsCanceled      atomic.Bool
+
+	inFlight    atomic.Int32
+	maxInFlight atomic.Int32
+}
+
+func newDelayedStore(getSessionDelay, saveSessionDelay, getSegmentsDelay time.Duration) *delayedStore {
+	return &delayedStore{
+		MemoryStore:      NewMemoryStore(),
+		getSessionDelay:  getSessionDelay,
+		saveSessionDelay: saveSessionDelay,
+		getSegmentsDelay: getSegmentsDelay,
+	}
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (d *delayedStore) GetSession(ctx context.Context, id string) (*Session, error) {
+	d.getSessionCalls.Add(1)
+	cur := d.inFlight.Add(1)
+	recordMaxAtomic(&d.maxInFlight, cur)
+	defer d.inFlight.Add(-1)
+
+	if err := sleepWithContext(ctx, d.getSessionDelay); err != nil {
+		return nil, err
+	}
+	if d.getSessionErr != nil {
+		return nil, d.getSessionErr
+	}
+	return d.MemoryStore.GetSession(ctx, id)
+}
+
+func (d *delayedStore) SaveSession(ctx context.Context, s *Session) error {
+	d.saveSessionCalls.Add(1)
+	cur := d.inFlight.Add(1)
+	recordMaxAtomic(&d.maxInFlight, cur)
+	defer d.inFlight.Add(-1)
+
+	if err := sleepWithContext(ctx, d.saveSessionDelay); err != nil {
+		return err
+	}
+	if d.saveSessionErr != nil {
+		return d.saveSessionErr
+	}
+	return d.MemoryStore.SaveSession(ctx, s)
+}
+
+func (d *delayedStore) GetSegments(ctx context.Context, sessionID string) ([]Segment, error) {
+	d.getSegmentsCalls.Add(1)
+	cur := d.inFlight.Add(1)
+	recordMaxAtomic(&d.maxInFlight, cur)
+	defer d.inFlight.Add(-1)
+
+	if err := sleepWithContext(ctx, d.getSegmentsDelay); err != nil {
+		if errors.Is(err, context.Canceled) {
+			d.segmentsCanceled.Store(true)
+		}
+		return nil, err
+	}
+	if d.getSegmentsErr != nil {
+		return nil, d.getSegmentsErr
+	}
+	return d.MemoryStore.GetSegments(ctx, sessionID)
+}
+
+func (d *delayedStore) GetSessionDetail(ctx context.Context, id string) (*SessionDetail, error) {
+	d.getSessionDetailCalls.Add(1)
+	return loadSessionDetail(ctx, id, d.GetSession, d.GetSegments)
+}
+
+func TestHandleUpdateSpeakers_ParallelSaveAndSegments(t *testing.T) {
+	const (
+		getDelay  = 25 * time.Millisecond
+		saveDelay = 60 * time.Millisecond
+		segDelay  = 70 * time.Millisecond
+	)
+
+	ctx := t.Context()
+	store := newDelayedStore(getDelay, saveDelay, segDelay)
+	_ = store.MemoryStore.SaveSession(ctx, &Session{
+		ID:       "sess_spk_parallel",
+		OwnerUID: "dev-user-uid",
+		Title:    "Speaker Test",
+		Status:   StatusCompleted,
+	})
+	_ = store.MemoryStore.SaveSegments(ctx, "sess_spk_parallel", []Segment{
+		{Speaker: "Speaker 1", SpeakerID: 0, Text: "Hello", Start: 0, End: 1.2},
+		{Speaker: "Speaker 2", SpeakerID: 1, Text: "Hi there", Start: 1.5, End: 2.8},
+	})
+
+	auth, err := NewAuthenticator(ctx, "test-proj", store, true)
+	if err != nil {
+		t.Fatalf("NewAuthenticator failed: %v", err)
+	}
+	spaTmpl, err := web.ParseTemplates()
+	if err != nil {
+		t.Fatalf("ParseTemplates failed: %v", err)
+	}
+	server := NewServer(store, &NoopAudioStore{}, nil, nil, auth, spaTmpl, web.DefaultWebConfig)
+	handler := server.Routes()
+
+	body := `{"speaker_labels":{"0":"Alice","1":"Bob"},"user_speaker_id":1}`
+	req := httptest.NewRequest(http.MethodPatch, "/api/sessions/sess_spk_parallel/speakers", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+
+	start := time.Now()
+	handler.ServeHTTP(rec, req)
+	elapsed := time.Since(start)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PATCH /speakers status = %d, want %d (body: %s)", rec.Code, http.StatusOK, rec.Body.String())
+	}
+
+	if got := store.getSessionCalls.Load(); got != 1 {
+		t.Errorf("GetSession calls = %d, want 1", got)
+	}
+	if got := store.getSessionDetailCalls.Load(); got != 0 {
+		t.Errorf("GetSessionDetail calls = %d, want 0", got)
+	}
+	if got := store.saveSessionCalls.Load(); got != 1 {
+		t.Errorf("SaveSession calls = %d, want 1", got)
+	}
+	if got := store.getSegmentsCalls.Load(); got != 1 {
+		t.Errorf("GetSegments calls = %d, want 1", got)
+	}
+	if got := store.maxInFlight.Load(); got < 2 {
+		t.Errorf("maxInFlight = %d, want >= 2 (SaveSession and GetSegments must run concurrently)", got)
+	}
+	serialSum := getDelay + saveDelay + segDelay
+	if elapsed >= serialSum-15*time.Millisecond {
+		t.Errorf("handleUpdateSpeakers elapsed = %v, want well below serial sum %v", elapsed, serialSum)
+	}
+
+	var detail SessionDetail
+	if err := json.NewDecoder(rec.Body).Decode(&detail); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if detail.SpeakerLabels["0"] != "Alice" || detail.SpeakerLabels["1"] != "Bob" {
+		t.Errorf("SpeakerLabels = %v, want Alice/Bob", detail.SpeakerLabels)
+	}
+	if detail.UserSpeakerID == nil || *detail.UserSpeakerID != 1 {
+		t.Errorf("UserSpeakerID = %v, want 1", detail.UserSpeakerID)
+	}
+	if len(detail.Segments) != 2 {
+		t.Fatalf("len(Segments) = %d, want 2", len(detail.Segments))
+	}
+	if detail.Segments[0].Speaker != "Alice" || detail.Segments[0].IsUser {
+		t.Errorf("segment[0] = %+v, want Speaker=Alice IsUser=false", detail.Segments[0])
+	}
+	if detail.Segments[1].Speaker != "Bob" || !detail.Segments[1].IsUser {
+		t.Errorf("segment[1] = %+v, want Speaker=Bob IsUser=true", detail.Segments[1])
+	}
+}
+
+func TestHandleUpdateSpeakers_ErrorPrecedence(t *testing.T) {
+	t.Run("save_error_takes_precedence_and_cancels_segments", func(t *testing.T) {
+		ctx := t.Context()
+		store := newDelayedStore(0, 10*time.Millisecond, 250*time.Millisecond)
+		store.saveSessionErr = errors.New("firestore write unavailable")
+		_ = store.MemoryStore.SaveSession(ctx, &Session{
+			ID:       "sess_spk_err1",
+			OwnerUID: "dev-user-uid",
+			Status:   StatusCompleted,
+		})
+
+		auth, err := NewAuthenticator(ctx, "test-proj", store, true)
+		if err != nil {
+			t.Fatalf("NewAuthenticator failed: %v", err)
+		}
+		server := NewServer(store, &NoopAudioStore{}, nil, nil, auth, nil, web.DefaultWebConfig)
+		handler := server.Routes()
+
+		req := httptest.NewRequest(http.MethodPatch, "/api/sessions/sess_spk_err1/speakers", strings.NewReader(`{"speaker_labels":{"0":"Alice"}}`))
+		rec := httptest.NewRecorder()
+
+		start := time.Now()
+		handler.ServeHTTP(rec, req)
+		elapsed := time.Since(start)
+
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want %d", rec.Code, http.StatusInternalServerError)
+		}
+		if !strings.Contains(rec.Body.String(), "failed to save speaker labels") {
+			t.Errorf("body = %q, want substring %q", rec.Body.String(), "failed to save speaker labels")
+		}
+		if !store.segmentsCanceled.Load() {
+			t.Errorf("expected GetSegments context to be canceled when SaveSession fails")
+		}
+		if elapsed >= 150*time.Millisecond {
+			t.Errorf("elapsed = %v, expected fast cancellation well before 250ms segment delay", elapsed)
+		}
+	})
+
+	t.Run("segments_error_not_masked_by_canceled_save", func(t *testing.T) {
+		ctx := t.Context()
+		store := newDelayedStore(0, 250*time.Millisecond, 10*time.Millisecond)
+		store.getSegmentsErr = errors.New("segments read failed")
+		_ = store.MemoryStore.SaveSession(ctx, &Session{
+			ID:       "sess_spk_err2",
+			OwnerUID: "dev-user-uid",
+			Status:   StatusCompleted,
+		})
+
+		auth, err := NewAuthenticator(ctx, "test-proj", store, true)
+		if err != nil {
+			t.Fatalf("NewAuthenticator failed: %v", err)
+		}
+		server := NewServer(store, &NoopAudioStore{}, nil, nil, auth, nil, web.DefaultWebConfig)
+		handler := server.Routes()
+
+		req := httptest.NewRequest(http.MethodPatch, "/api/sessions/sess_spk_err2/speakers", strings.NewReader(`{"speaker_labels":{"0":"Alice"}}`))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want %d", rec.Code, http.StatusInternalServerError)
+		}
+		if !strings.Contains(rec.Body.String(), "failed to load updated session") {
+			t.Errorf("body = %q, want substring %q", rec.Body.String(), "failed to load updated session")
+		}
+	})
+}
+
+func TestHandleGetSession_ParallelReadsAndAuthCancel(t *testing.T) {
+	t.Run("authorized_reads_run_in_parallel", func(t *testing.T) {
+		const (
+			getDelay = 60 * time.Millisecond
+			segDelay = 70 * time.Millisecond
+		)
+
+		ctx := t.Context()
+		store := newDelayedStore(getDelay, 0, segDelay)
+		_ = store.MemoryStore.SaveSession(ctx, &Session{
+			ID:            "sess_get_parallel",
+			OwnerUID:      "dev-user-uid",
+			Title:         "Parallel Read",
+			Status:        StatusCompleted,
+			SpeakerLabels: map[string]string{"0": "Alice"},
+		})
+		_ = store.MemoryStore.SaveSegments(ctx, "sess_get_parallel", []Segment{
+			{Speaker: "Speaker 1", SpeakerID: 0, Text: "Hello", Start: 0, End: 1.0},
+		})
+
+		auth, err := NewAuthenticator(ctx, "test-proj", store, true)
+		if err != nil {
+			t.Fatalf("NewAuthenticator failed: %v", err)
+		}
+		server := NewServer(store, &NoopAudioStore{}, nil, nil, auth, nil, web.DefaultWebConfig)
+		handler := server.Routes()
+
+		req := httptest.NewRequest(http.MethodGet, "/api/sessions/sess_get_parallel", nil)
+		rec := httptest.NewRecorder()
+		start := time.Now()
+		handler.ServeHTTP(rec, req)
+		elapsed := time.Since(start)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/sessions/sess_get_parallel status = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+		}
+		if got := store.maxInFlight.Load(); got < 2 {
+			t.Errorf("maxInFlight = %d, want >= 2", got)
+		}
+		if elapsed >= getDelay+segDelay-15*time.Millisecond {
+			t.Errorf("elapsed = %v, want well below serial sum %v", elapsed, getDelay+segDelay)
+		}
+		var detail SessionDetail
+		if err := json.NewDecoder(rec.Body).Decode(&detail); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+		if len(detail.Segments) != 1 || detail.Segments[0].Speaker != "Alice" {
+			t.Errorf("unexpected segments: %+v", detail.Segments)
+		}
+	})
+
+	t.Run("forbidden_cancels_segments", func(t *testing.T) {
+		ctx := t.Context()
+		store := newDelayedStore(10*time.Millisecond, 0, 250*time.Millisecond)
+		_ = store.MemoryStore.SaveSession(ctx, &Session{
+			ID:       "sess_get_forbidden",
+			OwnerUID: "other-owner",
+			Status:   StatusCompleted,
+		})
+
+		server := NewServer(store, &NoopAudioStore{}, nil, nil, nil, nil, web.DefaultWebConfig)
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /api/sessions/{id}", server.handleGetSession)
+
+		req := httptest.NewRequest(http.MethodGet, "/api/sessions/sess_get_forbidden", nil)
+		req = req.WithContext(ContextWithCaller(req.Context(), "intruder-uid", "intruder@example.com", "member"))
+		rec := httptest.NewRecorder()
+
+		start := time.Now()
+		mux.ServeHTTP(rec, req)
+		elapsed := time.Since(start)
+
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want %d", rec.Code, http.StatusForbidden)
+		}
+		if !store.segmentsCanceled.Load() {
+			t.Errorf("expected GetSegments to be canceled on forbidden session")
+		}
+		if elapsed >= 150*time.Millisecond {
+			t.Errorf("elapsed = %v, expected fast cancellation", elapsed)
+		}
+	})
+}
+
+func TestFirestoreGetSessionDetail_ConcurrencyAndErrorPrecedence(t *testing.T) {
+	t.Run("parallel_success_and_speaker_labels", func(t *testing.T) {
+		const (
+			sessionDelay  = 50 * time.Millisecond
+			segmentsDelay = 60 * time.Millisecond
+		)
+
+		var inFlight, maxInFlight atomic.Int32
+		userSpeaker := 0
+		start := time.Now()
+		detail, err := loadSessionDetail(
+			t.Context(),
+			"sess_detail_ok",
+			func(ctx context.Context, id string) (*Session, error) {
+				recordMaxAtomic(&maxInFlight, inFlight.Add(1))
+				defer inFlight.Add(-1)
+				if err := sleepWithContext(ctx, sessionDelay); err != nil {
+					return nil, err
+				}
+				return &Session{
+					ID:            id,
+					Title:         "Detail OK",
+					SpeakerLabels: map[string]string{"0": "Host"},
+					UserSpeakerID: &userSpeaker,
+				}, nil
+			},
+			func(ctx context.Context, _ string) ([]Segment, error) {
+				recordMaxAtomic(&maxInFlight, inFlight.Add(1))
+				defer inFlight.Add(-1)
+				if err := sleepWithContext(ctx, segmentsDelay); err != nil {
+					return nil, err
+				}
+				return []Segment{
+					{Speaker: "Speaker 1", SpeakerID: 0, Text: "Welcome", Start: 0, End: 1.0},
+				}, nil
+			},
+		)
+		elapsed := time.Since(start)
+
+		if err != nil {
+			t.Fatalf("loadSessionDetail error = %v", err)
+		}
+		if maxInFlight.Load() < 2 {
+			t.Errorf("maxInFlight = %d, want >= 2", maxInFlight.Load())
+		}
+		if elapsed >= sessionDelay+segmentsDelay-15*time.Millisecond {
+			t.Errorf("elapsed = %v, want well below serial sum %v", elapsed, sessionDelay+segmentsDelay)
+		}
+		if len(detail.Segments) != 1 || detail.Segments[0].Speaker != "Host" || !detail.Segments[0].IsUser {
+			t.Errorf("unexpected segments: %+v", detail.Segments)
+		}
+	})
+
+	t.Run("session_error_precedes_segments_error_and_cancels", func(t *testing.T) {
+		wantSessionErr := errors.New("session not found")
+		segmentsErr := errors.New("segments failure")
+		var segmentsCanceled atomic.Bool
+
+		_, err := loadSessionDetail(
+			t.Context(),
+			"sess_missing",
+			func(ctx context.Context, _ string) (*Session, error) {
+				if err := sleepWithContext(ctx, 10*time.Millisecond); err != nil {
+					return nil, err
+				}
+				return nil, wantSessionErr
+			},
+			func(ctx context.Context, _ string) ([]Segment, error) {
+				if err := sleepWithContext(ctx, 200*time.Millisecond); err != nil {
+					if errors.Is(err, context.Canceled) {
+						segmentsCanceled.Store(true)
+					}
+					return nil, segmentsErr
+				}
+				return nil, segmentsErr
+			},
+		)
+
+		if !errors.Is(err, wantSessionErr) {
+			t.Errorf("err = %v, want %v", err, wantSessionErr)
+		}
+		if !segmentsCanceled.Load() {
+			t.Errorf("expected segments goroutine context to be canceled")
+		}
+	})
+
+	t.Run("segments_error_returned_when_session_canceled", func(t *testing.T) {
+		wantSegmentsErr := errors.New("segments query failed")
+
+		_, err := loadSessionDetail(
+			t.Context(),
+			"sess_seg_err",
+			func(ctx context.Context, id string) (*Session, error) {
+				if err := sleepWithContext(ctx, 200*time.Millisecond); err != nil {
+					return nil, fmt.Errorf("failed to get session %s: %w", id, err)
+				}
+				return &Session{ID: id}, nil
+			},
+			func(_ context.Context, _ string) ([]Segment, error) {
+				return nil, wantSegmentsErr
+			},
+		)
+
+		if !errors.Is(err, wantSegmentsErr) {
+			t.Errorf("err = %v, want %v", err, wantSegmentsErr)
+		}
+	})
+}
+
+func newFakeGCSStore(t testing.TB, handler http.HandlerFunc) (*GCSStore, *httptest.Server) {
+	t.Helper()
+	ts := httptest.NewServer(handler)
+	client, err := storage.NewClient(
+		context.Background(),
+		option.WithHTTPClient(ts.Client()),
+		option.WithEndpoint(ts.URL),
+		option.WithoutAuthentication(),
+	)
+	if err != nil {
+		ts.Close()
+		t.Fatalf("storage.NewClient failed: %v", err)
+	}
+	return &GCSStore{client: client, bucket: "test-bucket"}, ts
+}
+
+func TestGCSStoreDownloadWAV_SingleRequest(t *testing.T) {
+	wavPayload := buildPCM16WAV(make([]byte, 640), 16000, 1)
+
+	t.Run("single_request_returns_size_and_body", func(t *testing.T) {
+		var reqCount atomic.Int32
+		gcs, ts := newFakeGCSStore(t, func(w http.ResponseWriter, r *http.Request) {
+			reqCount.Add(1)
+			w.Header().Set("Content-Type", "audio/wav")
+			w.Header().Set("Content-Length", strconv.Itoa(len(wavPayload)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(wavPayload)
+		})
+		defer ts.Close()
+		defer func() { _ = gcs.Close() }()
+
+		reader, size, err := gcs.DownloadWAV(t.Context(), "sess_wav_1")
+		if err != nil {
+			t.Fatalf("DownloadWAV error = %v", err)
+		}
+		data, readErr := io.ReadAll(reader)
+		_ = reader.Close()
+		if readErr != nil {
+			t.Fatalf("ReadAll error = %v", readErr)
+		}
+
+		if got := reqCount.Load(); got != 1 {
+			t.Errorf("HTTP request count = %d, want 1 (no extra obj.Attrs lookup)", got)
+		}
+		if size != int64(len(wavPayload)) {
+			t.Errorf("size = %d, want %d", size, len(wavPayload))
+		}
+		if !bytes.Equal(data, wavPayload) {
+			t.Errorf("downloaded payload length = %d, want %d", len(data), len(wavPayload))
+		}
+	})
+
+	t.Run("not_found_wraps_err_object_not_exist", func(t *testing.T) {
+		var reqCount atomic.Int32
+		gcs, ts := newFakeGCSStore(t, func(w http.ResponseWriter, r *http.Request) {
+			reqCount.Add(1)
+			http.Error(w, "No such object", http.StatusNotFound)
+		})
+		defer ts.Close()
+		defer func() { _ = gcs.Close() }()
+
+		_, _, err := gcs.DownloadWAV(t.Context(), "sess_missing_wav")
+		if err == nil {
+			t.Fatalf("DownloadWAV expected error, got nil")
+		}
+		if got := reqCount.Load(); got != 1 {
+			t.Errorf("HTTP request count = %d, want 1", got)
+		}
+		if !errors.Is(err, storage.ErrObjectNotExist) {
+			t.Errorf("err = %v, want errors.Is(_, storage.ErrObjectNotExist)", err)
+		}
+		if !strings.Contains(err.Error(), "audio object not found") {
+			t.Errorf("err = %q, want substring %q", err.Error(), "audio object not found")
+		}
+	})
+}
+
+func BenchmarkGetSessionDetail(b *testing.B) {
+	const rtt = 25 * time.Millisecond
+	ctx := context.Background()
+	store := newDelayedStore(rtt, 0, rtt)
+	_ = store.MemoryStore.SaveSession(ctx, &Session{
+		ID:            "bench_detail",
+		OwnerUID:      "dev-user-uid",
+		Status:        StatusCompleted,
+		SpeakerLabels: map[string]string{"0": "Alice"},
+	})
+	_ = store.MemoryStore.SaveSegments(ctx, "bench_detail", []Segment{
+		{Speaker: "Speaker 1", SpeakerID: 0, Text: "Hello", Start: 0, End: 1.0},
+	})
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := store.GetSessionDetail(ctx, "bench_detail"); err != nil {
+			b.Fatalf("GetSessionDetail failed: %v", err)
+		}
+	}
+	b.StopTimer()
+	totalRPCs := store.getSessionCalls.Load() + store.getSegmentsCalls.Load()
+	b.ReportMetric(float64(totalRPCs)/float64(b.N), "rpcs/op")
+}
+
+func BenchmarkUpdateSpeakers(b *testing.B) {
+	const rtt = 25 * time.Millisecond
+	ctx := context.Background()
+	store := newDelayedStore(rtt, rtt, rtt)
+	_ = store.MemoryStore.SaveSession(ctx, &Session{
+		ID:       "bench_speakers",
+		OwnerUID: "dev-user-uid",
+		Status:   StatusCompleted,
+	})
+	_ = store.MemoryStore.SaveSegments(ctx, "bench_speakers", []Segment{
+		{Speaker: "Speaker 1", SpeakerID: 0, Text: "Hello", Start: 0, End: 1.0},
+	})
+
+	auth, err := NewAuthenticator(ctx, "test-proj", store, true)
+	if err != nil {
+		b.Fatalf("NewAuthenticator failed: %v", err)
+	}
+	server := NewServer(store, &NoopAudioStore{}, nil, nil, auth, nil, web.DefaultWebConfig)
+	handler := server.Routes()
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		req := httptest.NewRequest(http.MethodPatch, "/api/sessions/bench_speakers/speakers", strings.NewReader(`{"speaker_labels":{"0":"Alice"}}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			b.Fatalf("PATCH /speakers status = %d, want 200", rec.Code)
+		}
+	}
+	b.StopTimer()
+	totalRPCs := store.getSessionCalls.Load() + store.saveSessionCalls.Load() + store.getSegmentsCalls.Load()
+	b.ReportMetric(float64(store.getSessionCalls.Load())/float64(b.N), "get_session/op")
+	b.ReportMetric(float64(totalRPCs)/float64(b.N), "rpcs/op")
+}
+
+func BenchmarkDownloadWAV(b *testing.B) {
+	const rtt = 25 * time.Millisecond
+	wavPayload := buildPCM16WAV(make([]byte, 640), 16000, 1)
+	var reqCount atomic.Int32
+
+	gcs, ts := newFakeGCSStore(b, func(w http.ResponseWriter, r *http.Request) {
+		reqCount.Add(1)
+		time.Sleep(rtt)
+		w.Header().Set("Content-Type", "audio/wav")
+		w.Header().Set("Content-Length", strconv.Itoa(len(wavPayload)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(wavPayload)
+	})
+	defer ts.Close()
+	defer func() { _ = gcs.Close() }()
+
+	ctx := context.Background()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		reader, _, err := gcs.DownloadWAV(ctx, "bench_wav")
+		if err != nil {
+			b.Fatalf("DownloadWAV failed: %v", err)
+		}
+		_, _ = io.Copy(io.Discard, reader)
+		_ = reader.Close()
+	}
+	b.StopTimer()
+	b.ReportMetric(float64(reqCount.Load())/float64(b.N), "http_reqs/op")
+}
+
 func TestLiveProxyWaitAndRecoverAbortsWhenSupersededByReconnect(t *testing.T) {
 	ctx := t.Context()
 	store := NewMemoryStore()
@@ -1675,6 +2295,3 @@ func TestLiveProxyWaitAndRecoverAbortsWhenSupersededByReconnect(t *testing.T) {
 		t.Errorf("expected gen2 (%d) to be eligible for orphan recovery once unregistered", gen2)
 	}
 }
-
-
-
