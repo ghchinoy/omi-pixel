@@ -1620,4 +1620,61 @@ func TestWebSPALiveRegionMarkup(t *testing.T) {
 	}
 }
 
+func TestLiveProxyWaitAndRecoverAbortsWhenSupersededByReconnect(t *testing.T) {
+	ctx := t.Context()
+	store := NewMemoryStore()
+	audioStore := &NoopAudioStore{}
+	lp := NewLiveProxy(nil, "test-proj", "us", "gemini-transcribe-live-1")
+	lp.SetPersistence(store, audioStore)
+	lp.orphanGracePeriod = 80 * time.Millisecond
+
+	sessionID := "sess_reconnect_guard"
+	if err := store.SaveSession(ctx, &Session{
+		ID:        sessionID,
+		OwnerUID:  "uid-owner",
+		Status:    StatusRecording,
+		StartedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("SaveSession failed: %v", err)
+	}
+
+	// Connection 1 registers and then disconnects (e.g. proactive 9-min rotation or network drop).
+	gen1 := lp.registerLiveSession(sessionID)
+	lp.unregisterLiveSession(sessionID)
+
+	// Connection 2 reconnects shortly after while Connection 1 is inside its orphan grace window.
+	done := make(chan struct{})
+	callerCtx := ContextWithCaller(ctx, "uid-owner", "owner@example.com", "member")
+	go func() {
+		defer close(done)
+		lp.waitAndRecoverOrphanedSessionGen(callerCtx, sessionID, gen1, make([]byte, 32000))
+	}()
+
+	time.Sleep(15 * time.Millisecond)
+	gen2 := lp.registerLiveSession(sessionID)
+	if gen2 <= gen1 {
+		t.Fatalf("expected gen2 > gen1, got gen1=%d gen2=%d", gen1, gen2)
+	}
+	<-done
+
+	// Session must remain StatusRecording (NOT overwritten to StatusFailed by Connection 1).
+	sess, err := store.GetSession(ctx, sessionID)
+	if err != nil {
+		t.Fatalf("GetSession failed: %v", err)
+	}
+	if sess.Status != StatusRecording {
+		t.Errorf("session status = %q, want %q (stale orphan recovery should abort on reconnect)", sess.Status, StatusRecording)
+	}
+
+	// Even after Connection 2 later disconnects, Connection 1's superseded generation must still report superseded.
+	lp.unregisterLiveSession(sessionID)
+	if !lp.isSessionActiveOrSuperseded(sessionID, gen1) {
+		t.Errorf("expected gen1 (%d) to remain superseded after gen2 (%d)", gen1, gen2)
+	}
+	if lp.isSessionActiveOrSuperseded(sessionID, gen2) {
+		t.Errorf("expected gen2 (%d) to be eligible for orphan recovery once unregistered", gen2)
+	}
+}
+
+
 

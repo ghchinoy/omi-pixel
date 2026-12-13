@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:intl/intl.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:web_socket_channel/web_socket_channel.dart';
 
 import 'package:omi_pixel/models/device.dart';
 import 'package:omi_pixel/models/segment.dart';
@@ -1386,4 +1387,265 @@ void main() {
       await tester.pump(const Duration(seconds: 4));
     });
   });
+
+  group('GeminiLiveService Auto-Reconnect, Rotation, Keepalive & LiveScreen Status Tests', () {
+    test('GeminiLiveService auto-reconnects after unexpected close, rotates proactively, and sends silence keepalive', () async {
+      final channels = <_FakeLiveWebSocketChannel>[];
+      final states = <LiveTranscriptionState>[];
+      final transcripts = <LiveTranscriptEvent>[];
+
+      final live = GeminiLiveService(
+        channelFactory: (uri, headers) {
+          final ch = _FakeLiveWebSocketChannel();
+          channels.add(ch);
+          return ch;
+        },
+        tokenProvider: ({bool forceRefresh = false}) async => 'fake-token',
+        reconnectDelays: const [
+          Duration(milliseconds: 20),
+          Duration(milliseconds: 20),
+          Duration(milliseconds: 20),
+          Duration(milliseconds: 20),
+        ],
+        sessionRotationInterval: const Duration(milliseconds: 120),
+        keepaliveInterval: const Duration(milliseconds: 45),
+      );
+      addTearDown(live.disconnect);
+
+      final stateSub = live.stateStream.listen(states.add);
+      final txSub = live.transcriptStream.listen(transcripts.add);
+      addTearDown(stateSub.cancel);
+      addTearDown(txSub.cancel);
+
+      final ok = await live.connect(
+        cloudRunUrl: 'https://omi.example.com',
+        sessionId: 'sess_live_reconnect',
+      );
+      expect(ok, isTrue);
+      expect(channels, hasLength(1));
+
+      // Acknowledge ready on socket #1
+      channels[0].serverSend(jsonEncode({'type': 'ready', 'sessionId': 'v1'}));
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      expect(live.state, LiveTranscriptionState.connected);
+      expect(live.isConnected, isTrue);
+
+      // Wait for silence keepalive (>45ms idle)
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+      expect(channels[0].sentMessages, isNotEmpty);
+      final keepalivePayload = jsonDecode(channels[0].sentMessages.first as String) as Map<String, dynamic>;
+      expect(keepalivePayload['mimeType'], 'audio/pcm;rate=16000');
+      expect((keepalivePayload['audio'] as String).isNotEmpty, isTrue);
+
+      // Simulate unexpected server drop on socket #1 -> transitions to reconnecting & opens socket #2
+      await channels[0].serverClose(code: 1006, reason: 'upstream closed');
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      expect(live.state, LiveTranscriptionState.reconnecting);
+
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(channels, hasLength(2));
+
+      // Acknowledge ready on socket #2 and verify transcript flows after reconnect
+      channels[1].serverSend(jsonEncode({'type': 'ready', 'sessionId': 'v2'}));
+      channels[1].serverSend(jsonEncode({
+        'type': 'transcript',
+        'text': 'Recovered after drop',
+        'isFinal': true,
+        'timestamp': 1.2,
+      }));
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      expect(live.state, LiveTranscriptionState.connected);
+      expect(transcripts.map((e) => e.text), contains('Recovered after drop'));
+
+      // Wait for proactive rotation timer (120ms) -> cleanly opens socket #3
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      expect(channels.length, greaterThanOrEqualTo(3));
+
+      await live.disconnect();
+      expect(live.state, LiveTranscriptionState.disabled);
+      expect(live.isConnected, isFalse);
+    });
+
+    test('GeminiLiveService transitions to paused after 3 failed reconnect attempts and recovers when server returns', () async {
+      int attempts = 0;
+      _FakeLiveWebSocketChannel? latestChannel;
+      final states = <LiveTranscriptionState>[];
+
+      final live = GeminiLiveService(
+        channelFactory: (uri, headers) {
+          attempts++;
+          if (attempts <= 4) {
+            // Initial connect + first 3 retries fail
+            return _FakeLiveWebSocketChannel(failReady: true);
+          }
+          latestChannel = _FakeLiveWebSocketChannel();
+          return latestChannel!;
+        },
+        tokenProvider: ({bool forceRefresh = false}) async => 'fake-token',
+        reconnectDelays: const [
+          Duration(milliseconds: 15),
+          Duration(milliseconds: 15),
+          Duration(milliseconds: 15),
+          Duration(milliseconds: 15),
+        ],
+        sessionRotationInterval: const Duration(minutes: 9),
+        keepaliveInterval: const Duration(seconds: 20),
+      );
+      addTearDown(live.disconnect);
+
+      final sub = live.stateStream.listen(states.add);
+      addTearDown(sub.cancel);
+
+      final ok = await live.connect(
+        cloudRunUrl: 'https://omi.example.com',
+        sessionId: 'sess_live_pause',
+      );
+      expect(ok, isFalse);
+
+      // Wait for retries to hit paused and then succeed on attempt #5
+      await Future<void>.delayed(const Duration(milliseconds: 140));
+      expect(states, contains(LiveTranscriptionState.reconnecting));
+      expect(states, contains(LiveTranscriptionState.paused));
+      expect(latestChannel, isNotNull);
+
+      latestChannel!.serverSend(jsonEncode({'type': 'ready', 'sessionId': 'v-recovered'}));
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      expect(live.state, LiveTranscriptionState.connected);
+    });
+
+    testWidgets('LiveScreen displays reassuring reconnect/paused banner and hides it upon reconnect', (WidgetTester tester) async {
+      final sm = SessionManager.instance;
+      final t0 = DateTime.utc(2026, 12, 13, 4, 0, 0);
+      sm.setRecordingStateForTesting(true, elapsedSeconds: 30);
+      sm.resetAudioHealthForTesting(now: t0);
+      sm.setLiveTranscriptionStateForTesting(LiveTranscriptionState.connected);
+      addTearDown(() {
+        sm.setRecordingStateForTesting(false);
+        sm.resetAudioHealthForTesting();
+        sm.setLiveTranscriptionStateForTesting(LiveTranscriptionState.disabled);
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: LustrousTheme.light(),
+          home: const LiveScreen(),
+        ),
+      );
+      await tester.pump();
+
+      expect(find.text('Gemini Transcribe Live 1'), findsOneWidget);
+      expect(find.textContaining('audio is still recording safely'), findsNothing);
+
+      // Live preview drops & begins reconnecting
+      sm.setLiveTranscriptionStateForTesting(LiveTranscriptionState.reconnecting);
+      await tester.pump();
+      expect(find.text('Live preview reconnecting…'), findsOneWidget);
+      expect(
+        find.text('Live transcription reconnecting — audio is still recording safely and will be fully transcribed on Finish.'),
+        findsOneWidget,
+      );
+
+      // Live preview enters paused state
+      sm.setLiveTranscriptionStateForTesting(LiveTranscriptionState.paused);
+      await tester.pump();
+      expect(find.text('Live preview paused'), findsOneWidget);
+      expect(
+        find.text('Live transcription paused — audio is still recording safely and will be fully transcribed on Finish.'),
+        findsOneWidget,
+      );
+
+      // Live preview reconnects -> banner disappears cleanly
+      sm.setLiveTranscriptionStateForTesting(LiveTranscriptionState.connected);
+      await tester.pump();
+      expect(find.text('Gemini Transcribe Live 1'), findsOneWidget);
+      expect(find.textContaining('audio is still recording safely'), findsNothing);
+    });
+  });
+}
+
+class _FakeLiveWebSocketSink implements WebSocketSink {
+  final List<dynamic> sentMessages;
+  final VoidCallback onClose;
+  final Completer<void> _done = Completer<void>();
+
+  _FakeLiveWebSocketSink(this.sentMessages, this.onClose);
+
+  @override
+  void add(dynamic data) {
+    sentMessages.add(data);
+  }
+
+  @override
+  void addError(Object error, [StackTrace? stackTrace]) {}
+
+  @override
+  Future addStream(Stream stream) async {
+    await for (final item in stream) {
+      add(item);
+    }
+  }
+
+  @override
+  Future close([int? closeCode, String? closeReason]) async {
+    onClose();
+    if (!_done.isCompleted) {
+      _done.complete();
+    }
+  }
+
+  @override
+  Future get done => _done.future;
+}
+
+class _FakeLiveWebSocketChannel implements WebSocketChannel {
+  final StreamController<dynamic> _incoming = StreamController<dynamic>.broadcast();
+  final List<dynamic> sentMessages = [];
+  late final _FakeLiveWebSocketSink _sink;
+  final bool failReady;
+  int? _closeCode;
+  String? _closeReason;
+
+  _FakeLiveWebSocketChannel({this.failReady = false}) {
+    _sink = _FakeLiveWebSocketSink(sentMessages, () {
+      if (!_incoming.isClosed) {
+        _incoming.close();
+      }
+    });
+  }
+
+  void serverSend(dynamic data) {
+    if (!_incoming.isClosed) {
+      _incoming.add(data);
+    }
+  }
+
+  Future<void> serverClose({int? code, String? reason}) async {
+    _closeCode = code;
+    _closeReason = reason;
+    if (!_incoming.isClosed) {
+      await _incoming.close();
+    }
+  }
+
+  @override
+  Stream<dynamic> get stream => _incoming.stream;
+
+  @override
+  WebSocketSink get sink => _sink;
+
+  @override
+  Future<void> get ready =>
+      failReady ? Future<void>.error(Exception('connect refused')) : Future<void>.value();
+
+  @override
+  int? get closeCode => _closeCode;
+
+  @override
+  String? get closeReason => _closeReason;
+
+  @override
+  String? get protocol => null;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

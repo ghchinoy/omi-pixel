@@ -105,6 +105,11 @@ class SessionManager with WidgetsBindingObserver {
   final _audioHealthController = StreamController<RecordingAudioHealth>.broadcast();
   Stream<RecordingAudioHealth> get audioHealthStream => _audioHealthController.stream;
 
+  final _liveTranscriptionStateController =
+      StreamController<LiveTranscriptionState>.broadcast();
+  Stream<LiveTranscriptionState> get liveTranscriptionStateStream =>
+      _liveTranscriptionStateController.stream;
+
   final _pendingUploadsController = StreamController<List<PendingAudioUpload>>.broadcast();
   Stream<List<PendingAudioUpload>> get pendingUploadsStream => _pendingUploadsController.stream;
 
@@ -160,6 +165,15 @@ class SessionManager with WidgetsBindingObserver {
   RecordingAudioHealth _currentAudioHealth = const RecordingAudioHealth();
   RecordingAudioHealth get currentAudioHealth => _currentAudioHealth;
 
+  LiveTranscriptionState _currentLiveTranscriptionState = LiveTranscriptionState.disabled;
+  LiveTranscriptionState get currentLiveTranscriptionState => _currentLiveTranscriptionState;
+
+  @visibleForTesting
+  void setLiveTranscriptionStateForTesting(LiveTranscriptionState state) {
+    _currentLiveTranscriptionState = state;
+    _liveTranscriptionStateController.add(state);
+  }
+
   String? _lastForegroundServiceError;
   String? get lastForegroundServiceError => _lastForegroundServiceError;
 
@@ -172,6 +186,7 @@ class SessionManager with WidgetsBindingObserver {
 
   StreamSubscription? _audioStreamSub;
   StreamSubscription? _geminiTranscriptSub;
+  StreamSubscription<LiveTranscriptionState>? _geminiStateSub;
   StreamSubscription<OmiDeviceInfo?>? _bleDeviceSub;
 
   List<Session> _cachedSessions = [];
@@ -545,33 +560,50 @@ class SessionManager with WidgetsBindingObserver {
     // 1. Notify Cloud Run of session start (non-blocking)
     unawaited(ApiClient.instance.createSession(_activeSession!));
 
-    // 2. Start Gemini 3.5 Live Streaming via Cloud Run proxy if configured
+    // 2. Start Gemini Transcribe Live 1 Streaming via Cloud Run proxy if configured
+    await _geminiTranscriptSub?.cancel();
+    _geminiTranscriptSub = null;
+    await _geminiStateSub?.cancel();
+    _geminiStateSub = null;
+
     final cloudRunUrl = SettingsService.instance.cloudRunUrl;
     if (cloudRunUrl.isNotEmpty) {
-      final connected = await _geminiLive.connect(
+      _geminiStateSub = _geminiLive.stateStream.listen((state) {
+        _currentLiveTranscriptionState = state;
+        _liveTranscriptionStateController.add(state);
+        DiagnosticLogService.instance.info(
+          'SessionManager',
+          'Live transcription state -> ${state.name} (${_audioDiagnosticsSummary()})',
+        );
+      });
+
+      // Attach transcript listener unconditionally so reconnects stream captions immediately.
+      _geminiTranscriptSub = _geminiLive.transcriptStream.listen((event) {
+        if (event.isTurnComplete) {
+          if (_liveTranscriptBuffer.isNotEmpty) {
+            _liveTranscriptBuffer.write(' ');
+          }
+          _liveTranscriptBuffer.write(event.text);
+          _transcriptStreamController.add(_liveTranscriptBuffer.toString());
+        } else {
+          // Emit accumulated text plus interim preview
+          final preview = _liveTranscriptBuffer.isEmpty
+              ? event.text
+              : '${_liveTranscriptBuffer.toString()} ${event.text}';
+          _transcriptStreamController.add(preview);
+        }
+      });
+
+      await _geminiLive.connect(
         cloudRunUrl: cloudRunUrl,
         sessionId: sessionId,
         language: SettingsService.instance.preferredLanguage,
         mode: SettingsService.instance.liveTranscriptionMode,
+        autoReconnect: true,
       );
-
-      if (connected) {
-        _geminiTranscriptSub = _geminiLive.transcriptStream.listen((event) {
-          if (event.isTurnComplete) {
-            if (_liveTranscriptBuffer.isNotEmpty) {
-              _liveTranscriptBuffer.write(' ');
-            }
-            _liveTranscriptBuffer.write(event.text);
-            _transcriptStreamController.add(_liveTranscriptBuffer.toString());
-          } else {
-            // Emit accumulated text plus interim preview
-            final preview = _liveTranscriptBuffer.isEmpty
-                ? event.text
-                : '${_liveTranscriptBuffer.toString()} ${event.text}';
-            _transcriptStreamController.add(preview);
-          }
-        });
-      }
+    } else {
+      _currentLiveTranscriptionState = LiveTranscriptionState.disabled;
+      _liveTranscriptionStateController.add(LiveTranscriptionState.disabled);
     }
 
     // 3. Start Foreground notification service so Android keeps BLE/WS alive in background
@@ -804,7 +836,11 @@ class SessionManager with WidgetsBindingObserver {
     _audioStreamSub = null;
     await _geminiTranscriptSub?.cancel();
     _geminiTranscriptSub = null;
+    await _geminiStateSub?.cancel();
+    _geminiStateSub = null;
     await _geminiLive.disconnect();
+    _currentLiveTranscriptionState = LiveTranscriptionState.disabled;
+    _liveTranscriptionStateController.add(LiveTranscriptionState.disabled);
 
     if (_activeSession == null) {
       await _stopForegroundServiceIfIdle();
