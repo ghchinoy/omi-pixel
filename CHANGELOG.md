@@ -8,6 +8,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-13
+
+### Added
+- **Live Transcription Auto-Reconnect, Session Rotation & VAD Keepalive**: Added `LiveTranscriptionState` (`disabled`, `connecting`, `connected`, `reconnecting`, `paused`) to `GeminiLiveService` and `SessionManager` with exponential-backoff WebSocket auto-reconnect (`1s → 30s`), proactive 9-minute session rotation before Vertex AI's ~10-minute Live ceiling, 20-second zero-PCM silence keepalive frames during Omi VAD quiet stretches, a reassuring `LiveScreen` reconnect/pause banner, and per-session connection generation guards + isolated upload/Firestore timeouts in `LiveProxy` orphan recovery `[omi_pixel-2ly]`.
+- **Calm `Listening (quiet)` Omi VAD Idle Pill**: Distinguished normal BLE-connected Omi CV1 hardware VAD silence suppression (`RecordingAudioHealth.quiet`) from real connection faults (`stalled`), rendering a calm neutral **`Listening (quiet)`** pill on `LiveScreen` with zero false-alarm orange `SnackBar` toasts or sticky warning banners and auto-clearing transient warnings on recovery `[omi-pixel-739, omi_pixel-716]`.
+- **Per-User Ownership & Read-Only Transcript Sharing ACLs**: Added `owner_uid`, `owner_email`, and `shared_with` to `Session`, split read (`canReadSession`) vs write (`canModifySession`) enforcement across all HTTP handlers and `LiveProxy` WebSocket/orphan recovery, added `PATCH /api/sessions/{id}/sharing` with email/UID validation, preserved admin visibility for legacy docs, and added idempotent `infra/backfill-owner.sh` (#2).
+- **Web Review SPA `@ghchinoy/lustrous-lit@0.3.0` & Accessibility Polish**: Upgraded to `@ghchinoy/lustrous-lit@0.3.0` (`user-bubble` turns, shimmer, compact badges, `<lustrous-live-region>`, `<lustrous-togglable-button>`), centralized per-route `document.title`, `navigationToken` stale-response guards, heading focus, non-destructive silent polling, speaker roster button labels + Shadow DOM focus preservation, and unified document + modal-scoped `<lustrous-live-region>` status announcements (#3, #4, #6).
+
+### Security
+- **Fail-Closed Auth, Verified Email & Revocation Checks**: Hardened `initStoreAndAuth`, `Server.Routes()`, and `MemoryStore` to fail closed instead of silently disabling auth or allowing all users on initialization errors (#8), upgraded token validation to `VerifyIDTokenAndCheckRevoked` requiring `email_verified == true` and non-empty `email` with client-safe sentinel errors (#9), and bumped `service/go.mod` to Go `1.26.12` + `golang.org/x/net v0.64.0` to clear `govulncheck` CVEs.
+
+### Performance
+- **Flutter Recording CPU & Disk I/O**: Throttled steady-state `audioHealthStream` emissions from 50 Hz to 2 Hz and scoped `LiveScreen` builders (#1); replaced 50 Hz synchronous `writeFromSync`/`flushSync` disk writes in `RecordingFileStore` with a 16 KB `BytesBuilder` + serialized async drain loop and periodic durability flushes (#5).
+- **Go Backend Latency & List Payload**: Parallelized title + summary synthesis LLM calls and coalesced pre-GCS `SaveSession` (#7); parallelized `GetSession`+`GetSegments` and `SaveSession`+`GetSegments` in `handleGetSession`, `handleUpdateSpeakers`, and `GetSessionDetail`, and dropped the redundant `obj.Attrs()` RTT in `GCSStore.DownloadWAV` (#11); omitted `smart_transcript` from `GET /api/sessions` via computed `has_smart_transcript` (>90% list payload reduction + compact Flutter `SharedPreferences` cache) (#12).
+- **Web SPA Search Responsiveness**: Cached `findDuplicatePairs` results per fetch/poll and hoisted `Date.parse` + dismissed-ID `Set` into an O(N) pre-pass, eliminating O(N²) duplicate scans on every search keystroke, backed by a new `node:vm` SPA regression test suite (#10).
+
 ## [0.5.0] - 2026-12-12
 
 ### Added
