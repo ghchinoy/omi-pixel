@@ -49,9 +49,15 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
         if (s.id == _session.id) {
           final hadNoAudio = !_session.hasAudio && _session.audioUrl.isEmpty;
           final hadNoSmart = _session.smartTranscript.trim().isEmpty;
+          final merged = (s.smartTranscript.trim().isEmpty && !hadNoSmart)
+              ? s.copyWith(
+                  smartTranscript: _session.smartTranscript,
+                  hasSmartTranscript: true,
+                )
+              : s;
           setState(() {
-            _session = s;
-            if (hadNoSmart && s.smartTranscript.trim().isNotEmpty) {
+            _session = merged;
+            if (hadNoSmart && merged.smartTranscript.trim().isNotEmpty) {
               _transcriptView = 'smart';
             }
           });

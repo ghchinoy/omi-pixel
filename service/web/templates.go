@@ -843,7 +843,7 @@ const spaTemplate = `<!doctype html>
           const durStr = s.duration_seconds > 0 ? Math.round(s.duration_seconds) + "s" : "";
           const tone = statusBadgeTone(s.status);
 
-          const isSmart = s.transcription_mode === "smart" || Boolean(s.smart_transcript);
+          const isSmart = s.transcription_mode === "smart" || Boolean(s.has_smart_transcript) || Boolean(s.smart_transcript);
           cardsHtml +=
             '<lustrous-pressable class="session-card" data-session-id="' + escapeHtml(s.id) + '" background="surface-bright" border border-radius="l" padding="l" shadow="1">' +
             '<lustrous-flex direction="column" gap="s">' +

@@ -1282,4 +1282,154 @@ void main() {
       expect(find.textContaining('(51 pkts)'), findsOneWidget);
     });
   });
+
+  group('Smart Transcript List Omission & Detail Preservation Tests', () {
+    test('Session parses has_smart_transcript when smart_transcript is omitted and keeps cache compact', () async {
+      SharedPreferences.setMockInitialValues({});
+
+      // 1. Modern smart session from lightweight GET /api/sessions
+      final modernListJson = {
+        'id': 'sess_modern_smart',
+        'device_id': 'omi_cv1',
+        'title': 'Modern Smart List Item',
+        'summary': 'Brief summary.',
+        'has_audio': true,
+        'status': 'completed',
+        'language': 'en',
+        'transcription_mode': 'smart',
+        'has_smart_transcript': true,
+        'duration_seconds': 120.0,
+        'started_at': '2026-12-12T10:00:00Z',
+        'created_at': '2026-12-12T10:00:00Z',
+      };
+      final modern = Session.fromJson(modernListJson);
+      expect(modern.hasSmartTranscript, isTrue);
+      expect(modern.smartTranscript, isEmpty);
+      expect(modern.isSmartMode, isTrue);
+
+      final modernOut = modern.toJson();
+      expect(modernOut['has_smart_transcript'], isTrue);
+      expect(modernOut.containsKey('smart_transcript'), isFalse);
+
+      // 2. Legacy smart session (empty transcription_mode, has_smart_transcript: true, no smart_transcript)
+      final legacyListJson = {
+        'id': 'sess_legacy_smart',
+        'device_id': 'omi_devkit',
+        'title': 'Legacy Smart List Item',
+        'summary': 'Legacy summary.',
+        'status': 'completed',
+        'language': 'en',
+        'transcription_mode': '',
+        'has_smart_transcript': true,
+        'duration_seconds': 60.0,
+        'started_at': '2026-12-12T09:00:00Z',
+        'created_at': '2026-12-12T09:00:00Z',
+      };
+      final legacy = Session.fromJson(legacyListJson);
+      expect(legacy.hasSmartTranscript, isTrue);
+      expect(legacy.smartTranscript, isEmpty);
+      expect(legacy.isSmartMode, isTrue);
+
+      final legacyRoundTrip = Session.fromJson(legacy.toJson());
+      expect(legacyRoundTrip.hasSmartTranscript, isTrue);
+      expect(legacyRoundTrip.isSmartMode, isTrue);
+      expect(legacyRoundTrip.smartTranscript, isEmpty);
+
+      // 3. Verbatim session with has_smart_transcript: false
+      final verbatim = Session.fromJson({
+        'id': 'sess_verbatim',
+        'device_id': 'omi_cv1',
+        'title': 'Verbatim Item',
+        'status': 'completed',
+        'transcription_mode': 'verbatim',
+        'has_smart_transcript': false,
+        'started_at': '2026-12-12T08:00:00Z',
+        'created_at': '2026-12-12T08:00:00Z',
+      });
+      expect(verbatim.hasSmartTranscript, isFalse);
+      expect(verbatim.isSmartMode, isFalse);
+
+      // 4. SharedPreferences cache serialization of 50 lightweight smart sessions stays compact (< 40 KB)
+      final fiftySmartSessions = List.generate(
+        50,
+        (i) => Session.fromJson({
+          'id': 'sess_cache_$i',
+          'device_id': 'omi_cv1',
+          'title': 'Weekly Sync #$i',
+          'summary': 'Discussed roadmap and deliverables.',
+          'has_audio': true,
+          'status': 'completed',
+          'language': 'en',
+          'transcription_mode': 'smart',
+          'has_smart_transcript': true,
+          'duration_seconds': 300.0,
+          'started_at': '2026-12-12T10:00:00Z',
+          'created_at': '2026-12-12T10:00:00Z',
+        }),
+      );
+      final prefs = await SharedPreferences.getInstance();
+      final encoded = jsonEncode(fiftySmartSessions.map((s) => s.toJson()).toList());
+      await prefs.setString('local_sessions_cache', encoded);
+
+      final stored = prefs.getString('local_sessions_cache')!;
+      expect(stored.length, lessThan(40 * 1024));
+      expect(stored.contains('"smart_transcript"'), isFalse);
+      expect(stored.contains('"has_smart_transcript":true'), isTrue);
+    });
+
+    testWidgets('SessionDetailScreen preserves loaded smartTranscript when lightweight list update arrives', (WidgetTester tester) async {
+      SharedPreferences.setMockInitialValues({});
+      await SettingsService.instance.init();
+
+      const fullSmartText = 'Final cleaned smart transcript prose that must remain visible.';
+      final initialSession = Session(
+        id: 'sess_detail_preserve',
+        deviceId: 'omi_cv1',
+        title: 'Smart Detail Session',
+        summary: 'Initial summary.',
+        status: SessionStatus.completed,
+        transcriptionMode: 'smart',
+        smartTranscript: fullSmartText,
+        hasSmartTranscript: true,
+        durationSeconds: 30.0,
+        startedAt: DateTime.now(),
+        createdAt: DateTime.now(),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: LustrousTheme.light(),
+          home: SessionDetailScreen(session: initialSession),
+        ),
+      );
+      await tester.pump();
+
+      expect(find.text('SMART'), findsOneWidget);
+      expect(find.text(fullSmartText), findsOneWidget);
+
+      // Simulate a lightweight list refresh arriving on SessionManager.instance.sessionsStream
+      // with updated title/summary but omitted smart_transcript (hasSmartTranscript: true).
+      final lightweightUpdate = Session(
+        id: 'sess_detail_preserve',
+        deviceId: 'omi_cv1',
+        title: 'Smart Detail Session (Refreshed)',
+        summary: 'Refreshed summary.',
+        status: SessionStatus.completed,
+        transcriptionMode: 'smart',
+        smartTranscript: '',
+        hasSmartTranscript: true,
+        durationSeconds: 30.0,
+        startedAt: initialSession.startedAt,
+        createdAt: initialSession.createdAt,
+      );
+      SessionManager.instance.updateCachedSession(lightweightUpdate);
+      await tester.pump();
+      await tester.pump();
+
+      // Title updates, SMART badge stays visible, and loaded smartTranscript prose is preserved
+      expect(find.text('Smart Detail Session (Refreshed)'), findsWidgets);
+      expect(find.text('SMART'), findsOneWidget);
+      expect(find.text(fullSmartText), findsOneWidget);
+    });
+  });
 }

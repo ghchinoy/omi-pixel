@@ -18,6 +18,7 @@ class Session {
   final String language;
   final String transcriptionMode;
   final String smartTranscript;
+  final bool hasSmartTranscript;
   final double durationSeconds;
   final DateTime startedAt;
   final DateTime? finishedAt;
@@ -35,6 +36,7 @@ class Session {
     this.language = 'en',
     this.transcriptionMode = 'verbatim',
     this.smartTranscript = '',
+    this.hasSmartTranscript = false,
     this.durationSeconds = 0.0,
     required this.startedAt,
     this.finishedAt,
@@ -43,7 +45,9 @@ class Session {
   });
 
   bool get isSmartMode =>
-      transcriptionMode.toLowerCase() == 'smart' || smartTranscript.trim().isNotEmpty;
+      transcriptionMode.toLowerCase() == 'smart' ||
+      hasSmartTranscript ||
+      smartTranscript.trim().isNotEmpty;
 
   factory Session.fromJson(Map<String, dynamic> json) {
     var rawSegments = json['segments'] as List<dynamic>? ?? [];
@@ -53,6 +57,9 @@ class Session {
 
     final audioUrl = json['audio_url'] as String? ?? '';
     final hasAudio = json['has_audio'] as bool? ?? (audioUrl.isNotEmpty);
+    final smartTranscript = json['smart_transcript'] as String? ?? '';
+    final hasSmartTranscript =
+        json['has_smart_transcript'] as bool? ?? smartTranscript.trim().isNotEmpty;
 
     return Session(
       id: json['id'] as String? ?? '',
@@ -64,7 +71,8 @@ class Session {
       status: _parseStatus(json['status'] as String?),
       language: json['language'] as String? ?? 'en',
       transcriptionMode: json['transcription_mode'] as String? ?? 'verbatim',
-      smartTranscript: json['smart_transcript'] as String? ?? '',
+      smartTranscript: smartTranscript,
+      hasSmartTranscript: hasSmartTranscript,
       durationSeconds: (json['duration_seconds'] as num?)?.toDouble() ?? 0.0,
       startedAt: _parseLocalDateTime(json['started_at'] as String?) ?? DateTime.now(),
       finishedAt: _parseLocalDateTime(json['finished_at'] as String?),
@@ -101,6 +109,7 @@ class Session {
     'status': status.name,
     'language': language,
     'transcription_mode': transcriptionMode,
+    'has_smart_transcript': hasSmartTranscript || smartTranscript.trim().isNotEmpty,
     if (smartTranscript.isNotEmpty) 'smart_transcript': smartTranscript,
     'duration_seconds': durationSeconds,
     'started_at': startedAt.toUtc().toIso8601String(),
@@ -117,6 +126,7 @@ class Session {
     SessionStatus? status,
     String? transcriptionMode,
     String? smartTranscript,
+    bool? hasSmartTranscript,
     double? durationSeconds,
     DateTime? finishedAt,
     List<Segment>? segments,
@@ -132,6 +142,7 @@ class Session {
       language: language,
       transcriptionMode: transcriptionMode ?? this.transcriptionMode,
       smartTranscript: smartTranscript ?? this.smartTranscript,
+      hasSmartTranscript: hasSmartTranscript ?? this.hasSmartTranscript,
       durationSeconds: durationSeconds ?? this.durationSeconds,
       startedAt: startedAt,
       finishedAt: finishedAt ?? this.finishedAt,
