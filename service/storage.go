@@ -81,17 +81,15 @@ func (g *GCSStore) DownloadWAV(ctx context.Context, sessionID string) (io.ReadCl
 	objectPath := fmt.Sprintf("sessions/%s/audio.wav", sessionID)
 	obj := g.client.Bucket(g.bucket).Object(objectPath)
 
-	attrs, err := obj.Attrs(ctx)
-	if err != nil {
-		return nil, 0, fmt.Errorf("audio object not found: %w", err)
-	}
-
 	reader, err := obj.NewReader(ctx)
 	if err != nil {
+		if errors.Is(err, storage.ErrObjectNotExist) {
+			return nil, 0, fmt.Errorf("audio object not found: %w", err)
+		}
 		return nil, 0, fmt.Errorf("failed creating reader for %s: %w", objectPath, err)
 	}
 
-	return reader, attrs.Size, nil
+	return reader, reader.Attrs.Size, nil
 }
 
 func (g *GCSStore) DeleteWAV(ctx context.Context, sessionID string) error {
