@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
 	"io"
@@ -297,18 +298,39 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
-	session, err := s.store.GetSession(ctx, id)
-	if err != nil {
-		http.Error(w, fmt.Sprintf("session not found: %v", err), http.StatusNotFound)
+	segCtx, cancelSegments := context.WithCancel(ctx)
+	defer cancelSegments()
+
+	var (
+		session     *Session
+		sessionErr  error
+		segments    []Segment
+		segmentsErr error
+		wg          sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		session, sessionErr = s.store.GetSession(ctx, id)
+		if sessionErr != nil || !canReadSession(session, callerUID, callerEmail, isAdmin) {
+			cancelSegments()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		segments, segmentsErr = s.store.GetSegments(segCtx, id)
+	}()
+	wg.Wait()
+
+	if sessionErr != nil {
+		http.Error(w, fmt.Sprintf("session not found: %v", sessionErr), http.StatusNotFound)
 		return
 	}
 	if !canReadSession(session, callerUID, callerEmail, isAdmin) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-
-	segments, err := s.store.GetSegments(ctx, id)
-	if err != nil {
+	if segmentsErr != nil {
 		http.Error(w, "failed to load session segments", http.StatusInternalServerError)
 		return
 	}
@@ -828,17 +850,45 @@ func (s *Server) handleUpdateSpeakers(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if err := s.store.SaveSession(ctx, session); err != nil {
-		http.Error(w, fmt.Sprintf("failed to save speaker labels: %v", err), http.StatusInternalServerError)
+	opCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		saveErr     error
+		segments    []Segment
+		segmentsErr error
+		wg          sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		saveErr = s.store.SaveSession(opCtx, session)
+		if saveErr != nil {
+			cancel()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		segments, segmentsErr = s.store.GetSegments(opCtx, id)
+		if segmentsErr != nil {
+			cancel()
+		}
+	}()
+	wg.Wait()
+
+	if saveErr != nil && (segmentsErr == nil || !errors.Is(saveErr, context.Canceled) || errors.Is(segmentsErr, context.Canceled)) {
+		http.Error(w, fmt.Sprintf("failed to save speaker labels: %v", saveErr), http.StatusInternalServerError)
+		return
+	}
+	if segmentsErr != nil {
+		http.Error(w, fmt.Sprintf("failed to load updated session: %v", segmentsErr), http.StatusInternalServerError)
 		return
 	}
 
-	detail, err := s.store.GetSessionDetail(ctx, id)
-	if err != nil {
-		http.Error(w, fmt.Sprintf("failed to load updated session: %v", err), http.StatusInternalServerError)
-		return
-	}
-	respondJSON(w, http.StatusOK, detail)
+	respondJSON(w, http.StatusOK, &SessionDetail{
+		Session:  *session,
+		Segments: ApplySpeakerLabels(session, segments),
+	})
 }
 
 func (s *Server) handleUpdateSharing(w http.ResponseWriter, r *http.Request) {

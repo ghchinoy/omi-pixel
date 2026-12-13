@@ -479,6 +479,8 @@ const spaTemplate = `<!doctype html>
     let navigationToken = 0;
     let hasBootedAuth = false;
     let cachedSessions = [];
+    let cachedDuplicatePairs = [];
+    let cachedDuplicateSessionIds = new Set();
     let currentSearchQuery = "";
     let lastSessionStatuses = new Map();
     let lastDetailSessionStatus = { id: null, status: null };
@@ -700,7 +702,14 @@ const spaTemplate = `<!doctype html>
         }
         lastSessionStatuses = new Map(nextSessions.map((item) => [item.id, item.status]));
         cachedSessions = nextSessions;
+        cachedDuplicatePairs = findDuplicatePairs(cachedSessions);
+        cachedDuplicateSessionIds = new Set();
+        for (const pair of cachedDuplicatePairs) {
+          cachedDuplicateSessionIds.add(pair.a.id);
+          cachedDuplicateSessionIds.add(pair.b.id);
+        }
         if (silent && document.getElementById("sessions-cards")) {
+          renderDuplicatesBanner(cachedDuplicatePairs);
           updateSessionCards({ announceSearch: false });
         } else {
           paintSessionList({ silent });
@@ -774,6 +783,7 @@ const spaTemplate = `<!doctype html>
         });
       }
       document.getElementById("refresh-list-btn")?.addEventListener("click", () => renderSessionList());
+      renderDuplicatesBanner(cachedDuplicatePairs);
       updateSessionCards({ announceSearch: !options.silent });
     }
 
@@ -809,14 +819,6 @@ const spaTemplate = `<!doctype html>
         });
       }
 
-      const dupPairs = findDuplicatePairs(cachedSessions);
-      const dupSessionIds = new Set();
-      for (const pair of dupPairs) {
-        dupSessionIds.add(pair.a.id);
-        dupSessionIds.add(pair.b.id);
-      }
-      renderDuplicatesBanner(dupPairs);
-
       let cardsHtml = "";
       if (cachedSessions.length === 0) {
         cardsHtml =
@@ -850,7 +852,7 @@ const spaTemplate = `<!doctype html>
             '<lustrous-flex align="center" justify="space-between" gap="m">' +
             '<lustrous-text variant="title-medium" max-lines="1">' + escapeHtml(s.title || "Untitled Conversation") + '</lustrous-text>' +
             '<lustrous-flex align="center" gap="xs">' +
-            (dupSessionIds.has(s.id) ? '<lustrous-badge size="compact" tone="warning">DUPLICATE</lustrous-badge>' : "") +
+            (cachedDuplicateSessionIds.has(s.id) ? '<lustrous-badge size="compact" tone="warning">DUPLICATE</lustrous-badge>' : "") +
             (isSmart ? '<lustrous-badge size="compact" tone="cobalt">SMART</lustrous-badge>' : "") +
             '<lustrous-badge size="compact" tone="' + tone + '">' + escapeHtml((s.status || "unknown").toUpperCase()) + '</lustrous-badge>' +
             '</lustrous-flex>' +
@@ -1502,19 +1504,41 @@ const spaTemplate = `<!doctype html>
       return (bytes / (1024 * 1024)).toFixed(2) + " MB";
     }
 
-    function isDuplicatePairDismissed(a, b) {
-      const da = Array.isArray(a.duplicate_dismissed_ids) ? a.duplicate_dismissed_ids : [];
-      const db = Array.isArray(b.duplicate_dismissed_ids) ? b.duplicate_dismissed_ids : [];
-      return da.includes(b.id) || db.includes(a.id);
-    }
-
     function findDuplicatePairs(sessions) {
       const pairs = [];
+      if (!Array.isArray(sessions) || sessions.length < 2) {
+        return pairs;
+      }
+
+      const meta = new Array(sessions.length);
       for (let i = 0; i < sessions.length; i++) {
+        const s = sessions[i];
+        const startMs = Date.parse(s.started_at || s.created_at || "");
+        // Use actual audio duration rather than finished_at (which reflects server
+        // diarization/upload completion time and can lag behind recording end on retries).
+        const durMs = Math.max(0, s.duration_seconds || 0) * 1000;
+        const hasValidWindow = Number.isFinite(startMs) && durMs > 0;
+        const dismissed = Array.isArray(s.duplicate_dismissed_ids) && s.duplicate_dismissed_ids.length > 0
+          ? new Set(s.duplicate_dismissed_ids)
+          : null;
+        meta[i] = {
+          startMs,
+          durMs,
+          endMs: hasValidWindow ? startMs + durMs : NaN,
+          hasValidWindow,
+          dismissed,
+        };
+      }
+
+      for (let i = 0; i < sessions.length; i++) {
+        const a = sessions[i];
+        const ma = meta[i];
         for (let j = i + 1; j < sessions.length; j++) {
-          const a = sessions[i];
           const b = sessions[j];
-          if (isDuplicatePairDismissed(a, b)) continue;
+          const mb = meta[j];
+          if ((ma.dismissed && ma.dismissed.has(b.id)) || (mb.dismissed && mb.dismissed.has(a.id))) {
+            continue;
+          }
 
           if (a.audio_sha256 && b.audio_sha256 && a.audio_sha256 === b.audio_sha256) {
             pairs.push({ a, b, reason: "Exact duplicate audio", tone: "warning" });
@@ -1525,24 +1549,14 @@ const spaTemplate = `<!doctype html>
             continue;
           }
 
-          const startA = Date.parse(a.started_at || a.created_at || "");
-          const startB = Date.parse(b.started_at || b.created_at || "");
-          if (!Number.isFinite(startA) || !Number.isFinite(startB)) continue;
+          if (!ma.hasValidWindow || !mb.hasValidWindow) continue;
 
-          // Use actual audio duration rather than finished_at (which reflects server
-          // diarization/upload completion time and can lag behind recording end on retries).
-          const durAMs = Math.max(0, a.duration_seconds || 0) * 1000;
-          const durBMs = Math.max(0, b.duration_seconds || 0) * 1000;
-          if (durAMs <= 0 || durBMs <= 0) continue;
-
-          const endA = startA + durAMs;
-          const endB = startB + durBMs;
-          const overlapMs = Math.min(endA, endB) - Math.max(startA, startB);
-          const minDurMs = Math.min(durAMs, durBMs);
+          const overlapMs = Math.min(ma.endMs, mb.endMs) - Math.max(ma.startMs, mb.startMs);
+          const minDurMs = Math.min(ma.durMs, mb.durMs);
 
           const significantOverlap =
             (overlapMs >= 5000 && overlapMs >= minDurMs * 0.5) ||
-            Math.abs(startA - startB) <= 15 * 1000;
+            Math.abs(ma.startMs - mb.startMs) <= 15 * 1000;
 
           if (significantOverlap) {
             pairs.push({ a, b, reason: "Overlapping recording window", tone: "cobalt" });

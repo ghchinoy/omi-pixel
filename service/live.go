@@ -19,11 +19,13 @@ import (
 )
 
 const (
-	maxLiveFallbackPCMBytes = 32 << 20 // 32 MB cap (~17 min of 16kHz 16-bit mono PCM)
-	defaultOrphanGrace      = 15 * time.Second
+	maxLiveFallbackPCMBytes   = 32 << 20 // 32 MB cap (~17 min of 16kHz 16-bit mono PCM)
+	defaultOrphanGrace        = 15 * time.Second
+	orphanUploadTimeout       = 60 * time.Second
+	orphanFirestoreSaveTimeout = 15 * time.Second
 )
 
-// LiveProxy handles bridging mobile clients with the Vertex AI Gemini 3.5 Transcribe Live WebSocket.
+// LiveProxy handles bridging mobile clients with the Vertex AI Gemini Transcribe Live WebSocket.
 type LiveProxy struct {
 	vertexAuth        *VertexAuth
 	projectID         string
@@ -33,6 +35,10 @@ type LiveProxy struct {
 	audioStore        AudioStore
 	orphanGracePeriod time.Duration
 	bgWg              sync.WaitGroup
+
+	sessionMu   sync.Mutex
+	sessionGen  map[string]uint64
+	activeConns map[string]int
 }
 
 func NewLiveProxy(auth *VertexAuth, projectID, location, liveModel string) *LiveProxy {
@@ -52,7 +58,57 @@ func NewLiveProxy(auth *VertexAuth, projectID, location, liveModel string) *Live
 		location:          location,
 		liveModel:         liveModel,
 		orphanGracePeriod: defaultOrphanGrace,
+		sessionGen:        make(map[string]uint64),
+		activeConns:       make(map[string]int),
 	}
+}
+
+func (lp *LiveProxy) registerLiveSession(sessionID string) uint64 {
+	if sessionID == "" {
+		return 0
+	}
+	lp.sessionMu.Lock()
+	defer lp.sessionMu.Unlock()
+	if lp.sessionGen == nil {
+		lp.sessionGen = make(map[string]uint64)
+	}
+	if lp.activeConns == nil {
+		lp.activeConns = make(map[string]int)
+	}
+	lp.sessionGen[sessionID]++
+	lp.activeConns[sessionID]++
+	return lp.sessionGen[sessionID]
+}
+
+func (lp *LiveProxy) unregisterLiveSession(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	lp.sessionMu.Lock()
+	defer lp.sessionMu.Unlock()
+	if lp.activeConns == nil {
+		return
+	}
+	if lp.activeConns[sessionID] <= 1 {
+		delete(lp.activeConns, sessionID)
+	} else {
+		lp.activeConns[sessionID]--
+	}
+}
+
+func (lp *LiveProxy) isSessionActiveOrSuperseded(sessionID string, gen uint64) bool {
+	if sessionID == "" {
+		return false
+	}
+	lp.sessionMu.Lock()
+	defer lp.sessionMu.Unlock()
+	if lp.activeConns[sessionID] > 0 {
+		return true
+	}
+	if gen > 0 && lp.sessionGen[sessionID] != gen {
+		return true
+	}
+	return false
 }
 
 // SetPersistence attaches Store and AudioStore so LiveProxy can recover abandoned sessions
@@ -156,6 +212,17 @@ func (lp *LiveProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 	defer func() { _ = clientConn.Close(websocket.StatusNormalClosure, "session closed") }()
 	clientConn.SetReadLimit(1 << 20) // 1MB read limit for audio frames
 
+	// Register this WS connection so any prior WS's pending orphan recovery aborts on reconnect/rotation.
+	sessionGen := lp.registerLiveSession(clientSessionID)
+	sessionUnregistered := false
+	unregisterOnce := func() {
+		if !sessionUnregistered {
+			sessionUnregistered = true
+			lp.unregisterLiveSession(clientSessionID)
+		}
+	}
+	defer unregisterOnce()
+
 	// 2. Fetch OAuth Token for Vertex
 	token, err := lp.vertexAuth.Token(ctx)
 	if err != nil {
@@ -250,6 +317,9 @@ func (lp *LiveProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 		for {
 			_, data, err := vertexConn.Read(ctx)
 			if err != nil {
+				if ctx.Err() == nil {
+					log.Printf("[LiveProxy] Upstream Vertex read ended (session=%q, elapsed=%s): %v", clientSessionID, time.Since(startTime).Round(time.Millisecond), err)
+				}
 				return
 			}
 
@@ -368,6 +438,9 @@ func (lp *LiveProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 
 	log.Printf("[LiveProxy] Live session ended (session=%q, fallbackPCMBytes=%d).", clientSessionID, fallbackPCM.Len())
 
+	// Release active WS tracking before entering the orphan grace window.
+	unregisterOnce()
+
 	// Close WebSocket connections immediately so the client is released, while
 	// keeping the HTTP request handler alive during orphan recovery so Cloud Run
 	// does not throttle CPU before the fallback WAV upload & Firestore save finish.
@@ -380,11 +453,15 @@ func (lp *LiveProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 		lp.bgWg.Add(1)
 		defer lp.bgWg.Done()
 		callerCtx := ContextWithCaller(context.Background(), callerUID, callerEmail, callerRole)
-		lp.waitAndRecoverOrphanedSession(callerCtx, clientSessionID, pcmCopy)
+		lp.waitAndRecoverOrphanedSessionGen(callerCtx, clientSessionID, sessionGen, pcmCopy)
 	}
 }
 
 func (lp *LiveProxy) waitAndRecoverOrphanedSession(callerCtx context.Context, sessionID string, pcmBytes []byte) {
+	lp.waitAndRecoverOrphanedSessionGen(callerCtx, sessionID, 0, pcmBytes)
+}
+
+func (lp *LiveProxy) waitAndRecoverOrphanedSessionGen(callerCtx context.Context, sessionID string, gen uint64, pcmBytes []byte) {
 	callerUID, _ := CallerIdentity(callerCtx)
 	isAdmin := IsCallerAdmin(callerCtx)
 	if callerUID == "" {
@@ -397,19 +474,28 @@ func (lp *LiveProxy) waitAndRecoverOrphanedSession(callerCtx context.Context, se
 		grace = defaultOrphanGrace
 	}
 
-	// Poll briefly during the grace window so normal client uploads exit early.
+	// Poll briefly during the grace window so normal client uploads or WS reconnects exit early.
 	pollInterval := 2 * time.Second
 	if grace < pollInterval {
 		pollInterval = grace
 	}
 	deadline := time.Now().Add(grace)
 	for time.Now().Before(deadline) {
+		if lp.isSessionActiveOrSuperseded(sessionID, gen) {
+			log.Printf("[LiveProxy] Aborting orphan recovery for session %s: superseded by active/newer Live WebSocket connection", sessionID)
+			return
+		}
 		remaining := time.Until(deadline)
 		sleepDur := pollInterval
 		if remaining < sleepDur {
 			sleepDur = remaining
 		}
 		time.Sleep(sleepDur)
+
+		if lp.isSessionActiveOrSuperseded(sessionID, gen) {
+			log.Printf("[LiveProxy] Aborting orphan recovery for session %s: superseded by active/newer Live WebSocket connection", sessionID)
+			return
+		}
 
 		checkCtx, checkCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		session, err := lp.store.GetSession(checkCtx, sessionID)
@@ -425,9 +511,12 @@ func (lp *LiveProxy) waitAndRecoverOrphanedSession(callerCtx context.Context, se
 		}
 	}
 
-	bgCtx, bgCancel := context.WithTimeout(callerCtx, 30*time.Second)
-	defer bgCancel()
-	lp.recoverOrphanedSession(bgCtx, sessionID, pcmBytes)
+	if lp.isSessionActiveOrSuperseded(sessionID, gen) {
+		log.Printf("[LiveProxy] Aborting orphan recovery for session %s: superseded by active/newer Live WebSocket connection", sessionID)
+		return
+	}
+
+	lp.recoverOrphanedSession(callerCtx, sessionID, pcmBytes)
 }
 
 func (lp *LiveProxy) recoverOrphanedSession(ctx context.Context, sessionID string, pcmBytes []byte) {
@@ -440,7 +529,9 @@ func (lp *LiveProxy) recoverOrphanedSession(ctx context.Context, sessionID strin
 		log.Printf("[LiveProxy] Rejecting orphan recovery for session %s: missing caller UID", sessionID)
 		return
 	}
-	session, err := lp.store.GetSession(ctx, sessionID)
+	readCtx, readCancel := context.WithTimeout(ctx, orphanFirestoreSaveTimeout)
+	session, err := lp.store.GetSession(readCtx, sessionID)
+	readCancel()
 	if err != nil {
 		return
 	}
@@ -460,7 +551,10 @@ func (lp *LiveProxy) recoverOrphanedSession(ctx context.Context, sessionID strin
 	if len(pcmBytes) > 0 && lp.audioStore != nil {
 		wavBytes := buildPCM16WAV(pcmBytes, 16000, 1)
 		sum := sha256.Sum256(wavBytes)
-		if uri, err := lp.audioStore.UploadWAV(ctx, sessionID, wavBytes); err != nil {
+		uploadCtx, uploadCancel := context.WithTimeout(ctx, orphanUploadTimeout)
+		uri, err := lp.audioStore.UploadWAV(uploadCtx, sessionID, wavBytes)
+		uploadCancel()
+		if err != nil {
 			log.Printf("[LiveProxy] Failed uploading fallback WAV for orphaned session %s: %v", sessionID, err)
 			session.Summary = "Recording ended unexpectedly; fallback audio upload failed."
 		} else {
@@ -477,7 +571,9 @@ func (lp *LiveProxy) recoverOrphanedSession(ctx context.Context, sessionID strin
 		log.Printf("[LiveProxy] Transitioned orphaned empty session %s from recording -> failed", sessionID)
 	}
 
-	if err := lp.store.SaveSession(ctx, session); err != nil {
+	saveCtx, saveCancel := context.WithTimeout(ctx, orphanFirestoreSaveTimeout)
+	defer saveCancel()
+	if err := lp.store.SaveSession(saveCtx, session); err != nil {
 		log.Printf("[LiveProxy] Failed saving recovered orphaned session %s: %v", sessionID, err)
 	}
 }

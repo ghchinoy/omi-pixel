@@ -24,12 +24,16 @@ class RecordingAudioHealth {
   final int packetCount;
   final bool bleConnected;
   final bool stalled;
+  /// True when BLE is connected and audio was previously received, but Omi hardware
+  /// VAD/silence suppression has paused packet transmission during a quiet room stretch.
+  final bool quiet;
 
   const RecordingAudioHealth({
     this.bytesReceived = 0,
     this.packetCount = 0,
     this.bleConnected = true,
     this.stalled = false,
+    this.quiet = false,
   });
 
   bool get hasWarning => !bleConnected || stalled;
@@ -101,6 +105,11 @@ class SessionManager with WidgetsBindingObserver {
   final _audioHealthController = StreamController<RecordingAudioHealth>.broadcast();
   Stream<RecordingAudioHealth> get audioHealthStream => _audioHealthController.stream;
 
+  final _liveTranscriptionStateController =
+      StreamController<LiveTranscriptionState>.broadcast();
+  Stream<LiveTranscriptionState> get liveTranscriptionStateStream =>
+      _liveTranscriptionStateController.stream;
+
   final _pendingUploadsController = StreamController<List<PendingAudioUpload>>.broadcast();
   Stream<List<PendingAudioUpload>> get pendingUploadsStream => _pendingUploadsController.stream;
 
@@ -156,6 +165,15 @@ class SessionManager with WidgetsBindingObserver {
   RecordingAudioHealth _currentAudioHealth = const RecordingAudioHealth();
   RecordingAudioHealth get currentAudioHealth => _currentAudioHealth;
 
+  LiveTranscriptionState _currentLiveTranscriptionState = LiveTranscriptionState.disabled;
+  LiveTranscriptionState get currentLiveTranscriptionState => _currentLiveTranscriptionState;
+
+  @visibleForTesting
+  void setLiveTranscriptionStateForTesting(LiveTranscriptionState state) {
+    _currentLiveTranscriptionState = state;
+    _liveTranscriptionStateController.add(state);
+  }
+
   String? _lastForegroundServiceError;
   String? get lastForegroundServiceError => _lastForegroundServiceError;
 
@@ -168,6 +186,7 @@ class SessionManager with WidgetsBindingObserver {
 
   StreamSubscription? _audioStreamSub;
   StreamSubscription? _geminiTranscriptSub;
+  StreamSubscription<LiveTranscriptionState>? _geminiStateSub;
   StreamSubscription<OmiDeviceInfo?>? _bleDeviceSub;
 
   List<Session> _cachedSessions = [];
@@ -541,33 +560,50 @@ class SessionManager with WidgetsBindingObserver {
     // 1. Notify Cloud Run of session start (non-blocking)
     unawaited(ApiClient.instance.createSession(_activeSession!));
 
-    // 2. Start Gemini 3.5 Live Streaming via Cloud Run proxy if configured
+    // 2. Start Gemini Transcribe Live 1 Streaming via Cloud Run proxy if configured
+    await _geminiTranscriptSub?.cancel();
+    _geminiTranscriptSub = null;
+    await _geminiStateSub?.cancel();
+    _geminiStateSub = null;
+
     final cloudRunUrl = SettingsService.instance.cloudRunUrl;
     if (cloudRunUrl.isNotEmpty) {
-      final connected = await _geminiLive.connect(
+      _geminiStateSub = _geminiLive.stateStream.listen((state) {
+        _currentLiveTranscriptionState = state;
+        _liveTranscriptionStateController.add(state);
+        DiagnosticLogService.instance.info(
+          'SessionManager',
+          'Live transcription state -> ${state.name} (${_audioDiagnosticsSummary()})',
+        );
+      });
+
+      // Attach transcript listener unconditionally so reconnects stream captions immediately.
+      _geminiTranscriptSub = _geminiLive.transcriptStream.listen((event) {
+        if (event.isTurnComplete) {
+          if (_liveTranscriptBuffer.isNotEmpty) {
+            _liveTranscriptBuffer.write(' ');
+          }
+          _liveTranscriptBuffer.write(event.text);
+          _transcriptStreamController.add(_liveTranscriptBuffer.toString());
+        } else {
+          // Emit accumulated text plus interim preview
+          final preview = _liveTranscriptBuffer.isEmpty
+              ? event.text
+              : '${_liveTranscriptBuffer.toString()} ${event.text}';
+          _transcriptStreamController.add(preview);
+        }
+      });
+
+      await _geminiLive.connect(
         cloudRunUrl: cloudRunUrl,
         sessionId: sessionId,
         language: SettingsService.instance.preferredLanguage,
         mode: SettingsService.instance.liveTranscriptionMode,
+        autoReconnect: true,
       );
-
-      if (connected) {
-        _geminiTranscriptSub = _geminiLive.transcriptStream.listen((event) {
-          if (event.isTurnComplete) {
-            if (_liveTranscriptBuffer.isNotEmpty) {
-              _liveTranscriptBuffer.write(' ');
-            }
-            _liveTranscriptBuffer.write(event.text);
-            _transcriptStreamController.add(_liveTranscriptBuffer.toString());
-          } else {
-            // Emit accumulated text plus interim preview
-            final preview = _liveTranscriptBuffer.isEmpty
-                ? event.text
-                : '${_liveTranscriptBuffer.toString()} ${event.text}';
-            _transcriptStreamController.add(preview);
-          }
-        });
-      }
+    } else {
+      _currentLiveTranscriptionState = LiveTranscriptionState.disabled;
+      _liveTranscriptionStateController.add(LiveTranscriptionState.disabled);
     }
 
     // 3. Start Foreground notification service so Android keeps BLE/WS alive in background
@@ -586,32 +622,7 @@ class SessionManager with WidgetsBindingObserver {
         );
       }
 
-      final isStalled = _bleDisconnectedDuringRecording ||
-          (_elapsedSeconds >= 5 &&
-              (_totalRecordedBytes == 0 ||
-                  (_lastAudioAt != null &&
-                      DateTime.now().difference(_lastAudioAt!).inSeconds >= 5)));
-      if (isStalled != _currentAudioHealth.stalled) {
-        _emitAudioHealth(
-          bleConnected: !_bleDisconnectedDuringRecording,
-          stalled: isStalled,
-          force: true,
-        );
-      }
-      if (isStalled && !_bleDisconnectedDuringRecording && !_stalledWarningEmitted) {
-        _stalledWarningEmitted = true;
-        final msg = _totalRecordedBytes == 0
-            ? 'No audio packets received from Omi yet. Check wearable connection.'
-            : 'Audio stream from Omi appears stalled.';
-        final lastOpusErr = AudioDecoder.instance.lastDecodeError;
-        final errSuffix = lastOpusErr != null ? ' lastOpusErr="$lastOpusErr"' : '';
-        DiagnosticLogService.instance.warn(
-          'SessionManager',
-          '$msg | ${_audioDiagnosticsSummary()}$errSuffix',
-        );
-        unawaited(DiagnosticLogService.instance.flush());
-        _warningController.add(msg);
-      }
+      _evaluateAudioHealthTick();
     });
 
     // 5. Subscribe to BLE Audio Stream
@@ -650,10 +661,56 @@ class SessionManager with WidgetsBindingObserver {
     return true;
   }
 
+  void _evaluateAudioHealthTick({DateTime? now}) {
+    final timestamp = now ?? DateTime.now();
+    final isZeroByteStall = !_bleDisconnectedDuringRecording &&
+        _elapsedSeconds >= 5 &&
+        _totalRecordedBytes == 0;
+    final isStalled = _bleDisconnectedDuringRecording || isZeroByteStall;
+    final isQuiet = !_bleDisconnectedDuringRecording &&
+        _totalRecordedBytes > 0 &&
+        _lastAudioAt != null &&
+        timestamp.difference(_lastAudioAt!).inSeconds >= 5;
+
+    final enteredQuiet = isQuiet && !_currentAudioHealth.quiet;
+    if (isStalled != _currentAudioHealth.stalled ||
+        isQuiet != _currentAudioHealth.quiet) {
+      _emitAudioHealth(
+        bleConnected: !_bleDisconnectedDuringRecording,
+        stalled: isStalled,
+        quiet: isQuiet,
+        force: true,
+        now: timestamp,
+      );
+      if (enteredQuiet) {
+        DiagnosticLogService.instance.info(
+          'SessionManager',
+          'Audio stream idle (Omi VAD quiet) | ${_audioDiagnosticsSummary()}',
+        );
+      }
+    }
+
+    // Only raise a warning toast/banner for real connection faults (0 bytes received),
+    // never for normal Omi firmware VAD silence suppression while BLE is connected.
+    if (isZeroByteStall && !_stalledWarningEmitted) {
+      _stalledWarningEmitted = true;
+      const msg = 'No audio packets received from Omi yet. Check wearable connection.';
+      final lastOpusErr = AudioDecoder.instance.lastDecodeError;
+      final errSuffix = lastOpusErr != null ? ' lastOpusErr="$lastOpusErr"' : '';
+      DiagnosticLogService.instance.warn(
+        'SessionManager',
+        '$msg | ${_audioDiagnosticsSummary()}$errSuffix',
+      );
+      unawaited(DiagnosticLogService.instance.flush());
+      _warningController.add(msg);
+    }
+  }
+
   void _recordIncomingAudioPacket(int byteLength, {DateTime? now}) {
     final timestamp = now ?? DateTime.now();
     final isFirstPacket = _receivedPacketCount == 0;
     final wasStalled = _stalledWarningEmitted;
+    final wasQuiet = _currentAudioHealth.quiet;
     final recoveredFromStall = wasStalled || _currentAudioHealth.stalled;
     _totalRecordedBytes += byteLength;
     _receivedPacketCount++;
@@ -664,11 +721,17 @@ class SessionManager with WidgetsBindingObserver {
         'SessionManager',
         'Audio stream recovered from stall | ${_audioDiagnosticsSummary()}',
       );
+    } else if (wasQuiet) {
+      DiagnosticLogService.instance.info(
+        'SessionManager',
+        'Audio stream active after quiet pause | ${_audioDiagnosticsSummary()}',
+      );
     }
     _emitAudioHealth(
       bleConnected: !_bleDisconnectedDuringRecording,
       stalled: false,
-      force: isFirstPacket || recoveredFromStall,
+      quiet: false,
+      force: isFirstPacket || recoveredFromStall || wasQuiet,
       now: timestamp,
     );
   }
@@ -676,13 +739,15 @@ class SessionManager with WidgetsBindingObserver {
   void _emitAudioHealth({
     required bool bleConnected,
     required bool stalled,
+    bool quiet = false,
     bool force = false,
     DateTime? now,
   }) {
     final timestamp = now ?? DateTime.now();
     final stateChanged =
         bleConnected != _currentAudioHealth.bleConnected ||
-        stalled != _currentAudioHealth.stalled;
+        stalled != _currentAudioHealth.stalled ||
+        quiet != _currentAudioHealth.quiet;
     final elapsed = _lastAudioHealthEmittedAt == null
         ? null
         : timestamp.difference(_lastAudioHealthEmittedAt!);
@@ -699,6 +764,7 @@ class SessionManager with WidgetsBindingObserver {
       packetCount: _receivedPacketCount,
       bleConnected: bleConnected,
       stalled: stalled,
+      quiet: quiet,
     );
     _audioHealthController.add(_currentAudioHealth);
   }
@@ -711,7 +777,7 @@ class SessionManager with WidgetsBindingObserver {
     _lastAudioHealthEmittedAt = null;
     _bleDisconnectedDuringRecording = false;
     _stalledWarningEmitted = false;
-    _emitAudioHealth(bleConnected: true, stalled: false, force: true, now: now);
+    _emitAudioHealth(bleConnected: true, stalled: false, quiet: false, force: true, now: now);
   }
 
   @visibleForTesting
@@ -720,9 +786,16 @@ class SessionManager with WidgetsBindingObserver {
   }
 
   @visibleForTesting
+  void evaluateAudioHealthTickForTesting({required int elapsedSeconds, DateTime? now}) {
+    _elapsedSeconds = elapsedSeconds;
+    _evaluateAudioHealthTick(now: now);
+  }
+
+  @visibleForTesting
   void emitAudioHealthForTesting({
     required bool bleConnected,
     required bool stalled,
+    bool quiet = false,
     bool force = false,
     bool? bleDisconnected,
     bool? stalledWarningEmitted,
@@ -737,6 +810,7 @@ class SessionManager with WidgetsBindingObserver {
     _emitAudioHealth(
       bleConnected: bleConnected,
       stalled: stalled,
+      quiet: quiet,
       force: force,
       now: now,
     );
@@ -762,7 +836,11 @@ class SessionManager with WidgetsBindingObserver {
     _audioStreamSub = null;
     await _geminiTranscriptSub?.cancel();
     _geminiTranscriptSub = null;
+    await _geminiStateSub?.cancel();
+    _geminiStateSub = null;
     await _geminiLive.disconnect();
+    _currentLiveTranscriptionState = LiveTranscriptionState.disabled;
+    _liveTranscriptionStateController.add(LiveTranscriptionState.disabled);
 
     if (_activeSession == null) {
       await _stopForegroundServiceIfIdle();

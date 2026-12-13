@@ -7,6 +7,15 @@ import 'package:web_socket_channel/web_socket_channel.dart';
 import 'auth_service.dart';
 import 'diagnostic_log_service.dart';
 
+/// Live transcription preview WebSocket lifecycle state (distinct from BLE audio capture health).
+enum LiveTranscriptionState {
+  disabled,
+  connecting,
+  connected,
+  reconnecting,
+  paused,
+}
+
 class LiveTranscriptEvent {
   final String text;
   final bool isTurnComplete;
@@ -19,7 +28,51 @@ class LiveTranscriptEvent {
   });
 }
 
+typedef LiveWebSocketChannelFactory = WebSocketChannel Function(
+  Uri uri,
+  Map<String, dynamic>? headers,
+);
+
+typedef LiveIdTokenProvider = Future<String?> Function({bool forceRefresh});
+
 class GeminiLiveService {
+  static const List<Duration> defaultReconnectDelays = [
+    Duration(seconds: 1),
+    Duration(seconds: 2),
+    Duration(seconds: 4),
+    Duration(seconds: 8),
+    Duration(seconds: 15),
+    Duration(seconds: 30),
+  ];
+
+  // Rotate cleanly before Vertex AI Live API's ~10-minute session duration ceiling.
+  static const Duration defaultSessionRotationInterval = Duration(minutes: 9);
+
+  // Send a 100ms zero-PCM keepalive during long Omi VAD quiet stretches so upstream
+  // WebSockets do not idle-timeout while the user is paused.
+  static const Duration defaultKeepaliveInterval = Duration(seconds: 20);
+
+  static const int _minBytesToSend = 3200; // ~100ms of 16kHz 16-bit mono
+  static final String _silenceKeepaliveBase64 = base64Encode(Uint8List(_minBytesToSend));
+
+  final LiveWebSocketChannelFactory? _channelFactory;
+  final LiveIdTokenProvider? _tokenProvider;
+  final List<Duration> _reconnectDelays;
+  final Duration _sessionRotationInterval;
+  final Duration _keepaliveInterval;
+
+  GeminiLiveService({
+    LiveWebSocketChannelFactory? channelFactory,
+    LiveIdTokenProvider? tokenProvider,
+    List<Duration> reconnectDelays = defaultReconnectDelays,
+    Duration sessionRotationInterval = defaultSessionRotationInterval,
+    Duration keepaliveInterval = defaultKeepaliveInterval,
+  })  : _channelFactory = channelFactory,
+        _tokenProvider = tokenProvider,
+        _reconnectDelays = reconnectDelays.isEmpty ? defaultReconnectDelays : reconnectDelays,
+        _sessionRotationInterval = sessionRotationInterval,
+        _keepaliveInterval = keepaliveInterval;
+
   WebSocketChannel? _channel;
   StreamSubscription? _sub;
 
@@ -29,14 +82,37 @@ class GeminiLiveService {
   final _connectedController = StreamController<bool>.broadcast();
   Stream<bool> get connectedStream => _connectedController.stream;
 
+  final _stateController = StreamController<LiveTranscriptionState>.broadcast();
+  Stream<LiveTranscriptionState> get stateStream => _stateController.stream;
+
+  LiveTranscriptionState _state = LiveTranscriptionState.disabled;
+  LiveTranscriptionState get state => _state;
+
   bool _isConnected = false;
   bool get isConnected => _isConnected;
 
+  bool _autoReconnectEnabled = false;
+  int _connectionToken = 0;
+  int _reconnectAttempt = 0;
+  Timer? _reconnectTimer;
+  Timer? _rotationTimer;
+  Timer? _keepaliveTimer;
+  DateTime? _lastAudioSentAt;
+
+  String _cloudRunUrl = '';
+  String _language = 'en';
+  String _mode = 'verbatim';
+  String? _sessionId;
+
   final List<Uint8List> _pcmBuffer = [];
   int _bufferedBytes = 0;
-  static const int _minBytesToSend = 3200; // ~100ms of 16kHz 16-bit mono
-
   int _sentChunksCount = 0;
+
+  @visibleForTesting
+  int get reconnectAttempt => _reconnectAttempt;
+
+  @visibleForTesting
+  int get sentChunksCount => _sentChunksCount;
 
   /// Builds the Cloud Run Live WebSocket proxy URI without embedding auth tokens in the query string.
   @visibleForTesting
@@ -75,83 +151,246 @@ class GeminiLiveService {
     return queryParams.isEmpty ? baseUri : baseUri.replace(queryParameters: queryParams);
   }
 
+  void _setState(LiveTranscriptionState next) {
+    if (_state == next) return;
+    _state = next;
+    _stateController.add(next);
+  }
+
   Future<bool> connect({
     required String cloudRunUrl,
     String language = 'en',
     String mode = 'verbatim',
     String? sessionId,
+    bool autoReconnect = true,
   }) async {
-    if (cloudRunUrl.isEmpty) {
+    if (cloudRunUrl.trim().isEmpty) {
       debugPrint('[GeminiLive] Missing Cloud Run URL for Live Proxy');
+      _autoReconnectEnabled = false;
+      _setState(LiveTranscriptionState.disabled);
       return false;
     }
-    await disconnect();
+
+    await disconnect(resetState: false);
+
+    _cloudRunUrl = cloudRunUrl;
+    _language = language;
+    _mode = mode;
+    _sessionId = sessionId;
+    _autoReconnectEnabled = autoReconnect;
+    _reconnectAttempt = 0;
+
+    _setState(LiveTranscriptionState.connecting);
+    return _openSocket(isReconnect: false);
+  }
+
+  Future<bool> _openSocket({required bool isReconnect}) async {
+    final token = ++_connectionToken;
+    _cancelActiveTimers();
 
     final wsUri = buildLiveProxyUri(
-      cloudRunUrl,
-      language: language,
-      mode: mode,
-      sessionId: sessionId,
+      _cloudRunUrl,
+      language: _language,
+      mode: _mode,
+      sessionId: _sessionId,
     );
 
     final headers = <String, dynamic>{};
-    final token = await AuthService.instance.getIdToken();
-    if (token != null && token.isNotEmpty) {
-      headers['Authorization'] = 'Bearer $token';
+    final forceRefresh = isReconnect && _reconnectAttempt >= 2;
+    final idToken = _tokenProvider != null
+        ? await _tokenProvider(forceRefresh: forceRefresh)
+        : await AuthService.instance.getIdToken(forceRefresh: forceRefresh);
+    if (token != _connectionToken) {
+      return false;
+    }
+    if (idToken != null && idToken.isNotEmpty) {
+      headers['Authorization'] = 'Bearer $idToken';
     }
 
     try {
       _sentChunksCount = 0;
-      DiagnosticLogService.instance.info('GeminiLive', 'Connecting to Cloud Run Live Proxy ($wsUri)...');
-
-      _channel = IOWebSocketChannel.connect(
-        wsUri,
-        headers: headers.isEmpty ? null : headers,
-        pingInterval: const Duration(seconds: 20),
-        connectTimeout: const Duration(seconds: 12),
+      _pcmBuffer.clear();
+      _bufferedBytes = 0;
+      DiagnosticLogService.instance.info(
+        'GeminiLive',
+        isReconnect
+            ? 'Reconnecting to Cloud Run Live Proxy (attempt=$_reconnectAttempt, uri=$wsUri)...'
+            : 'Connecting to Cloud Run Live Proxy ($wsUri)...',
       );
 
-      await _channel!.ready;
+      final channel = _channelFactory != null
+          ? _channelFactory(wsUri, headers.isEmpty ? null : headers)
+          : IOWebSocketChannel.connect(
+              wsUri,
+              headers: headers.isEmpty ? null : headers,
+              pingInterval: const Duration(seconds: 20),
+              connectTimeout: const Duration(seconds: 12),
+            );
+      _channel = channel;
+
+      await channel.ready;
+      if (token != _connectionToken) {
+        unawaited(channel.sink.close());
+        return false;
+      }
+
       DiagnosticLogService.instance.info('GeminiLive', 'Proxy WebSocket connected. Listening for events...');
 
-      _sub = _channel!.stream.listen(
-        _handleServerMessage,
+      _sub = channel.stream.listen(
+        (message) => _handleServerMessage(message, token),
         onError: (err) {
+          if (token != _connectionToken) return;
           final code = _channel?.closeCode;
           final reason = _channel?.closeReason;
           DiagnosticLogService.instance.warn(
             'GeminiLive',
             'Proxy WebSocket error (sentChunks=$_sentChunksCount, closeCode=$code, reason=$reason): $err',
           );
-          _isConnected = false;
-          _channel = null;
-          _connectedController.add(false);
+          _handleUnexpectedDisconnect(token);
         },
         onDone: () {
+          if (token != _connectionToken) return;
           final code = _channel?.closeCode;
           final reason = _channel?.closeReason;
           DiagnosticLogService.instance.warn(
             'GeminiLive',
             'Proxy WebSocket closed (sentChunks=$_sentChunksCount, closeCode=$code, reason=$reason)',
           );
-          _isConnected = false;
-          _channel = null;
-          _connectedController.add(false);
+          _handleUnexpectedDisconnect(token);
         },
         cancelOnError: true,
       );
 
       return true;
     } catch (e) {
+      if (token != _connectionToken) return false;
       DiagnosticLogService.instance.error('GeminiLive', 'Failed to connect to proxy', e);
-      _isConnected = false;
-      _channel = null;
-      _connectedController.add(false);
+      _handleUnexpectedDisconnect(token);
       return false;
     }
   }
 
-  void _handleServerMessage(dynamic message) {
+  void _handleUnexpectedDisconnect(int token) {
+    if (token != _connectionToken) return;
+    _cancelActiveTimers();
+    _isConnected = false;
+    _channel = null;
+    _sub = null;
+    _pcmBuffer.clear();
+    _bufferedBytes = 0;
+    _connectedController.add(false);
+
+    if (!_autoReconnectEnabled) {
+      _setState(LiveTranscriptionState.paused);
+      return;
+    }
+
+    _scheduleReconnect();
+  }
+
+  void _scheduleReconnect() {
+    _reconnectTimer?.cancel();
+    final delayIdx = _reconnectAttempt < _reconnectDelays.length
+        ? _reconnectAttempt
+        : _reconnectDelays.length - 1;
+    final delay = _reconnectDelays[delayIdx];
+    _reconnectAttempt++;
+
+    // After 3 quick retries, surface a calm 'paused' status while continuing
+    // periodic background retries in case connectivity recovers.
+    if (_reconnectAttempt <= 3) {
+      _setState(LiveTranscriptionState.reconnecting);
+    } else {
+      _setState(LiveTranscriptionState.paused);
+    }
+
+    DiagnosticLogService.instance.info(
+      'GeminiLive',
+      'Scheduling Live Proxy reconnect attempt #$_reconnectAttempt in ${delay.inMilliseconds}ms',
+    );
+    _reconnectTimer = Timer(delay, () {
+      if (!_autoReconnectEnabled) return;
+      unawaited(_openSocket(isReconnect: true));
+    });
+  }
+
+  void _startSessionTimers(int token) {
+    _rotationTimer?.cancel();
+    if (_autoReconnectEnabled && _sessionRotationInterval > Duration.zero) {
+      _rotationTimer = Timer(_sessionRotationInterval, () {
+        if (token != _connectionToken || !_autoReconnectEnabled) return;
+        unawaited(_rotateSession());
+      });
+    }
+
+    _keepaliveTimer?.cancel();
+    if (_keepaliveInterval > Duration.zero) {
+      _keepaliveTimer = Timer.periodic(_keepaliveInterval, (_) {
+        if (token != _connectionToken || !_isConnected || _channel == null) return;
+        _sendSilenceKeepaliveIfIdle();
+      });
+    }
+  }
+
+  Future<void> _rotateSession() async {
+    if (!_autoReconnectEnabled) return;
+    DiagnosticLogService.instance.info(
+      'GeminiLive',
+      'Proactively rotating Live Proxy session after ${_sessionRotationInterval.inSeconds}s to avoid upstream duration limit',
+    );
+
+    // Advance token before closing the old socket so its onDone does not race.
+    _connectionToken++;
+    _cancelActiveTimers();
+    _isConnected = false;
+    _connectedController.add(false);
+    _setState(LiveTranscriptionState.reconnecting);
+
+    final oldSub = _sub;
+    final oldChannel = _channel;
+    _sub = null;
+    _channel = null;
+    _pcmBuffer.clear();
+    _bufferedBytes = 0;
+
+    await oldSub?.cancel();
+    await oldChannel?.sink.close();
+
+    if (!_autoReconnectEnabled) return;
+    _reconnectAttempt = 0;
+    await _openSocket(isReconnect: true);
+  }
+
+  void _sendSilenceKeepaliveIfIdle() {
+    if (!_isConnected || _channel == null) return;
+    final now = DateTime.now();
+    if (_lastAudioSentAt != null && now.difference(_lastAudioSentAt!) < _keepaliveInterval) {
+      return;
+    }
+    final frame = {
+      'audio': _silenceKeepaliveBase64,
+      'mimeType': 'audio/pcm;rate=16000',
+    };
+    try {
+      _channel!.sink.add(jsonEncode(frame));
+      _lastAudioSentAt = now;
+      _sentChunksCount++;
+    } catch (e) {
+      DiagnosticLogService.instance.warn('GeminiLive', 'Failed to send silence keepalive: $e');
+    }
+  }
+
+  void _cancelActiveTimers() {
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    _rotationTimer?.cancel();
+    _rotationTimer = null;
+    _keepaliveTimer?.cancel();
+    _keepaliveTimer = null;
+  }
+
+  void _handleServerMessage(dynamic message, int token) {
+    if (token != _connectionToken) return;
     try {
       String messageStr;
       if (message is String) {
@@ -167,7 +406,11 @@ class GeminiLiveService {
 
       if (type == 'ready') {
         _isConnected = true;
+        _reconnectAttempt = 0;
+        _lastAudioSentAt = DateTime.now();
         _connectedController.add(true);
+        _setState(LiveTranscriptionState.connected);
+        _startSessionTimers(token);
         DiagnosticLogService.instance.info('GeminiLive', 'Live Proxy Ready (Session: ${json['sessionId']})');
         return;
       }
@@ -197,7 +440,7 @@ class GeminiLiveService {
   }
 
   void sendPcmChunk(Uint8List pcmChunk) {
-    if (_channel == null) return;
+    if (_channel == null || !_isConnected) return;
 
     _pcmBuffer.add(pcmChunk);
     _bufferedBytes += pcmChunk.length;
@@ -219,6 +462,7 @@ class GeminiLiveService {
 
       try {
         _channel!.sink.add(jsonEncode(frame));
+        _lastAudioSentAt = DateTime.now();
         _sentChunksCount++;
         if (_sentChunksCount % 20 == 0) {
           debugPrint('[GeminiLive] Streamed $_sentChunksCount audio chunks to proxy');
@@ -229,15 +473,24 @@ class GeminiLiveService {
     }
   }
 
-  Future<void> disconnect() async {
+  Future<void> disconnect({bool resetState = true}) async {
+    _autoReconnectEnabled = false;
+    _connectionToken++;
+    _cancelActiveTimers();
     _isConnected = false;
     _connectedController.add(false);
+    if (resetState) {
+      _setState(LiveTranscriptionState.disabled);
+    }
     _pcmBuffer.clear();
     _bufferedBytes = 0;
     _sentChunksCount = 0;
-    await _sub?.cancel();
+    _lastAudioSentAt = null;
+    final oldSub = _sub;
+    final oldChannel = _channel;
     _sub = null;
-    await _channel?.sink.close();
     _channel = null;
+    await oldSub?.cancel();
+    await oldChannel?.sink.close();
   }
 }

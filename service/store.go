@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -498,19 +499,55 @@ func (f *FirestoreStore) GetSegments(ctx context.Context, sessionID string) ([]S
 	return segments, nil
 }
 
-func (f *FirestoreStore) GetSessionDetail(ctx context.Context, id string) (*SessionDetail, error) {
-	session, err := f.GetSession(ctx, id)
-	if err != nil {
-		return nil, err
+// loadSessionDetail fetches session metadata and segments concurrently, canceling
+// the sibling read on error and preserving sessionErr precedence over segmentsErr.
+func loadSessionDetail(
+	ctx context.Context,
+	id string,
+	getSession func(context.Context, string) (*Session, error),
+	getSegments func(context.Context, string) ([]Segment, error),
+) (*SessionDetail, error) {
+	childCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		session     *Session
+		sessionErr  error
+		segments    []Segment
+		segmentsErr error
+		wg          sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		session, sessionErr = getSession(childCtx, id)
+		if sessionErr != nil {
+			cancel()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		segments, segmentsErr = getSegments(childCtx, id)
+		if segmentsErr != nil {
+			cancel()
+		}
+	}()
+	wg.Wait()
+
+	if sessionErr != nil && (segmentsErr == nil || !errors.Is(sessionErr, context.Canceled) || errors.Is(segmentsErr, context.Canceled)) {
+		return nil, sessionErr
 	}
-	segments, err := f.GetSegments(ctx, id)
-	if err != nil {
-		return nil, err
+	if segmentsErr != nil {
+		return nil, segmentsErr
 	}
 	return &SessionDetail{
 		Session:  *session,
 		Segments: ApplySpeakerLabels(session, segments),
 	}, nil
+}
+
+func (f *FirestoreStore) GetSessionDetail(ctx context.Context, id string) (*SessionDetail, error) {
+	return loadSessionDetail(ctx, id, f.GetSession, f.GetSegments)
 }
 
 func (f *FirestoreStore) DeleteSession(ctx context.Context, id string) error {
