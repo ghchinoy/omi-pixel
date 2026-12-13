@@ -272,7 +272,17 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	if sessions == nil {
 		sessions = []*Session{}
 	}
-	respondJSON(w, http.StatusOK, sessions)
+	list := make([]*Session, 0, len(sessions))
+	for _, sess := range sessions {
+		if sess == nil {
+			continue
+		}
+		item := cloneSession(sess)
+		item.HasSmartTranscript = item.HasSmartTranscript || strings.TrimSpace(item.SmartTranscript) != ""
+		item.SmartTranscript = ""
+		list = append(list, item)
+	}
+	respondJSON(w, http.StatusOK, list)
 }
 
 func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
@@ -581,6 +591,7 @@ func (s *Server) runDiarizationAndPersist(
 	}
 	if diarized.SmartTranscript != "" {
 		session.SmartTranscript = diarized.SmartTranscript
+		session.HasSmartTranscript = strings.TrimSpace(session.SmartTranscript) != ""
 	}
 	if len(diarized.Segments) > 0 {
 		lastSeg := diarized.Segments[len(diarized.Segments)-1]

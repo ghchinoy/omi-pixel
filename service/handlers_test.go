@@ -1628,6 +1628,243 @@ func TestWebSPALiveRegionMarkup(t *testing.T) {
 	}
 }
 
+func TestListSessionsOmitsSmartTranscriptAndPreservesDetail(t *testing.T) {
+	ctx := t.Context()
+	store := NewMemoryStore()
+	auth, err := NewAuthenticator(ctx, "test-proj", store, true)
+	if err != nil {
+		t.Fatalf("NewAuthenticator failed: %v", err)
+	}
+	spaTmpl, err := web.ParseTemplates()
+	if err != nil {
+		t.Fatalf("ParseTemplates failed: %v", err)
+	}
+
+	now := time.Now().UTC()
+	smartText := "We decided to move the design review to Thursday at 3:00 PM."
+	legacySmartText := "Legacy smart transcript prose from before transcription_mode was recorded."
+
+	seedSessions := []*Session{
+		{
+			ID:                "sess_smart_standard",
+			OwnerUID:          "dev-user-uid",
+			DeviceID:          "omi_cv1",
+			Title:             "Standard Smart Session",
+			Summary:           "Moved design review to Thursday.",
+			Status:            StatusCompleted,
+			Language:          "en",
+			TranscriptionMode: "smart",
+			SmartTranscript:   smartText,
+			DurationSeconds:   42.0,
+			StartedAt:         now.Add(-3 * time.Minute),
+			CreatedAt:         now.Add(-3 * time.Minute),
+		},
+		{
+			ID:                "sess_smart_legacy",
+			OwnerUID:          "dev-user-uid",
+			DeviceID:          "omi_devkit",
+			Title:             "Legacy Smart Session",
+			Summary:           "Legacy session without transcription_mode.",
+			Status:            StatusCompleted,
+			Language:          "en",
+			TranscriptionMode: "",
+			SmartTranscript:   legacySmartText,
+			DurationSeconds:   65.0,
+			StartedAt:         now.Add(-2 * time.Minute),
+			CreatedAt:         now.Add(-2 * time.Minute),
+		},
+		{
+			ID:                "sess_verbatim_plain",
+			OwnerUID:          "dev-user-uid",
+			DeviceID:          "omi_cv1",
+			Title:             "Verbatim Session",
+			Summary:           "Plain verbatim conversation.",
+			Status:            StatusCompleted,
+			Language:          "en",
+			TranscriptionMode: "verbatim",
+			SmartTranscript:   "   \n\t  ",
+			DurationSeconds:   18.0,
+			StartedAt:         now.Add(-1 * time.Minute),
+			CreatedAt:         now.Add(-1 * time.Minute),
+		},
+	}
+	for _, s := range seedSessions {
+		if err := store.SaveSession(ctx, s); err != nil {
+			t.Fatalf("SaveSession(%s) failed: %v", s.ID, err)
+		}
+	}
+	if err := store.SaveSegments(ctx, "sess_smart_standard", []Segment{
+		{Speaker: "Speaker 1", SpeakerID: 0, Text: "Let us meet Tuesday, wait, Thursday at 3 PM.", Start: 0, End: 5.2},
+	}); err != nil {
+		t.Fatalf("SaveSegments failed: %v", err)
+	}
+
+	server := NewServer(store, &NoopAudioStore{}, nil, nil, auth, spaTmpl, web.DefaultWebConfig)
+	handler := server.Routes()
+
+	// 1. GET /api/sessions must omit smart_transcript and expose has_smart_transcript
+	req := httptest.NewRequest(http.MethodGet, "/api/sessions", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/sessions status = %d, want %d (body: %s)", rec.Code, http.StatusOK, rec.Body.String())
+	}
+
+	var rawItems []map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &rawItems); err != nil {
+		t.Fatalf("Unmarshal raw /api/sessions failed: %v", err)
+	}
+	if len(rawItems) != 3 {
+		t.Fatalf("len(rawItems) = %d, want 3", len(rawItems))
+	}
+
+	byID := make(map[string]map[string]any, len(rawItems))
+	for _, item := range rawItems {
+		id, _ := item["id"].(string)
+		byID[id] = item
+		if val, exists := item["smart_transcript"]; exists {
+			t.Errorf("GET /api/sessions item %q unexpectedly included smart_transcript=%v", id, val)
+		}
+	}
+
+	if got, _ := byID["sess_smart_standard"]["has_smart_transcript"].(bool); !got {
+		t.Errorf("sess_smart_standard has_smart_transcript = %v, want true", byID["sess_smart_standard"]["has_smart_transcript"])
+	}
+	if got, _ := byID["sess_smart_legacy"]["has_smart_transcript"].(bool); !got {
+		t.Errorf("sess_smart_legacy has_smart_transcript = %v, want true", byID["sess_smart_legacy"]["has_smart_transcript"])
+	}
+	if got, ok := byID["sess_verbatim_plain"]["has_smart_transcript"].(bool); !ok || got {
+		t.Errorf("sess_verbatim_plain has_smart_transcript = %v (present=%v), want false", byID["sess_verbatim_plain"]["has_smart_transcript"], ok)
+	}
+
+	// 2. GET /api/sessions/{id} must still return the full smart_transcript unchanged (proving MemoryStore was not mutated)
+	for id, wantTranscript := range map[string]string{
+		"sess_smart_standard": smartText,
+		"sess_smart_legacy":   legacySmartText,
+	} {
+		req = httptest.NewRequest(http.MethodGet, "/api/sessions/"+id, nil)
+		rec = httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/sessions/%s status = %d, want %d", id, rec.Code, http.StatusOK)
+		}
+		var detail SessionDetail
+		if err := json.NewDecoder(rec.Body).Decode(&detail); err != nil {
+			t.Fatalf("Decode(/api/sessions/%s) failed: %v", id, err)
+		}
+		if detail.SmartTranscript != wantTranscript {
+			t.Errorf("GET /api/sessions/%s smart_transcript = %q, want %q", id, detail.SmartTranscript, wantTranscript)
+		}
+		if !detail.HasSmartTranscript {
+			t.Errorf("GET /api/sessions/%s has_smart_transcript = false, want true", id)
+		}
+		if id == "sess_smart_standard" && len(detail.Segments) != 1 {
+			t.Errorf("GET /api/sessions/%s len(segments) = %d, want 1", id, len(detail.Segments))
+		}
+	}
+
+	// 3. Web SPA list badge check must evaluate has_smart_transcript
+	req = httptest.NewRequest(http.MethodGet, "/", nil)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / status = %d, want %d", rec.Code, http.StatusOK)
+	}
+	wantBadgeCheck := `s.transcription_mode === "smart" || Boolean(s.has_smart_transcript) || Boolean(s.smart_transcript)`
+	if !strings.Contains(rec.Body.String(), wantBadgeCheck) {
+		t.Errorf("GET / SPA template missing updated SMART badge check %q", wantBadgeCheck)
+	}
+}
+
+func TestListSessionsPayloadSizeRegression(t *testing.T) {
+	ctx := t.Context()
+	store := NewMemoryStore()
+	auth, err := NewAuthenticator(ctx, "test-proj", store, true)
+	if err != nil {
+		t.Fatalf("NewAuthenticator failed: %v", err)
+	}
+	spaTmpl, err := web.ParseTemplates()
+	if err != nil {
+		t.Fatalf("ParseTemplates failed: %v", err)
+	}
+
+	const (
+		sessionCount   = 50
+		transcriptSize = 10240
+		maxListBytes   = 40 * 1024
+	)
+	largeTranscript := strings.Repeat("a", transcriptSize)
+	now := time.Now().UTC()
+
+	baselineSessions := make([]*Session, 0, sessionCount)
+	for i := 0; i < sessionCount; i++ {
+		s := &Session{
+			ID:                 "sess_bench_" + string(rune('a'+i/26)) + string(rune('a'+i%26)),
+			OwnerUID:           "dev-user-uid",
+			OwnerEmail:         "dev@example.com",
+			DeviceID:           "omi_cv1_001",
+			Title:              "Weekly Architecture & Product Sync",
+			Summary:            "Reviewed API latency, payload budgets, and mobile cache serialization.",
+			AudioURL:           "gs://bucket/audio/sess.wav",
+			HasAudio:           true,
+			Status:             StatusCompleted,
+			Language:           "en",
+			TranscriptionMode:  "smart",
+			SmartTranscript:    largeTranscript,
+			HasSmartTranscript: true,
+			DurationSeconds:    900.0,
+			StartedAt:          now.Add(-time.Duration(i) * time.Minute),
+			CreatedAt:          now.Add(-time.Duration(i) * time.Minute),
+		}
+		if err := store.SaveSession(ctx, s); err != nil {
+			t.Fatalf("SaveSession(%d) failed: %v", i, err)
+		}
+		baselineSessions = append(baselineSessions, s)
+	}
+
+	baselineBytes, err := json.Marshal(baselineSessions)
+	if err != nil {
+		t.Fatalf("Marshal baseline failed: %v", err)
+	}
+
+	server := NewServer(store, &NoopAudioStore{}, nil, nil, auth, spaTmpl, web.DefaultWebConfig)
+	handler := server.Routes()
+
+	req := httptest.NewRequest(http.MethodGet, "/api/sessions", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/sessions status = %d, want %d", rec.Code, http.StatusOK)
+	}
+
+	listBytes := rec.Body.Len()
+	reductionPct := (1.0 - float64(listBytes)/float64(len(baselineBytes))) * 100.0
+	t.Logf("GET /api/sessions payload: %d bytes (baseline with smart_transcript: %d bytes, reduction: %.1f%%)", listBytes, len(baselineBytes), reductionPct)
+
+	if len(baselineBytes) <= 500*1024 {
+		t.Fatalf("baseline payload = %d bytes, expected > 500 KB", len(baselineBytes))
+	}
+	if listBytes > maxListBytes {
+		t.Fatalf("GET /api/sessions payload = %d bytes, exceeds %d byte budget", listBytes, maxListBytes)
+	}
+
+	var decoded []Session
+	if err := json.Unmarshal(rec.Body.Bytes(), &decoded); err != nil {
+		t.Fatalf("Unmarshal response failed: %v", err)
+	}
+	if len(decoded) != sessionCount {
+		t.Fatalf("len(decoded) = %d, want %d", len(decoded), sessionCount)
+	}
+	for _, s := range decoded {
+		if !s.HasSmartTranscript {
+			t.Errorf("session %s has_smart_transcript = false, want true", s.ID)
+		}
+		if s.SmartTranscript != "" {
+			t.Errorf("session %s unexpectedly included %d bytes of smart_transcript", s.ID, len(s.SmartTranscript))
+		}
+	}
+}
+
 type delayedStore struct {
 	*MemoryStore
 

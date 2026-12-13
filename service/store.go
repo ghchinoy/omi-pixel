@@ -55,6 +55,7 @@ type Session struct {
 	Language              string            `json:"language" firestore:"language"`
 	TranscriptionMode     string            `json:"transcription_mode,omitempty" firestore:"transcription_mode,omitempty"`
 	SmartTranscript       string            `json:"smart_transcript,omitempty" firestore:"smart_transcript,omitempty"`
+	HasSmartTranscript    bool              `json:"has_smart_transcript" firestore:"-"`
 	DurationSeconds       float64           `json:"duration_seconds" firestore:"duration_seconds"`
 	StartedAt             time.Time         `json:"started_at" firestore:"started_at"`
 	FinishedAt            *time.Time        `json:"finished_at,omitempty" firestore:"finished_at,omitempty"`
@@ -236,6 +237,7 @@ func (m *MemoryStore) GetSession(_ context.Context, id string) (*Session, error)
 	}
 	clone := cloneSession(s)
 	clone.HasAudio = clone.AudioURL != ""
+	clone.HasSmartTranscript = strings.TrimSpace(clone.SmartTranscript) != ""
 	return clone, nil
 }
 
@@ -252,6 +254,7 @@ func (m *MemoryStore) ListSessions(_ context.Context, filter SessionFilter, limi
 		}
 		clone := cloneSession(s)
 		clone.HasAudio = clone.AudioURL != ""
+		clone.HasSmartTranscript = strings.TrimSpace(clone.SmartTranscript) != ""
 		list = append(list, clone)
 	}
 	// Sort newest first
@@ -402,6 +405,7 @@ func (f *FirestoreStore) GetSession(ctx context.Context, id string) (*Session, e
 		return nil, fmt.Errorf("failed to parse session %s: %w", id, err)
 	}
 	session.HasAudio = session.AudioURL != ""
+	session.HasSmartTranscript = strings.TrimSpace(session.SmartTranscript) != ""
 	return &session, nil
 }
 
@@ -437,6 +441,7 @@ func (f *FirestoreStore) ListSessions(ctx context.Context, filter SessionFilter,
 			continue
 		}
 		s.HasAudio = s.AudioURL != ""
+		s.HasSmartTranscript = strings.TrimSpace(s.SmartTranscript) != ""
 		sessions = append(sessions, &s)
 		if len(sessions) >= limit {
 			break
