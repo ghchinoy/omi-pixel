@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/session.dart';
+import '../services/gemini_live_service.dart';
 import '../services/session_manager.dart';
 import '../theme/lustrous_theme.dart';
 import 'session_detail_screen.dart';
@@ -30,6 +31,7 @@ class _LiveScreenState extends State<LiveScreen> with SingleTickerProviderStateM
   late AnimationController _pulseController;
   StreamSubscription? _transcriptSub;
   StreamSubscription? _warningSub;
+  StreamSubscription<RecordingAudioHealth>? _audioHealthSub;
   bool _stopping = false;
   bool _confirmDialogOpen = false;
   String? _foregroundWarning;
@@ -56,6 +58,18 @@ class _LiveScreenState extends State<LiveScreen> with SingleTickerProviderStateM
       );
     });
 
+    _audioHealthSub = SessionManager.instance.audioHealthStream.listen((health) {
+      if (!mounted) return;
+      // Auto-clear transient audio warnings once BLE audio is healthy again,
+      // while leaving any foreground service startup warning intact.
+      if (_foregroundWarning != null &&
+          _foregroundWarning != SessionManager.instance.lastForegroundServiceError &&
+          !health.hasWarning &&
+          health.bytesReceived > 0) {
+        setState(() => _foregroundWarning = null);
+      }
+    });
+
     _transcriptSub = SessionManager.instance.transcriptStream.listen((_) {
       _scrollToBottom();
     });
@@ -79,6 +93,7 @@ class _LiveScreenState extends State<LiveScreen> with SingleTickerProviderStateM
     _pulseController.dispose();
     _transcriptSub?.cancel();
     _warningSub?.cancel();
+    _audioHealthSub?.cancel();
     _scrollController.dispose();
     super.dispose();
   }
@@ -239,6 +254,45 @@ class _LiveScreenState extends State<LiveScreen> with SingleTickerProviderStateM
                     ],
                   ),
                 ),
+              // Reassuring live-preview reconnect/pause banner (distinct from BLE audio capture)
+              StreamBuilder<LiveTranscriptionState>(
+                stream: SessionManager.instance.liveTranscriptionStateStream,
+                initialData: SessionManager.instance.currentLiveTranscriptionState,
+                builder: (context, liveSnap) {
+                  final liveState = liveSnap.data ?? LiveTranscriptionState.disabled;
+                  if (liveState != LiveTranscriptionState.reconnecting &&
+                      liveState != LiveTranscriptionState.paused) {
+                    return const SizedBox.shrink();
+                  }
+                  final isReconnecting = liveState == LiveTranscriptionState.reconnecting;
+                  final bannerText = isReconnecting
+                      ? 'Live transcription reconnecting — audio is still recording safely and will be fully transcribed on Finish.'
+                      : 'Live transcription paused — audio is still recording safely and will be fully transcribed on Finish.';
+                  return Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                    color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.85),
+                    child: Row(
+                      children: [
+                        Icon(
+                          isReconnecting ? Icons.sync : Icons.cloud_off_outlined,
+                          color: theme.colorScheme.onSurfaceVariant,
+                          size: 18,
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            bannerText,
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: theme.colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  );
+                },
+              ),
               // Timer & Audio Health Banner
               Container(
                 padding: const EdgeInsets.symmetric(vertical: 20, horizontal: 16),
@@ -269,24 +323,33 @@ class _LiveScreenState extends State<LiveScreen> with SingleTickerProviderStateM
                         final health = healthSnap.data ?? const RecordingAudioHealth();
                         final isDisconnected = !health.bleConnected;
                         final isStalled = health.stalled;
+                        final isQuiet = health.quiet && !isDisconnected && !isStalled;
 
                         final Color pillColor = isDisconnected
                             ? lustrous.danger
                             : (isStalled
                                 ? lustrous.warning
-                                : (health.bytesReceived > 0 ? lustrous.positive : theme.colorScheme.primary));
+                                : (isQuiet
+                                    ? theme.colorScheme.onSurfaceVariant
+                                    : (health.bytesReceived > 0
+                                        ? lustrous.positive
+                                        : theme.colorScheme.primary)));
                         final IconData pillIcon = isDisconnected
                             ? Icons.bluetooth_disabled
-                            : (isStalled ? Icons.warning_amber_rounded : Icons.graphic_eq);
+                            : (isStalled
+                                ? Icons.warning_amber_rounded
+                                : (isQuiet ? Icons.hearing : Icons.graphic_eq));
                         final String pillText = isDisconnected
                             ? 'Omi disconnected • ${_formatBytes(health.bytesReceived)} captured'
                             : (isStalled
                                 ? (health.bytesReceived == 0
                                     ? 'No audio received from Omi (0 B)'
                                     : 'Audio stream stalled • ${_formatBytes(health.bytesReceived)}')
-                                : (health.bytesReceived > 0
-                                    ? 'Audio active • ${_formatBytes(health.bytesReceived)} (${health.packetCount} pkts)'
-                                    : 'Waiting for Omi audio...'));
+                                : (isQuiet
+                                    ? 'Listening (quiet) • ${_formatBytes(health.bytesReceived)}'
+                                    : (health.bytesReceived > 0
+                                        ? 'Audio active • ${_formatBytes(health.bytesReceived)} (${health.packetCount} pkts)'
+                                        : 'Waiting for Omi audio...')));
 
                         return Column(
                           mainAxisSize: MainAxisSize.min,
@@ -309,12 +372,37 @@ class _LiveScreenState extends State<LiveScreen> with SingleTickerProviderStateM
                                   },
                                 ),
                                 const SizedBox(width: 8),
-                                Text(
-                                  'Gemini Transcribe Live 1',
-                                  style: theme.textTheme.bodySmall?.copyWith(
-                                    color: theme.colorScheme.onSurfaceVariant,
-                                    fontWeight: FontWeight.w500,
-                                  ),
+                                StreamBuilder<LiveTranscriptionState>(
+                                  stream: SessionManager.instance.liveTranscriptionStateStream,
+                                  initialData: SessionManager.instance.currentLiveTranscriptionState,
+                                  builder: (context, liveSnap) {
+                                    final liveState = liveSnap.data ?? LiveTranscriptionState.connected;
+                                    final String label;
+                                    switch (liveState) {
+                                      case LiveTranscriptionState.connecting:
+                                        label = 'Connecting live preview…';
+                                        break;
+                                      case LiveTranscriptionState.reconnecting:
+                                        label = 'Live preview reconnecting…';
+                                        break;
+                                      case LiveTranscriptionState.paused:
+                                        label = 'Live preview paused';
+                                        break;
+                                      case LiveTranscriptionState.disabled:
+                                        label = 'Gemini Transcribe Live 1 (offline)';
+                                        break;
+                                      case LiveTranscriptionState.connected:
+                                        label = 'Gemini Transcribe Live 1';
+                                        break;
+                                    }
+                                    return Text(
+                                      label,
+                                      style: theme.textTheme.bodySmall?.copyWith(
+                                        color: theme.colorScheme.onSurfaceVariant,
+                                        fontWeight: FontWeight.w500,
+                                      ),
+                                    );
+                                  },
                                 ),
                               ],
                             ),
