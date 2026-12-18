@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 import '../services/auth_service.dart';
+import '../theme/lustrous_theme.dart';
 
 class LoginScreen extends StatefulWidget {
   final VoidCallback? onSignedIn;
@@ -45,56 +46,82 @@ class _LoginScreenState extends State<LoginScreen> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final lustrous = LustrousColors.of(context);
 
     return Scaffold(
       appBar: AppBar(
         title: const Text('Sign In'),
       ),
-      body: Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24.0),
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(
-                Icons.lock_person,
-                size: 72,
-                color: theme.colorScheme.primary,
+      body: ValueListenableBuilder<BackendAuthMode>(
+        valueListenable: AuthService.instance.authModeNotifier,
+        builder: (context, authMode, _) {
+          final isLocalNoAuth = authMode == BackendAuthMode.localNoAuth;
+          final isReady = AuthService.instance.isFirebaseConfigured;
+
+          return Center(
+            child: Padding(
+              padding: const EdgeInsets.all(24.0),
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Icon(
+                    isLocalNoAuth ? Icons.lock_open_rounded : Icons.lock_person,
+                    size: 72,
+                    color: isLocalNoAuth ? lustrous.positive : theme.colorScheme.primary,
+                  ),
+                  const SizedBox(height: 24),
+                  Text(
+                    isLocalNoAuth
+                        ? 'Local No-Auth Mode'
+                        : 'Omi Pixel Authentication',
+                    style: theme.textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.bold),
+                    textAlign: TextAlign.center,
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    isLocalNoAuth
+                        ? 'Your backend has AUTH_DISABLED=true. Google Sign-In is not required.'
+                        : (isReady
+                            ? 'Sign in with your authorized Google account to connect to Cloud Run live transcription and diarization services.'
+                            : (AuthService.instance.lastConfigError ??
+                                'Firebase is not configured yet. Enter your Cloud Run URL in Settings and tap Test Connection or Save first.')),
+                    style: theme.textTheme.bodyMedium?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+                    textAlign: TextAlign.center,
+                  ),
+                  const SizedBox(height: 32),
+                  if (_errorMessage != null) ...[
+                    Text(
+                      _errorMessage!,
+                      style: TextStyle(color: theme.colorScheme.error),
+                      textAlign: TextAlign.center,
+                    ),
+                    const SizedBox(height: 16),
+                  ],
+                  if (isLocalNoAuth)
+                    FilledButton(
+                      onPressed: () => Navigator.pop(context),
+                      child: const Text('Back to Settings'),
+                    )
+                  else
+                    FilledButton.icon(
+                      onPressed: (_loading || !isReady) ? null : _handleGoogleSignIn,
+                      icon: _loading
+                          ? const SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.login),
+                      label: const Text('Sign in with Google'),
+                      style: FilledButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 14),
+                      ),
+                    ),
+                ],
               ),
-              const SizedBox(height: 24),
-              Text(
-                'Omi Pixel Authentication',
-                style: theme.textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.bold),
-                textAlign: TextAlign.center,
-              ),
-              const SizedBox(height: 12),
-              Text(
-                'Sign in with your authorized Google account to connect to Cloud Run live transcription and diarization services.',
-                style: theme.textTheme.bodyMedium?.copyWith(color: theme.colorScheme.onSurfaceVariant),
-                textAlign: TextAlign.center,
-              ),
-              const SizedBox(height: 32),
-              if (_errorMessage != null) ...[
-                Text(
-                  _errorMessage!,
-                  style: TextStyle(color: theme.colorScheme.error),
-                  textAlign: TextAlign.center,
-                ),
-                const SizedBox(height: 16),
-              ],
-              FilledButton.icon(
-                onPressed: _loading ? null : _handleGoogleSignIn,
-                icon: _loading
-                    ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
-                    : const Icon(Icons.login),
-                label: const Text('Sign in with Google'),
-                style: FilledButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 14),
-                ),
-              ),
-            ],
-          ),
-        ),
+            ),
+          );
+        },
       ),
     );
   }

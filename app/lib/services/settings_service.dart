@@ -14,6 +14,7 @@ class SettingsService {
   static const String _keyLiveTranscriptionMode = 'live_transcription_mode';
   static const String _keyThemeMode = 'theme_mode';
   static const String _keyHardwareButtonEnabled = 'hardware_button_enabled';
+  static const String _keyOnboardingSkipped = 'onboarding_skipped';
 
   static const String defaultSummaryModel = 'gemini-4-hydrogen';
   static const List<String> supportedSummaryModels = [
@@ -23,6 +24,7 @@ class SettingsService {
 
   final ValueNotifier<ThemeMode> themeModeNotifier = ValueNotifier<ThemeMode>(ThemeMode.system);
   final ValueNotifier<String> liveModeNotifier = ValueNotifier<String>('verbatim');
+  final ValueNotifier<String> cloudRunUrlNotifier = ValueNotifier<String>('');
 
   SharedPreferences? _prefs;
 
@@ -30,6 +32,7 @@ class SettingsService {
     _prefs = await SharedPreferences.getInstance();
     themeModeNotifier.value = _parseThemeMode(themeModePreference);
     liveModeNotifier.value = liveTranscriptionMode;
+    cloudRunUrlNotifier.value = cloudRunUrl;
   }
 
   static ThemeMode _parseThemeMode(String pref) {
@@ -57,7 +60,13 @@ class SettingsService {
       url = url.substring(0, url.length - 1);
     }
     _prefs?.setString(_keyCloudRunUrl, url);
+    cloudRunUrlNotifier.value = url;
   }
+
+  bool get onboardingSkipped => _prefs?.getBool(_keyOnboardingSkipped) ?? false;
+  set onboardingSkipped(bool value) => _prefs?.setBool(_keyOnboardingSkipped, value);
+
+  bool get shouldShowSetupWizard => cloudRunUrl.isEmpty && !onboardingSkipped;
 
   String get liveModel => _prefs?.getString(_keyLiveModel) ?? 'gemini-transcribe-live-1';
   set liveModel(String value) => _prefs?.setString(_keyLiveModel, value.trim());

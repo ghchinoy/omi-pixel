@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
@@ -18,8 +19,14 @@ import 'login_screen.dart';
 
 class SettingsScreen extends StatefulWidget {
   static const String appVersion = String.fromEnvironment('APP_VERSION', defaultValue: '0.5.1+14');
+  final Future<http.Response> Function(Uri uri)? httpGet;
+  final Future<void> Function(FirebaseOptions options)? initializeFirebase;
 
-  const SettingsScreen({super.key});
+  const SettingsScreen({
+    super.key,
+    this.httpGet,
+    this.initializeFirebase,
+  });
 
   @override
   State<SettingsScreen> createState() => _SettingsScreenState();
@@ -37,6 +44,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _generateSummary = true;
   bool _hardwareButtonEnabled = true;
   bool _testingConnection = false;
+  bool _savingSettings = false;
   String? _connectionStatusMessage;
   bool _connectionSuccess = false;
   String? _backendVersion;
@@ -86,11 +94,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   Future<void> _fetchBackendVersion(String baseUrl) async {
     try {
-      var endpoint = baseUrl.trim();
-      while (endpoint.endsWith('/')) {
-        endpoint = endpoint.substring(0, endpoint.length - 1);
-      }
-      final resp = await http.get(Uri.parse('$endpoint/api/health')).timeout(const Duration(seconds: 5));
+      final endpoint = AuthService.normalizeBaseUrl(baseUrl);
+      if (endpoint.isEmpty) return;
+      final getter = widget.httpGet ?? (u) => http.get(u).timeout(const Duration(seconds: 5));
+      final resp = await getter(Uri.parse('$endpoint/api/health'));
       if (resp.statusCode == 200 && mounted) {
         final data = jsonDecode(resp.body) as Map<String, dynamic>;
         final ver = data['version'] as String?;
@@ -182,23 +189,90 @@ class _SettingsScreenState extends State<SettingsScreen> {
     if (mounted) setState(() {});
   }
 
-  void _saveSettings() {
+  String _formatBootstrapStatus(BackendBootstrapResult result) {
+    final verSuffix = result.backendVersion != null ? ' (v${result.backendVersion})' : '';
+    if (!result.reachable) {
+      return result.errorMessage ?? 'Connection failed';
+    }
+    switch (result.authMode) {
+      case BackendAuthMode.localNoAuth:
+        return 'Backend reachable$verSuffix • Local No-Auth Mode (sign-in skipped)';
+      case BackendAuthMode.firebaseConfigured:
+        final project = result.projectId != null ? ' (${result.projectId})' : '';
+        final switchedPrefix = result.switchedBackend ? 'Switched backend • ' : '';
+        return '${switchedPrefix}Cloud Run reachable$verSuffix • Firebase configured$project';
+      case BackendAuthMode.configurationError:
+        return result.errorMessage ?? 'Backend reachable$verSuffix, but Firebase config failed';
+      case BackendAuthMode.unconfigured:
+        return 'Backend reachable$verSuffix';
+    }
+  }
+
+  Future<void> _saveSettings({bool popOnComplete = false}) async {
+    if (_savingSettings) return;
+    setState(() => _savingSettings = true);
+
     final s = SettingsService.instance;
-    s.cloudRunUrl = _cloudRunUrlController.text;
+    final urlStr = AuthService.normalizeBaseUrl(_cloudRunUrlController.text);
+    s.cloudRunUrl = urlStr;
     s.preferredLanguage = _selectedLanguage;
     s.liveTranscriptionMode = _selectedLiveMode;
     s.summaryModel = _selectedSummaryModel;
     s.themeModePreference = _selectedThemeMode;
     s.generateSummary = _generateSummary;
     s.hardwareButtonEnabled = _hardwareButtonEnabled;
+    if (urlStr.isNotEmpty) {
+      s.onboardingSkipped = true;
+    }
 
+    String snackMessage = 'Settings saved successfully';
+    bool snackPositive = true;
+
+    try {
+      if (urlStr.isEmpty) {
+        await AuthService.instance.clearRuntimeConfig();
+      } else {
+        final result = await AuthService.instance.bootstrapFromBackend(
+          urlStr,
+          httpGet: widget.httpGet,
+          initializeFirebase: widget.initializeFirebase,
+        );
+        if (mounted) {
+          setState(() {
+            _backendVersion = result.backendVersion ?? _backendVersion;
+            _connectionStatusMessage = _formatBootstrapStatus(result);
+            _connectionSuccess = result.isReady;
+          });
+        }
+        if (result.isReady) {
+          SessionManager.instance.refreshSessions();
+          snackMessage = result.authMode == BackendAuthMode.localNoAuth
+              ? 'Settings saved • Local No-Auth Mode active'
+              : 'Settings saved • Firebase configured';
+        } else {
+          snackPositive = false;
+          snackMessage = result.reachable
+              ? 'Settings saved • ${result.errorMessage ?? "Auth config incomplete"}'
+              : 'Settings saved (backend unreachable — offline mode)';
+        }
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _savingSettings = false);
+      }
+    }
+
+    if (!mounted) return;
     final lustrous = LustrousColors.of(context);
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: const Text('Settings saved successfully'),
-        backgroundColor: lustrous.positive,
+        content: Text(snackMessage),
+        backgroundColor: snackPositive ? lustrous.positive : lustrous.warning,
       ),
     );
+    if (popOnComplete && Navigator.canPop(context)) {
+      Navigator.pop(context);
+    }
   }
 
   Future<void> _testCloudRun() async {
@@ -217,52 +291,133 @@ class _SettingsScreenState extends State<SettingsScreen> {
     });
 
     try {
-      var endpoint = urlStr;
-      while (endpoint.endsWith('/')) {
-        endpoint = endpoint.substring(0, endpoint.length - 1);
-      }
-      final resp = await http.get(Uri.parse('$endpoint/api/health')).timeout(const Duration(seconds: 6));
-      if (resp.statusCode == 200) {
-        String? ver;
-        try {
-          final data = jsonDecode(resp.body) as Map<String, dynamic>;
-          ver = data['version'] as String?;
-        } catch (_) {}
-
-        // Universal APK bootstrap: fetch public Firebase config from backend if not baked in
-        bool bootstrappedAuth = false;
-        if (!AuthService.instance.isAvailable) {
-          bootstrappedAuth = await AuthService.instance.configureFromBackend(endpoint);
-        }
-
-        if (!mounted) return;
-        setState(() {
-          _backendVersion = ver ?? _backendVersion;
-          _connectionStatusMessage = ver != null
-              ? (bootstrappedAuth
-                  ? 'Cloud Run reachable (v$ver) • Firebase configured!'
-                  : 'Cloud Run service reachable! (v$ver)')
-              : (bootstrappedAuth
-                  ? 'Cloud Run reachable • Firebase configured!'
-                  : 'Cloud Run service reachable!');
-          _connectionSuccess = true;
-        });
-      } else {
-        setState(() {
-          _connectionStatusMessage = 'Service returned HTTP ${resp.statusCode}';
-          _connectionSuccess = false;
-        });
-      }
+      final result = await AuthService.instance.bootstrapFromBackend(
+        urlStr,
+        httpGet: widget.httpGet,
+        initializeFirebase: widget.initializeFirebase,
+      );
+      if (!mounted) return;
+      setState(() {
+        _backendVersion = result.backendVersion ?? _backendVersion;
+        _connectionStatusMessage = _formatBootstrapStatus(result);
+        _connectionSuccess = result.isReady;
+      });
     } catch (e) {
+      if (!mounted) return;
       setState(() {
         _connectionStatusMessage = 'Connection failed: $e';
         _connectionSuccess = false;
       });
     } finally {
-      setState(() {
-        _testingConnection = false;
-      });
+      if (mounted) {
+        setState(() {
+          _testingConnection = false;
+        });
+      }
     }
+  }
+
+  Widget _buildAuthenticationCard(BuildContext context) {
+    final theme = Theme.of(context);
+    final lustrous = LustrousColors.of(context);
+
+    return ValueListenableBuilder<BackendAuthMode>(
+      valueListenable: AuthService.instance.authModeNotifier,
+      builder: (context, authMode, _) {
+        if (authMode == BackendAuthMode.localNoAuth) {
+          return Card(
+            color: lustrous.positiveContainer.withValues(alpha: 0.4),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(14),
+              side: BorderSide(color: lustrous.positive.withValues(alpha: 0.45)),
+            ),
+            child: ListTile(
+              leading: Icon(
+                Icons.lock_open_rounded,
+                color: lustrous.positive,
+                size: 32,
+              ),
+              title: const Text(
+                'Local No-Auth Mode',
+                style: TextStyle(fontWeight: FontWeight.bold),
+              ),
+              subtitle: const Text(
+                'Backend has AUTH_DISABLED=true. Google Sign-In is not required.',
+              ),
+            ),
+          );
+        }
+
+        if (authMode == BackendAuthMode.firebaseConfigured &&
+            AuthService.instance.isAvailable) {
+          final signedIn = AuthService.instance.isSignedIn;
+          return Card(
+            child: ListTile(
+              leading: Icon(
+                signedIn ? Icons.account_circle : Icons.no_accounts,
+                color: signedIn
+                    ? lustrous.positive
+                    : theme.colorScheme.onSurfaceVariant,
+                size: 36,
+              ),
+              title: Text(
+                AuthService.instance.currentUser?.displayName ??
+                    (signedIn ? 'Signed In' : 'Not signed in'),
+                style: const TextStyle(fontWeight: FontWeight.bold),
+              ),
+              subtitle: Text(
+                AuthService.instance.currentUser?.email ??
+                    'Sign in to access authorized Cloud Run endpoints',
+              ),
+              trailing: signedIn
+                  ? OutlinedButton(
+                      onPressed: () async {
+                        await AuthService.instance.signOut();
+                        if (mounted) setState(() {});
+                      },
+                      child: const Text('Sign Out'),
+                    )
+                  : FilledButton(
+                      onPressed: () async {
+                        await Navigator.push(
+                          context,
+                          MaterialPageRoute(builder: (_) => const LoginScreen()),
+                        );
+                        if (mounted) setState(() {});
+                      },
+                      child: const Text('Sign In'),
+                    ),
+            ),
+          );
+        }
+
+        final isError = authMode == BackendAuthMode.configurationError;
+        return Card(
+          color: isError ? lustrous.dangerContainer.withValues(alpha: 0.35) : null,
+          child: ListTile(
+            leading: Icon(
+              isError ? Icons.error_outline : Icons.cloud_off_outlined,
+              color: isError ? lustrous.danger : theme.colorScheme.onSurfaceVariant,
+              size: 32,
+            ),
+            title: Text(
+              isError ? 'Auth Configuration Error' : 'Firebase Not Configured',
+              style: const TextStyle(fontWeight: FontWeight.bold),
+            ),
+            subtitle: Text(
+              isError
+                  ? (AuthService.instance.lastConfigError ??
+                      'Could not load Firebase config from backend. Verify your URL above and tap Test Connection.')
+                  : 'Enter your Cloud Run backend URL above and tap Test Connection or Save to configure Firebase automatically.',
+            ),
+            trailing: const FilledButton(
+              onPressed: null,
+              child: Text('Sign In'),
+            ),
+          ),
+        );
+      },
+    );
   }
 
   @override
@@ -275,65 +430,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
         title: const Text('Settings'),
         actions: [
           IconButton(
-            icon: const Icon(Icons.check),
-            onPressed: () {
-              _saveSettings();
-              Navigator.pop(context);
-            },
+            icon: _savingSettings
+                ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Icon(Icons.check),
+            onPressed: _savingSettings ? null : () => _saveSettings(popOnComplete: true),
           ),
         ],
       ),
       body: ListView(
         padding: const EdgeInsets.all(16.0),
         children: [
-          Text(
-            'Google Account & Authentication',
-            style: theme.textTheme.titleMedium?.copyWith(
-              color: theme.colorScheme.primary,
-              fontWeight: FontWeight.bold,
-            ),
-          ),
-          const SizedBox(height: 8),
-          Card(
-            child: ListTile(
-              leading: Icon(
-                AuthService.instance.isSignedIn ? Icons.account_circle : Icons.no_accounts,
-                color: AuthService.instance.isSignedIn
-                    ? lustrous.positive
-                    : theme.colorScheme.onSurfaceVariant,
-                size: 36,
-              ),
-              title: Text(
-                AuthService.instance.currentUser?.displayName ??
-                    (AuthService.instance.isSignedIn ? 'Signed In' : 'Not signed in'),
-                style: const TextStyle(fontWeight: FontWeight.bold),
-              ),
-              subtitle: Text(
-                AuthService.instance.currentUser?.email ?? 'Sign in to access authorized Cloud Run endpoints',
-              ),
-              trailing: AuthService.instance.isSignedIn
-                  ? OutlinedButton(
-                      onPressed: () async {
-                        await AuthService.instance.signOut();
-                        setState(() {});
-                      },
-                      child: const Text('Sign Out'),
-                    )
-                  : FilledButton(
-                      onPressed: () async {
-                        await Navigator.push(
-                          context,
-                          MaterialPageRoute(builder: (_) => const LoginScreen()),
-                        );
-                        setState(() {});
-                      },
-                      child: const Text('Sign In'),
-                    ),
-            ),
-          ),
-          const SizedBox(height: 24),
-          const Divider(),
-          const SizedBox(height: 12),
           Text(
             'Cloud Run Backend Service',
             style: theme.textTheme.titleMedium?.copyWith(
@@ -344,19 +454,22 @@ class _SettingsScreenState extends State<SettingsScreen> {
           const SizedBox(height: 8),
           TextField(
             controller: _cloudRunUrlController,
+            keyboardType: TextInputType.url,
+            autocorrect: false,
             decoration: const InputDecoration(
               labelText: 'Cloud Run Service URL',
               hintText: 'https://omi-pixel-service-xyz.a.run.app',
               border: OutlineInputBorder(),
               prefixIcon: Icon(Icons.cloud),
-              helperText: 'Provides Gemini Live streaming & batch diarization',
+              helperText: 'Provides Gemini Live streaming, batch diarization & auth config',
+              helperMaxLines: 2,
             ),
           ),
           const SizedBox(height: 12),
           Row(
             children: [
               ElevatedButton.icon(
-                onPressed: _testingConnection ? null : _testCloudRun,
+                onPressed: (_testingConnection || _savingSettings) ? null : _testCloudRun,
                 icon: _testingConnection
                     ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
                     : const Icon(Icons.network_check),
@@ -374,6 +487,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ),
             ),
           ],
+          const SizedBox(height: 24),
+          const Divider(),
+          const SizedBox(height: 12),
+          Text(
+            'Google Account & Authentication',
+            style: theme.textTheme.titleMedium?.copyWith(
+              color: theme.colorScheme.primary,
+              fontWeight: FontWeight.bold,
+            ),
+          ),
+          const SizedBox(height: 8),
+          _buildAuthenticationCard(context),
           const SizedBox(height: 24),
           const Divider(),
           const SizedBox(height: 12),
@@ -646,12 +771,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
           const SizedBox(height: 24),
           FilledButton.icon(
-            onPressed: () {
-              _saveSettings();
-              Navigator.pop(context);
-            },
-            icon: const Icon(Icons.save),
-            label: const Text('Save Settings'),
+            onPressed: _savingSettings ? null : () => _saveSettings(popOnComplete: true),
+            icon: _savingSettings
+                ? const SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Icon(Icons.save),
+            label: Text(_savingSettings ? 'Saving & Verifying...' : 'Save Settings'),
           ),
           const SizedBox(height: 24),
           const Divider(),
