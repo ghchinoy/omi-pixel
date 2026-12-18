@@ -13,6 +13,7 @@ import '../theme/lustrous_theme.dart';
 import 'live_screen.dart';
 import 'session_detail_screen.dart';
 import 'settings_screen.dart';
+import 'setup_wizard_screen.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -23,6 +24,7 @@ class HomeScreen extends StatefulWidget {
 
 class _HomeScreenState extends State<HomeScreen> {
   bool _retryingUploads = false;
+  bool _setupBannerDismissed = false;
   StreamSubscription<Session>? _diarizationDoneSub;
 
   @override
@@ -148,6 +150,9 @@ class _HomeScreenState extends State<HomeScreen> {
         child: ListView(
           padding: const EdgeInsets.all(16.0),
           children: [
+            // Dismissible Setup Banner when backend URL is not configured
+            _buildSetupBanner(context),
+
             // Device Status Card
             _buildDeviceCard(context),
 
@@ -228,6 +233,82 @@ class _HomeScreenState extends State<HomeScreen> {
           ],
         ),
       ),
+    );
+  }
+
+  Widget _buildSetupBanner(BuildContext context) {
+    final theme = Theme.of(context);
+
+    return ValueListenableBuilder<String>(
+      valueListenable: SettingsService.instance.cloudRunUrlNotifier,
+      builder: (context, cloudRunUrl, _) {
+        if (cloudRunUrl.isNotEmpty || _setupBannerDismissed) {
+          return const SizedBox.shrink();
+        }
+        return Padding(
+          padding: const EdgeInsets.only(bottom: 12.0),
+          child: Card(
+            color: theme.colorScheme.primaryContainer.withValues(alpha: 0.45),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(14),
+              side: BorderSide(color: theme.colorScheme.primary.withValues(alpha: 0.4)),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(12, 10, 6, 10),
+              child: Row(
+                children: [
+                  Icon(Icons.cloud_off_outlined, color: theme.colorScheme.primary, size: 22),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          'Backend not configured',
+                          style: theme.textTheme.titleSmall?.copyWith(
+                            fontWeight: FontWeight.bold,
+                            color: theme.colorScheme.onPrimaryContainer,
+                          ),
+                        ),
+                        Text(
+                          'Connect Cloud Run or local server to transcribe.',
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: theme.colorScheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  FilledButton.tonal(
+                    style: FilledButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    onPressed: () {
+                      Navigator.push(
+                        context,
+                        MaterialPageRoute(builder: (_) => const SetupWizardScreen()),
+                      );
+                    },
+                    child: const Text('Set Up'),
+                  ),
+                  IconButton(
+                    icon: Icon(Icons.close, size: 18, color: theme.colorScheme.onSurfaceVariant),
+                    tooltip: 'Dismiss setup banner',
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () {
+                      setState(() => _setupBannerDismissed = true);
+                    },
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
     );
   }
 

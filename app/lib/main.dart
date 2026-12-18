@@ -9,6 +9,7 @@ import 'services/settings_service.dart';
 import 'theme/lustrous_theme.dart';
 import 'ui/home_screen.dart';
 import 'ui/live_screen.dart';
+import 'ui/setup_wizard_screen.dart';
 
 final GlobalKey<NavigatorState> appNavigatorKey = GlobalKey<NavigatorState>();
 
@@ -65,8 +66,11 @@ class OmiPixelApp extends StatelessWidget {
           darkTheme: LustrousTheme.dark(),
           routes: {
             '/live': (_) => const LiveScreen(),
+            '/setup': (_) => const SetupWizardScreen(),
           },
-          home: const HomeScreen(),
+          home: SettingsService.instance.shouldShowSetupWizard
+              ? const SetupWizardScreen()
+              : const HomeScreen(),
         );
       },
     );
