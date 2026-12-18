@@ -18,7 +18,7 @@ import '../theme/lustrous_theme.dart';
 import 'login_screen.dart';
 
 class SettingsScreen extends StatefulWidget {
-  static const String appVersion = String.fromEnvironment('APP_VERSION', defaultValue: '0.5.1+14');
+  static const String appVersion = String.fromEnvironment('APP_VERSION', defaultValue: '0.5.2+15');
   final Future<http.Response> Function(Uri uri)? httpGet;
   final Future<void> Function(FirebaseOptions options)? initializeFirebase;
 

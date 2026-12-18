@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-17
+
+### Added
+- **Guided First-Launch Setup Wizard & Reactive Auth Bootstrap**: Added a two-step first-launch `SetupWizardScreen` (Step 1: verify `/api/health` & auto-bootstrap `GET /api/client-config`; Step 2: Google Sign-In, automatically skipped in `Local No-Auth Mode`, with `Skip for offline BLE use` and a dismissible `HomeScreen` setup banner), introduced `BackendAuthMode` (`unconfigured`, `localNoAuth`, `firebaseConfigured`, `configurationError`) with reactive `authModeNotifier` updates in `SettingsScreen` and `LoginScreen`, added runtime backend switching across Firebase projects (preserving baked-in native Android `DefaultFirebaseOptions` when the backend `projectId` matches and preserving prior auth state when offline), and moved **Cloud Run Backend Service** above **Google Account & Authentication** in Settings (#14).
+- **Zero-Flutter / Zero-Go Self-Hosting Automation**: Updated `infra/setup.sh` to enable `firebase.googleapis.com`, idempotently attach Firebase to the GCP project, locate or create a Firebase Web App, and auto-write `FIREBASE_API_KEY`, `FIREBASE_APP_ID`, and `FIREBASE_MESSAGING_SENDER_ID` into `infra/.env` using only `gcloud`, `curl`, and POSIX `awk`; updated `infra/deploy.sh` to automatically register the deployed Cloud Run hostname in Firebase Authorized Domains (with a graceful manual-fallback warning if IAM restricts patching); relaxed missing local `go` from `[FAIL]` to `[WARN]` in `infra/preflight.sh`; and updated `Makefile`, `README.md`, and `docs/user-guide.md` (#13).
+
 ## [0.5.1] - 2026-12-13
 
 ### Added
