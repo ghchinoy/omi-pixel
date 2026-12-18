@@ -138,7 +138,9 @@ func TestServerHealthAndSessions(t *testing.T) {
 	for _, marker := range []string{
 		`class="lustrous-root"`,
 		`data-theme="system"`,
-		`from "https://esm.sh/@ghchinoy/lustrous-lit@0.3.0"`,
+		`https://cdn.jsdelivr.net/npm/@ghchinoy/lustrous-lit@0.3.1/fonts/lustrous-fonts.css`,
+		`https://cdn.jsdelivr.net/npm/@ghchinoy/lustrous-lit@0.3.1/dist/lustrous-theme.css`,
+		`from "https://esm.sh/@ghchinoy/lustrous-lit@0.3.1"`,
 		`<lustrous-segmented-control`,
 		`<lustrous-live-region`,
 	} {
@@ -146,7 +148,7 @@ func TestServerHealthAndSessions(t *testing.T) {
 			t.Errorf("GET / body missing Lustrous marker %q", marker)
 		}
 	}
-	if bytes.Contains([]byte(webBody), []byte(`esm.sh/@ghchinoy/lustrous-lit@0.3.0/components/`)) {
+	if bytes.Contains([]byte(webBody), []byte(`esm.sh/@ghchinoy/lustrous-lit@0.3.1/components/`)) {
 		t.Errorf("GET / body contains multiple esm.sh subpath component imports that cause duplicate customElements.define")
 	}
 

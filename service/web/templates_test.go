@@ -183,6 +183,7 @@ function createSpaContext(initialSessions = []) {
       renderSessionList,
       paintSessionList,
       updateSessionCards,
+      activateView,
       findDuplicatePairs: __origFindDuplicatePairs,
       getCachedDuplicatePairs: () => cachedDuplicatePairs,
       getCachedDuplicateSessionIds: () => cachedDuplicateSessionIds,
@@ -202,6 +203,7 @@ function createSpaContext(initialSessions = []) {
   return {
     spa: sandbox.__spa,
     elements,
+    document: sandbox.document,
     setApiSessions(next) { apiSessions = next; },
     getDateParseCalls() { return dateParseCalls; },
     resetDateParseCalls() { dateParseCalls = 0; },
@@ -444,6 +446,81 @@ func TestSearchInputSkipsDuplicateScanAndBannerRender(t *testing.T) {
   console.error(err);
   process.exit(1);
 });
+`
+	runNodeScript(t, harness)
+}
+
+func TestLustrousUpgradeAndHeadingSemantics(t *testing.T) {
+	tmpl, err := ParseTemplates()
+	if err != nil {
+		t.Fatalf("ParseTemplates() error = %v", err)
+	}
+
+	var buf bytes.Buffer
+	if err := tmpl.Execute(&buf, WebConfig{AuthDisabled: true}); err != nil {
+		t.Fatalf("tmpl.Execute() error = %v", err)
+	}
+	html := buf.String()
+
+	if strings.Contains(html, "@ghchinoy/lustrous-lit@0.3.0") {
+		t.Errorf("rendered SPA HTML still references @ghchinoy/lustrous-lit@0.3.0")
+	}
+	for _, want := range []string{
+		`https://cdn.jsdelivr.net/npm/@ghchinoy/lustrous-lit@0.3.1/fonts/lustrous-fonts.css`,
+		`https://cdn.jsdelivr.net/npm/@ghchinoy/lustrous-lit@0.3.1/dist/lustrous-theme.css`,
+		`from "https://esm.sh/@ghchinoy/lustrous-lit@0.3.1"`,
+		`<h1 class="brand-heading">`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("rendered SPA HTML missing %q", want)
+		}
+	}
+
+	// Ensure #brand-home-btn does not nest heading="1" inside the button (which hides the h1 from assistive tech).
+	brandBtnIdx := strings.Index(html, `id="brand-home-btn"`)
+	if brandBtnIdx == -1 {
+		t.Fatalf("rendered SPA HTML missing #brand-home-btn")
+	}
+	brandBtnEnd := strings.Index(html[brandBtnIdx:], `</button>`)
+	if brandBtnEnd == -1 {
+		t.Fatalf("rendered SPA HTML missing closing </button> for #brand-home-btn")
+	}
+	brandBtnMarkup := html[brandBtnIdx : brandBtnIdx+brandBtnEnd]
+	if strings.Contains(brandBtnMarkup, `heading="1"`) {
+		t.Errorf("#brand-home-btn must not nest heading=\"1\" inside <button>: %s", brandBtnMarkup)
+	}
+
+	// Verify activateView focuses lustrous-text[heading="2"] when present, falling back to #app-view.
+	inlineScript := extractInlineScript(t)
+	harness := buildHarnessPrefix(inlineScript) + `
+const ctx = createSpaContext();
+const main = ctx.elements.get("app-view");
+let focused = [];
+const mockH2 = {
+  focus() {
+    focused.push("h2");
+    ctx.document.activeElement = mockH2;
+  },
+};
+main.focus = function () {
+  focused.push("main");
+  ctx.document.activeElement = main;
+};
+main.querySelector = function (sel) {
+  return sel === 'lustrous-text[heading="2"]' ? mockH2 : null;
+};
+
+ctx.spa.activateView("Recorded Conversations", { moveFocus: true, announce: false });
+assert.deepEqual(focused, ["h2"], "activateView must focus lustrous-text[heading=\"2\"] when present");
+assert.equal(ctx.document.activeElement, mockH2);
+assert.equal(ctx.document.title, "Recorded Conversations - Omi-Pixel Review");
+
+// When no h2 is present, activateView falls back to #app-view.
+focused = [];
+main.querySelector = () => null;
+ctx.spa.activateView("Loading", { moveFocus: true, announce: false });
+assert.deepEqual(focused, ["main"], "activateView must fall back to #app-view when no heading=\"2\" exists");
+assert.equal(ctx.document.activeElement, main);
 `
 	runNodeScript(t, harness)
 }
