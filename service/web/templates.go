@@ -25,9 +25,9 @@ const spaTemplate = `<!doctype html>
   <title>Omi-Pixel Review</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🎙️</text></svg>" />
 
-  <!-- Lustrous Design System (@ghchinoy/lustrous-lit@0.3.0) -->
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@ghchinoy/lustrous-lit@0.3.0/fonts/lustrous-fonts.css" />
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@ghchinoy/lustrous-lit@0.3.0/dist/lustrous-theme.css" />
+  <!-- Lustrous Design System (@ghchinoy/lustrous-lit@0.3.1) -->
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@ghchinoy/lustrous-lit@0.3.1/fonts/lustrous-fonts.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@ghchinoy/lustrous-lit@0.3.1/dist/lustrous-theme.css" />
 
   <style>
     * { box-sizing: border-box; }
@@ -47,6 +47,11 @@ const spaTemplate = `<!doctype html>
       border-bottom: 1px solid var(--lustrous-color-outline-variant, #334155);
       padding-bottom: var(--lustrous-space-l, 16px);
       margin-bottom: var(--lustrous-space-2xl, 24px);
+    }
+    .brand-heading {
+      margin: 0;
+      font: inherit;
+      line-height: inherit;
     }
     .brand-link {
       display: inline-flex;
@@ -281,10 +286,12 @@ const spaTemplate = `<!doctype html>
   <div class="page-shell">
     <header class="app-header">
       <lustrous-flex align="center" justify="space-between" gap="m" wrap="wrap">
-        <button id="brand-home-btn" class="brand-link" type="button" aria-label="Omi-Pixel Review Home">
-          <lustrous-icon name="mic" tone="primary" size="l"></lustrous-icon>
-          <lustrous-text variant="title-large" heading="1">Omi-Pixel Review</lustrous-text>
-        </button>
+        <h1 class="brand-heading">
+          <button id="brand-home-btn" class="brand-link" type="button" aria-label="Omi-Pixel Review Home">
+            <lustrous-icon name="mic" tone="primary" size="l"></lustrous-icon>
+            <lustrous-text variant="title-large">Omi-Pixel Review</lustrous-text>
+          </button>
+        </h1>
 
         <lustrous-flex align="center" gap="s" wrap="wrap">
           <lustrous-segmented-control
@@ -317,7 +324,7 @@ const spaTemplate = `<!doctype html>
       readLustrousThemePreference,
       setLustrousTheme,
       showSnack,
-    } from "https://esm.sh/@ghchinoy/lustrous-lit@0.3.0";
+    } from "https://esm.sh/@ghchinoy/lustrous-lit@0.3.1";
 
     const APP_TITLE = "Omi-Pixel Review";
     let liveRegionCounter = 0;
