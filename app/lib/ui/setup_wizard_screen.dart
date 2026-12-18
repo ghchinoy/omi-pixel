@@ -117,7 +117,10 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
     // Persist verified backend URL and mark onboarding complete
     SettingsService.instance.cloudRunUrl = rawUrl;
     SettingsService.instance.onboardingSkipped = true;
-    SessionManager.instance.refreshSessions();
+    if (result.authMode == BackendAuthMode.localNoAuth ||
+        AuthService.instance.isSignedIn) {
+      SessionManager.instance.refreshSessions();
+    }
 
     if (result.authMode == BackendAuthMode.localNoAuth) {
       setState(() => _connecting = false);

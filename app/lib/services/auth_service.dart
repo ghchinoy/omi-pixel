@@ -80,6 +80,8 @@ class AuthService {
   String? get activeProjectId => _activeFirebaseOptions?.projectId;
 
   FirebaseApp? _activeApp;
+  @visibleForTesting
+  FirebaseApp? get activeAppForTesting => _activeApp;
   int _runtimeAppCounter = 0;
 
   bool get isLocalNoAuth => _authMode == BackendAuthMode.localNoAuth;
@@ -296,6 +298,13 @@ class AuthService {
       if (hadFirebaseSession) {
         await (signOutFn ?? signOut)();
       }
+      final previousApp = _activeApp;
+      _activeApp = null;
+      if (previousApp != null && previousApp.name != defaultFirebaseAppName) {
+        try {
+          await previousApp.delete();
+        } catch (_) {}
+      }
       await prefs.setString(_keyRuntimeFirebaseConfig, jsonEncode({'auth_disabled': true}));
       _isAvailable = false;
       _usedRuntimeConfig = false;
@@ -312,6 +321,24 @@ class AuthService {
 
     if (parsed.mode == BackendAuthMode.firebaseConfigured && parsed.firebaseOptions != null) {
       final options = parsed.firebaseOptions!;
+      final matchesBakedInProject = !_usedRuntimeConfig &&
+          _isAvailable &&
+          _activeFirebaseOptions != null &&
+          _activeFirebaseOptions!.projectId == options.projectId;
+      if (matchesBakedInProject) {
+        _setAuthMode(BackendAuthMode.firebaseConfigured);
+        debugPrint(
+          '[AuthService] Backend project ${options.projectId} matches baked-in Firebase config; keeping native FirebaseApp.',
+        );
+        return BackendBootstrapResult(
+          reachable: true,
+          authMode: BackendAuthMode.firebaseConfigured,
+          backendVersion: backendVersion,
+          projectId: options.projectId,
+          switchedBackend: false,
+        );
+      }
+
       final isSameConfig = _authMode == BackendAuthMode.firebaseConfigured &&
           _isAvailable &&
           areFirebaseOptionsEqual(_activeFirebaseOptions, options);
@@ -509,11 +536,26 @@ class AuthService {
     if (_isAvailable) {
       await (signOutFn ?? signOut)();
     }
+    final previousApp = _activeApp;
+    _activeApp = null;
+    if (previousApp != null && previousApp.name != defaultFirebaseAppName) {
+      try {
+        await previousApp.delete();
+      } catch (_) {}
+    }
     try {
       final defaultOptions = DefaultFirebaseOptions.currentPlatform;
-      _activeFirebaseOptions = defaultOptions;
+      FirebaseApp? defaultApp;
+      for (final app in Firebase.apps) {
+        if (app.name == defaultFirebaseAppName) {
+          defaultApp = app;
+          break;
+        }
+      }
+      _activeApp = defaultApp;
+      _activeFirebaseOptions = defaultApp != null ? defaultOptions : null;
       _usedRuntimeConfig = false;
-      _isAvailable = Firebase.apps.isNotEmpty;
+      _isAvailable = defaultApp != null;
       _setAuthMode(
         _isAvailable ? BackendAuthMode.firebaseConfigured : BackendAuthMode.unconfigured,
       );
@@ -521,6 +563,7 @@ class AuthService {
       _isAvailable = false;
       _usedRuntimeConfig = false;
       _activeFirebaseOptions = null;
+      _activeApp = null;
       _setAuthMode(BackendAuthMode.unconfigured);
     }
   }
@@ -532,12 +575,13 @@ class AuthService {
     bool isAvailable = false,
     bool usedRuntimeConfig = false,
     FirebaseOptions? activeFirebaseOptions,
+    FirebaseApp? activeApp,
     String? lastConfigError,
   }) {
     _isAvailable = isAvailable;
     _usedRuntimeConfig = usedRuntimeConfig;
     _activeFirebaseOptions = activeFirebaseOptions;
-    _activeApp = null;
+    _activeApp = activeApp;
     _googleSignInInitialized = false;
     _setAuthMode(mode, error: lastConfigError);
   }

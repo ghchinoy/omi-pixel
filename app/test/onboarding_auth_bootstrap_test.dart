@@ -14,6 +14,21 @@ import 'package:omi_pixel/ui/login_screen.dart';
 import 'package:omi_pixel/ui/settings_screen.dart';
 import 'package:omi_pixel/ui/setup_wizard_screen.dart';
 
+class _FakeFirebaseApp extends Fake implements FirebaseApp {
+  @override
+  final String name;
+  @override
+  final FirebaseOptions options;
+  bool deleted = false;
+
+  _FakeFirebaseApp({required this.name, required this.options});
+
+  @override
+  Future<void> delete() async {
+    deleted = true;
+  }
+}
+
 Map<String, dynamic> _firebaseConfigPayload(String projectId) => {
       'project_id': projectId,
       'api_key': 'key-$projectId',
@@ -187,6 +202,111 @@ void main() {
       expect(badConfigRes.authMode, BackendAuthMode.configurationError);
       expect(AuthService.instance.authMode, BackendAuthMode.configurationError);
       expect(AuthService.instance.lastConfigError, isNotEmpty);
+    });
+
+    test('baked-in Android DefaultFirebaseOptions is preserved when Web /api/client-config matches projectId', () async {
+      const androidOptions = FirebaseOptions(
+        apiKey: 'android-api-key-native',
+        appId: '1:123:android:abcdef123456',
+        messagingSenderId: '123',
+        projectId: 'my-native-project',
+        storageBucket: 'my-native-project.firebasestorage.app',
+      );
+      final nativeDefaultApp = _FakeFirebaseApp(
+        name: defaultFirebaseAppName,
+        options: androidOptions,
+      );
+
+      AuthService.instance.resetForTesting(
+        mode: BackendAuthMode.firebaseConfigured,
+        isAvailable: true,
+        usedRuntimeConfig: false,
+        activeFirebaseOptions: androidOptions,
+        activeApp: nativeDefaultApp,
+      );
+
+      final initializedProjects = <String>[];
+      int signOutCalls = 0;
+
+      // Backend returns Web appId & apiKey for the same projectId
+      final sameProjectRes = await AuthService.instance.bootstrapFromBackend(
+        'https://my-native.run.app',
+        httpGet: _mockBackendHttp(
+          version: '0.5.1',
+          clientConfig: _firebaseConfigPayload('my-native-project'),
+        ),
+        initializeFirebase: (opts) async => initializedProjects.add(opts.projectId),
+        signOutFn: () async => signOutCalls++,
+      );
+
+      expect(sameProjectRes.reachable, isTrue);
+      expect(sameProjectRes.isReady, isTrue);
+      expect(sameProjectRes.authMode, BackendAuthMode.firebaseConfigured);
+      expect(sameProjectRes.projectId, 'my-native-project');
+      expect(sameProjectRes.switchedBackend, isFalse);
+      expect(signOutCalls, 0);
+      expect(initializedProjects, isEmpty);
+      expect(AuthService.instance.usedRuntimeConfig, isFalse);
+      expect(AuthService.instance.activeFirebaseOptions?.appId, androidOptions.appId);
+      expect(AuthService.instance.activeFirebaseOptions?.apiKey, androidOptions.apiKey);
+      expect(AuthService.instance.activeAppForTesting, same(nativeDefaultApp));
+
+      // Web config must NOT be persisted over baked-in native options
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getString('runtime_firebase_config'), isNull);
+
+      // Switching to a different projectId DOES sign out and switch to runtime FirebaseApp
+      final differentProjectRes = await AuthService.instance.bootstrapFromBackend(
+        'https://other-project.run.app',
+        httpGet: _mockBackendHttp(
+          version: '0.5.2',
+          clientConfig: _firebaseConfigPayload('other-project'),
+        ),
+        initializeFirebase: (opts) async => initializedProjects.add(opts.projectId),
+        signOutFn: () async => signOutCalls++,
+      );
+
+      expect(differentProjectRes.isReady, isTrue);
+      expect(differentProjectRes.switchedBackend, isTrue);
+      expect(signOutCalls, 1);
+      expect(initializedProjects, ['other-project']);
+      expect(AuthService.instance.usedRuntimeConfig, isTrue);
+      expect(AuthService.instance.activeProjectId, 'other-project');
+      expect(prefs.getString('runtime_firebase_config'), isNotNull);
+    });
+
+    test('clearRuntimeConfig resets _activeApp and deletes named runtime app', () async {
+      const runtimeOptions = FirebaseOptions(
+        apiKey: 'key-runtime',
+        appId: '1:123:web:runtime',
+        messagingSenderId: '123',
+        projectId: 'runtime-proj',
+      );
+      final runtimeApp = _FakeFirebaseApp(
+        name: 'omi_runtime_runtime-proj_1',
+        options: runtimeOptions,
+      );
+
+      AuthService.instance.resetForTesting(
+        mode: BackendAuthMode.firebaseConfigured,
+        isAvailable: true,
+        usedRuntimeConfig: true,
+        activeFirebaseOptions: runtimeOptions,
+        activeApp: runtimeApp,
+      );
+
+      int signOutCalls = 0;
+      await AuthService.instance.clearRuntimeConfig(
+        signOutFn: () async => signOutCalls++,
+      );
+
+      expect(signOutCalls, 1);
+      expect(runtimeApp.deleted, isTrue);
+      expect(AuthService.instance.activeAppForTesting, isNull);
+      expect(AuthService.instance.usedRuntimeConfig, isFalse);
+      expect(AuthService.instance.isAvailable, isFalse);
+      expect(AuthService.instance.activeFirebaseOptions, isNull);
+      expect(AuthService.instance.authMode, BackendAuthMode.unconfigured);
     });
   });
 
