@@ -41,6 +41,7 @@ gcloud services enable \
   firestore.googleapis.com \
   storage.googleapis.com \
   identitytoolkit.googleapis.com \
+  firebase.googleapis.com \
   aiplatform.googleapis.com \
   cloudbuild.googleapis.com
 
@@ -112,6 +113,223 @@ else
   echo "==> Artifact repository 'omi-pixel' already exists."
 fi
 
+# Provision Firebase on the project, locate/create a Web App, and sync SDK config to infra/.env
+FIREBASE_API_BASE="${FIREBASE_API_BASE:-https://firebase.googleapis.com/v1beta1}"
+FIREBASE_POLL_INTERVAL="${FIREBASE_POLL_INTERVAL:-2}"
+FIREBASE_POLL_MAX="${FIREBASE_POLL_MAX:-20}"
+
+upsert_env() {
+  local key="$1"
+  local val="$2"
+  [[ -z "${val}" ]] && return 0
+  if grep -q "^${key}=" "${ENV_FILE}"; then
+    awk -v k="${key}" -v v="${val}" '
+      index($0, k "=") == 1 { print k "=" v; next }
+      { print }
+    ' "${ENV_FILE}" > "${ENV_FILE}.tmp" && mv "${ENV_FILE}.tmp" "${ENV_FILE}"
+  else
+    printf "\n%s=%s\n" "${key}" "${val}" >> "${ENV_FILE}"
+  fi
+}
+
+json_get_string() {
+  local json="$1"
+  local key="$2"
+  printf '%s' "${json}" | awk -v k="${key}" '
+    { buf = buf $0 " " }
+    END {
+      pat = "\"" k "\"[[:space:]]*:[[:space:]]*\"[^\"]*\""
+      if (match(buf, pat)) {
+        m = substr(buf, RSTART, RLENGTH)
+        sub(/^"[^"]*"[[:space:]]*:[[:space:]]*"/, "", m)
+        sub(/"$/, "", m)
+        print m
+      }
+    }
+  '
+}
+
+json_get_all_strings() {
+  local json="$1"
+  local key="$2"
+  printf '%s' "${json}" | awk -v k="${key}" '
+    { buf = buf $0 " " }
+    END {
+      pat = "\"" k "\"[[:space:]]*:[[:space:]]*\"[^\"]*\""
+      rest = buf
+      while (match(rest, pat)) {
+        m = substr(rest, RSTART, RLENGTH)
+        sub(/^"[^"]*"[[:space:]]*:[[:space:]]*"/, "", m)
+        sub(/"$/, "", m)
+        print m
+        rest = substr(rest, RSTART + RLENGTH)
+      }
+    }
+  '
+}
+
+json_is_done() {
+  printf '%s' "$1" | grep -Eq '"done"[[:space:]]*:[[:space:]]*true'
+}
+
+json_has_error() {
+  printf '%s' "$1" | grep -Eq '"error"[[:space:]]*:[[:space:]]*\{'
+}
+
+firebase_request() {
+  local method="$1"
+  local url="$2"
+  local body="${3:-}"
+  local tmp_file
+  tmp_file="$(mktemp)"
+
+  if [[ -n "${body}" ]]; then
+    LAST_HTTP_CODE="$(curl -sS -o "${tmp_file}" -w "%{http_code}" -X "${method}" "${url}" \
+      -H "Authorization: Bearer ${FIREBASE_TOKEN}" \
+      -H "X-Goog-User-Project: ${GOOGLE_CLOUD_PROJECT}" \
+      -H "Content-Type: application/json" \
+      -d "${body}" 2>/dev/null || echo "000")"
+  else
+    LAST_HTTP_CODE="$(curl -sS -o "${tmp_file}" -w "%{http_code}" -X "${method}" "${url}" \
+      -H "Authorization: Bearer ${FIREBASE_TOKEN}" \
+      -H "X-Goog-User-Project: ${GOOGLE_CLOUD_PROJECT}" 2>/dev/null || echo "000")"
+  fi
+  LAST_HTTP_BODY="$(cat "${tmp_file}" 2>/dev/null || true)"
+  rm -f "${tmp_file}"
+}
+
+poll_firebase_operation() {
+  local op_body="$1"
+  LAST_OP_BODY="${op_body}"
+  if json_is_done "${LAST_OP_BODY}"; then
+    return 0
+  fi
+
+  local op_name
+  op_name="$(json_get_string "${op_body}" "name")"
+  if [[ -z "${op_name}" ]]; then
+    return 1
+  fi
+
+  local attempt=0
+  while [[ ${attempt} -lt ${FIREBASE_POLL_MAX} ]]; do
+    attempt=$((attempt + 1))
+    if [[ "${FIREBASE_POLL_INTERVAL}" != "0" ]]; then
+      sleep "${FIREBASE_POLL_INTERVAL}"
+    fi
+    firebase_request "GET" "${FIREBASE_API_BASE}/${op_name}"
+    if [[ "${LAST_HTTP_CODE}" != "200" ]]; then
+      return 1
+    fi
+    LAST_OP_BODY="${LAST_HTTP_BODY}"
+    if json_is_done "${LAST_OP_BODY}"; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+FIREBASE_WEB_CONFIGURED=false
+bootstrap_firebase_web_app() {
+  echo "==> Bootstrapping Firebase project & Web App configuration..."
+  FIREBASE_TOKEN="$(gcloud auth print-access-token 2>/dev/null || true)"
+  if [[ -z "${FIREBASE_TOKEN}" ]]; then
+    echo "Warning: Could not obtain gcloud access token; skipping automatic Firebase Web App setup."
+    return 0
+  fi
+
+  # 1. Attach Firebase to the GCP project (idempotent)
+  firebase_request "GET" "${FIREBASE_API_BASE}/projects/${GOOGLE_CLOUD_PROJECT}"
+  if [[ "${LAST_HTTP_CODE}" == "200" ]]; then
+    echo "==> Firebase is already enabled on project '${GOOGLE_CLOUD_PROJECT}'."
+  elif [[ "${LAST_HTTP_CODE}" == "404" ]]; then
+    echo "==> Attaching Firebase to project '${GOOGLE_CLOUD_PROJECT}'..."
+    firebase_request "POST" "${FIREBASE_API_BASE}/projects/${GOOGLE_CLOUD_PROJECT}:addFirebase" "{}"
+    if [[ "${LAST_HTTP_CODE}" == "200" ]]; then
+      if ! poll_firebase_operation "${LAST_HTTP_BODY}" || json_has_error "${LAST_OP_BODY}"; then
+        echo "Warning: Firebase project attachment operation did not complete cleanly."
+        return 0
+      fi
+      echo "✓ Firebase attached to project '${GOOGLE_CLOUD_PROJECT}'."
+    elif [[ "${LAST_HTTP_CODE}" == "409" ]]; then
+      echo "==> Firebase is already attached to project '${GOOGLE_CLOUD_PROJECT}'."
+    else
+      echo "Warning: Could not attach Firebase to project '${GOOGLE_CLOUD_PROJECT}' (HTTP ${LAST_HTTP_CODE})."
+      return 0
+    fi
+  else
+    echo "Warning: Could not query Firebase project status (HTTP ${LAST_HTTP_CODE}); skipping automatic Firebase Web App setup."
+    return 0
+  fi
+
+  # 2. Locate an existing Firebase Web App or create one
+  local web_app_id=""
+  firebase_request "GET" "${FIREBASE_API_BASE}/projects/${GOOGLE_CLOUD_PROJECT}/webApps"
+  if [[ "${LAST_HTTP_CODE}" != "200" ]]; then
+    echo "Warning: Could not list Firebase Web Apps (HTTP ${LAST_HTTP_CODE})."
+    return 0
+  fi
+
+  local existing_app_ids
+  existing_app_ids="$(json_get_all_strings "${LAST_HTTP_BODY}" "appId")"
+  if [[ -n "${existing_app_ids}" ]]; then
+    if [[ -n "${FIREBASE_APP_ID:-}" ]] && printf '%s\n' "${existing_app_ids}" | grep -Fxq "${FIREBASE_APP_ID}"; then
+      web_app_id="${FIREBASE_APP_ID}"
+    else
+      web_app_id="$(printf '%s\n' "${existing_app_ids}" | head -n 1)"
+    fi
+    echo "==> Found existing Firebase Web App (${web_app_id})."
+  else
+    echo "==> Creating Firebase Web App 'Omi-Pixel Web'..."
+    firebase_request "POST" "${FIREBASE_API_BASE}/projects/${GOOGLE_CLOUD_PROJECT}/webApps" '{"displayName":"Omi-Pixel Web"}'
+    if [[ "${LAST_HTTP_CODE}" != "200" ]]; then
+      echo "Warning: Could not create Firebase Web App (HTTP ${LAST_HTTP_CODE})."
+      return 0
+    fi
+    if ! poll_firebase_operation "${LAST_HTTP_BODY}" || json_has_error "${LAST_OP_BODY}"; then
+      echo "Warning: Firebase Web App creation operation did not complete cleanly."
+      return 0
+    fi
+    web_app_id="$(json_get_string "${LAST_OP_BODY}" "appId")"
+    if [[ -z "${web_app_id}" ]]; then
+      firebase_request "GET" "${FIREBASE_API_BASE}/projects/${GOOGLE_CLOUD_PROJECT}/webApps"
+      if [[ "${LAST_HTTP_CODE}" == "200" ]]; then
+        web_app_id="$(json_get_all_strings "${LAST_HTTP_BODY}" "appId" | head -n 1)"
+      fi
+    fi
+    if [[ -z "${web_app_id}" ]]; then
+      echo "Warning: Firebase Web App created, but could not determine its appId."
+      return 0
+    fi
+    echo "✓ Created Firebase Web App (${web_app_id})."
+  fi
+
+  # 3. Fetch public Web App SDK config and write into infra/.env
+  firebase_request "GET" "${FIREBASE_API_BASE}/projects/${GOOGLE_CLOUD_PROJECT}/webApps/${web_app_id}/config"
+  if [[ "${LAST_HTTP_CODE}" != "200" ]]; then
+    echo "Warning: Could not fetch Firebase Web App config (HTTP ${LAST_HTTP_CODE})."
+    return 0
+  fi
+
+  local fb_api_key fb_app_id fb_sender_id
+  fb_api_key="$(json_get_string "${LAST_HTTP_BODY}" "apiKey")"
+  fb_app_id="$(json_get_string "${LAST_HTTP_BODY}" "appId")"
+  fb_app_id="${fb_app_id:-${web_app_id}}"
+  fb_sender_id="$(json_get_string "${LAST_HTTP_BODY}" "messagingSenderId")"
+
+  if [[ -n "${fb_api_key}" && -n "${fb_app_id}" && -n "${fb_sender_id}" ]]; then
+    upsert_env "FIREBASE_API_KEY" "${fb_api_key}"
+    upsert_env "FIREBASE_APP_ID" "${fb_app_id}"
+    upsert_env "FIREBASE_MESSAGING_SENDER_ID" "${fb_sender_id}"
+    FIREBASE_WEB_CONFIGURED=true
+    echo "✓ Updated infra/.env with Firebase Web SDK config (FIREBASE_API_KEY, FIREBASE_APP_ID, FIREBASE_MESSAGING_SENDER_ID)."
+  else
+    echo "Warning: Firebase Web App config response was missing expected fields; infra/.env was not updated."
+  fi
+}
+
+bootstrap_firebase_web_app
+
 # Seed current active gcloud user into authorized_users
 ACTIVE_USER="$(gcloud auth list --filter=status:ACTIVE --format='value(account)' 2>/dev/null | head -1 || true)"
 if [[ -n "${ACTIVE_USER}" ]]; then
@@ -123,5 +341,8 @@ echo "==> Infrastructure setup complete for project ${GOOGLE_CLOUD_PROJECT} (Fir
 echo ""
 echo "Next steps:"
 echo "  1. Enable Google Sign-In in Firebase Console: https://console.firebase.google.com/project/${GOOGLE_CLOUD_PROJECT}/authentication/providers"
-echo "  2. Generate & sync Firebase Web/Android keys: make configure-firebase"
-echo "  3. Deploy backend + Web SPA to Cloud Run:     make release"
+echo "  2. Deploy backend + Web SPA to Cloud Run:     make release"
+if [[ "${FIREBASE_WEB_CONFIGURED}" != "true" ]]; then
+  echo "  Note: Firebase Web keys were not auto-populated in infra/.env. Re-run 'make setup' after granting Firebase permissions or populate FIREBASE_* manually."
+fi
+echo "  (Optional — only needed for local Flutter APK builds: make configure-firebase)"
