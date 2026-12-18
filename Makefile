@@ -48,7 +48,7 @@ help:
 	@echo "  make deauthorize EMAIL=user@domain.com            Remove user from Firestore"
 	@echo ""
 	@echo "Cloud Infrastructure & Deployment:"
-	@echo "  make setup             Provision APIs, Firestore DB, and GCS bucket"
+	@echo "  make setup             Provision APIs, Firebase Web App, Firestore DB, and GCS bucket"
 	@echo "  make preflight         Run pre-deployment validation checks"
 	@echo "  make deploy            Build and deploy Go service to Google Cloud Run"
 	@echo "  make postflight        Verify Cloud Run health, Firestore, and GCS"
@@ -103,7 +103,7 @@ configure-firebase:
 		exit 1; \
 	fi
 	@echo "==> Configuring Firebase for project $(GOOGLE_CLOUD_PROJECT)..."
-	cd app && flutterfire configure --project=$(GOOGLE_CLOUD_PROJECT)
+	cd app && flutterfire configure --project=$(GOOGLE_CLOUD_PROJECT) --platforms=android,web
 	@./infra/sync-firebase-env.sh
 
 ## sync-firebase-env: Sync Firebase Web & Android keys from app/lib/firebase_options.dart into infra/.env

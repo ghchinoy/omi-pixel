@@ -77,21 +77,24 @@ cp infra/.env.template infra/.env
 # Edit infra/.env with your GOOGLE_CLOUD_PROJECT
 ```
 
-### 2. Provision & Deploy Backend (or Run Locally)
+### 2. Provision & Deploy Backend (Zero Local Flutter or Go Required)
+
+Only `gcloud` and standard shell tools (`curl`) are needed to deploy the backend and use the pre-built Android APK:
 
 ```bash
-# Provision GCP APIs, Service Account, Firestore DB, and GCS Bucket
+# Provision GCP APIs, Firebase Web App keys (auto-written to infra/.env), Service Account, Firestore DB, GCS Bucket, and your allowlist entry
 make setup
 
-# Generate Firebase client configuration (app/lib/firebase_options.dart & google-services.json)
-make configure-firebase
-
-# Authorize your Google account email in the Firestore allowlist
-make authorize EMAIL=you@gmail.com ADMIN=true
-
-# Deploy to Google Cloud Run (runs preflight -> deploy -> postflight)
+# Enable Google Sign-In once in Firebase Console (link printed by `make setup`), then deploy to Cloud Run
+# Automatically runs preflight -> Cloud Build deploy -> Firebase Authorized Domain registration -> postflight
 make release
+
+# Optional: authorize additional Google accounts in the Firestore allowlist
+make authorize EMAIL=teammate@gmail.com
 ```
+
+> [!NOTE]
+> **Optional (Local Mobile Builds Only)**: Only run `make configure-firebase` if you plan to build the Flutter Android APK locally from source (`make build-apk` / `make run-app`). Self-hosters using the [pre-built universal APK](docs/user-guide.md#option-a-pre-built-universal-apk-zero-local-flutter-install) do not need Flutter, Dart, or Go installed locally.
 
 For **local development** over USB (with or without Firebase Auth):
 

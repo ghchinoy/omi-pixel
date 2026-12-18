@@ -20,19 +20,18 @@ Omi-Pixel connects your [Omi](https://www.omi.me/) wearable directly to your Goo
 ## 2. Prerequisites & Cloud Setup
 
 1. **Google Cloud SDK & Tooling**:
-   - Install `gcloud`, Go `1.26.10+`, Flutter, and `adb` (optional, for USB/wireless Pixel sideloading).
+   - **Self-Hosting Backend + Pre-Built APK (Recommended)**: Only `gcloud` and standard shell tools (`curl`) are required — no local Go, Flutter, Dart, or `flutterfire` installation is needed because Cloud Run builds remotely via Cloud Build.
+   - **Local Development / Building Mobile App from Source (Optional)**: Install Go `1.26.10+`, Flutter, and `adb` (for USB/wireless Pixel sideloading).
    ```bash
    gcloud auth login
    gcloud auth application-default login
    gcloud config set project your-gcp-project-id
    ```
 2. **Firebase Configuration**:
-   - Enable Firebase Authentication on your project and turn on the **Google** sign-in provider in Firebase Console (Build > Authentication > Sign-in method).
-   - In Firebase Console > Authentication > Settings > **Authorized domains**, add your deployed Cloud Run domain (and optional custom domain):
-     - `omi-pixel-service-xyz.a.run.app`
-     - `omi.example.com` (optional custom domain)
-   - Run `make configure-firebase` (or `flutterfire configure` inside `app/`) to generate `app/lib/firebase_options.dart` and `app/android/app/google-services.json`.
-   - Copy the Web and Android Firebase keys into `infra/.env` (`FIREBASE_API_KEY`, `FIREBASE_APP_ID`, `FIREBASE_ANDROID_API_KEY`, `FIREBASE_ANDROID_APP_ID`, `FIREBASE_MESSAGING_SENDER_ID`).
+   - `make setup` automatically enables `firebase.googleapis.com`, attaches Firebase to your GCP project, locates or creates a Firebase Web App, and writes `FIREBASE_API_KEY`, `FIREBASE_APP_ID`, and `FIREBASE_MESSAGING_SENDER_ID` into `infra/.env`.
+   - Enable the **Google** sign-in provider once in Firebase Console (Build > Authentication > Sign-in method).
+   - `make release` automatically adds your deployed Cloud Run hostname (`*.a.run.app`) to **Firebase Console > Authentication > Settings > Authorized domains** (or prints a clear fallback warning with the exact Console link if your IAM role restricts patching).
+   - *(Optional — Local Flutter APK Builds Only)*: Run `make configure-firebase` to generate `app/lib/firebase_options.dart` and `app/android/app/google-services.json` for both `android` and `web` platforms.
 3. **Hardware**: An [Omi](https://www.omi.me/) DevKit or CV1 wearable powered on and charged, and a Google Pixel phone with Developer Options / USB Debugging enabled.
 
 ---
@@ -70,7 +69,7 @@ Run `make help` at any time for a summary. All targets automatically load variab
 | `make run-local-noauth` | `PORT=8080`, `GOOGLE_CLOUD_PROJECT` | Starts Go backend locally with `AUTH_DISABLED=true` for offline/zero-config testing |
 | `make adb-reverse` | `PORT=8080` | Forwards `tcp:<PORT>` from a USB-connected Pixel to your local dev server |
 | `make run-app` | `FIREBASE_ANDROID_*` (from `infra/.env`) | Launches the Flutter companion app in debug mode on a connected Android device |
-| `make configure-firebase` | `GOOGLE_CLOUD_PROJECT` | Runs `flutterfire configure` inside `app/` and auto-syncs keys to `infra/.env` |
+| `make configure-firebase` | `GOOGLE_CLOUD_PROJECT` | *(Optional, local mobile builds only)* Runs `flutterfire configure --platforms=android,web` inside `app/` and auto-syncs keys to `infra/.env` |
 | `make sync-firebase-env` | — | Extracts Web & Android keys from `app/lib/firebase_options.dart` into `infra/.env` |
 
 #### User Authorization
@@ -82,9 +81,9 @@ Run `make help` at any time for a summary. All targets automatically load variab
 #### Cloud Infrastructure & Deployment
 | Target | Parameters / Env Vars | Description |
 |---|---|---|
-| `make setup` | `infra/.env` (`GOOGLE_CLOUD_PROJECT`, `GCP_REGION`, `FIRESTORE_DATABASE`, `GCS_BUCKET`) | Enables GCP APIs, creates `sa-omi-pixel` SA + IAM bindings, Firestore DB, GCS bucket, Artifact Registry, and seeds active user |
-| `make preflight` | `infra/.env` | Read-only pre-deploy check: CLI tools, GCP project, APIs (`cloudbuild`, `aiplatform`, etc.), Firestore, GCS, Firebase Web keys, allowlist, SA |
-| `make deploy` | `infra/.env` (`SUMMARY_MODEL`, `FIREBASE_*`, etc.) | Builds container from `service/` and deploys to Cloud Run (`--min-instances=0`) |
+| `make setup` | `infra/.env` (`GOOGLE_CLOUD_PROJECT`, `GCP_REGION`, `FIRESTORE_DATABASE`, `GCS_BUCKET`) | Enables GCP & Firebase APIs, provisions Firebase Web App keys into `infra/.env`, creates `sa-omi-pixel` SA + IAM bindings, Firestore DB, GCS bucket, Artifact Registry, and seeds active user |
+| `make preflight` | `infra/.env` | Read-only pre-deploy check: `gcloud`, GCP project, APIs (`firebase`, `cloudbuild`, `aiplatform`, etc.), Firestore, GCS, Firebase Web keys, allowlist, SA (local `go` is optional) |
+| `make deploy` | `infra/.env` (`SUMMARY_MODEL`, `FIREBASE_*`, etc.) | Builds container remotely from `service/`, deploys to Cloud Run (`--min-instances=0`), and registers the Cloud Run hostname in Firebase Authorized Domains |
 | `make postflight` | `infra/.env` (or `./infra/postflight.sh --url https://...`) | Verifies live `/api/health`, `/`, `401` auth enforcement, Firestore, and GCS bindings |
 | `make release` | `infra/.env` | Runs the full deployment pipeline in sequence: `preflight` → `deploy` → `postflight` |
 
@@ -101,7 +100,9 @@ Run `make help` at any time for a summary. All targets automatically load variab
 
 ---
 
-## 4. Deploying to Google Cloud Run (Clean GCP Project → Live Web SPA)
+## 4. Deploying to Google Cloud Run (Zero-Flutter Path → Live Web SPA)
+
+No local Flutter, Dart, or Go installation is required — only `gcloud` and `curl`.
 
 1. **Create `infra/.env` (only 1 required edit)**:
    ```bash
@@ -110,28 +111,21 @@ Run `make help` at any time for a summary. All targets automatically load variab
    # (GCS_BUCKET auto-derives as <GOOGLE_CLOUD_PROJECT>-omi-pixel-audio when left blank)
    ```
 
-2. **Provision Cloud Resources & Allowlist Your Account**:
+2. **Provision Cloud & Firebase Resources and Allowlist Your Account**:
    ```bash
    make setup
    ```
-   Enables required APIs (`run`, `firestore`, `storage`, `aiplatform`, `identitytoolkit`, `artifactregistry`, `cloudbuild`), creates the dedicated least-privilege service account `sa-omi-pixel`, provisions the Firestore `omi-pixel` database and GCS audio bucket, and authorizes your active `gcloud` email.
+   Enables required APIs (`run`, `firestore`, `storage`, `aiplatform`, `identitytoolkit`, `firebase`, `artifactregistry`, `cloudbuild`), creates the dedicated least-privilege service account `sa-omi-pixel`, provisions the Firestore `omi-pixel` database and GCS audio bucket, attaches Firebase to your project, locates or creates a Firebase Web App and writes `FIREBASE_API_KEY`, `FIREBASE_APP_ID`, and `FIREBASE_MESSAGING_SENDER_ID` into `infra/.env`, and authorizes your active `gcloud` email.
 
-3. **Enable Google Sign-In & Sync Firebase Keys (Zero Manual Copy-Paste)**:
+3. **Enable Google Sign-In (One-Time)**:
    - Enable the **Google** sign-in provider in Firebase Console: `https://console.firebase.google.com/project/<your-project-id>/authentication/providers`
-   - Run:
-     ```bash
-     make configure-firebase
-     ```
-     This generates `app/lib/firebase_options.dart` + `google-services.json` and automatically runs `make sync-firebase-env` to populate `FIREBASE_API_KEY`, `FIREBASE_APP_ID`, `FIREBASE_ANDROID_*`, and `FIREBASE_MESSAGING_SENDER_ID` in `infra/.env`.
+   - *(Optional — Local Mobile Builds Only)*: If you plan to build the Android APK locally with Flutter instead of using the pre-built APK below, run `make configure-firebase` to also generate `app/lib/firebase_options.dart` and `app/android/app/google-services.json`.
 
-4. **Run Preflight, Deploy & Verify**:
+4. **Run Preflight, Deploy, Authorize Domain & Verify**:
    ```bash
    make release
    ```
-   `preflight` validates APIs, Firestore, GCS, allowlist, and Firebase Web keys before deploying; `deploy` forwards all model settings (`SUMMARY_MODEL`, etc.) and prints your live Cloud Run URL (`https://omi-pixel-service-xyz.a.run.app`); `postflight` verifies `/api/health`, `/`, and `401` auth enforcement.
-
-5. **Authorize Your Cloud Run Domain for Google Sign-In (One-Time)**:
-   - Copy the hostname printed by `make release` (e.g. `omi-pixel-service-xyz.a.run.app`) and add it under **Firebase Console > Authentication > Settings > Authorized domains** (direct link printed at the end of `make deploy`).
+   `preflight` validates `gcloud`, APIs, Firestore, GCS, allowlist, and Firebase Web keys before deploying (without requiring local `go` or `flutter`); `deploy` builds remotely on Cloud Build, forwards all model and Firebase Web settings, prints your live Cloud Run URL (`https://omi-pixel-service-xyz.a.run.app`), and automatically adds the Cloud Run hostname to Firebase Authorized Domains (printing a clear manual fallback link if IAM permissions disallow patching); `postflight` verifies `/api/health`, `/`, and `401` auth enforcement.
 
 ---
 

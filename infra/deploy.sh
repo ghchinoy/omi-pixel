@@ -58,12 +58,96 @@ gcloud run deploy "${SERVICE}" \
 
 SERVICE_URL=$(gcloud run services describe "${SERVICE}" --project="${PROJECT_ID}" --region="${REGION}" --format='value(status.url)')
 SERVICE_HOST="${SERVICE_URL#https://}"
+SERVICE_HOST="${SERVICE_HOST#http://}"
+SERVICE_HOST="${SERVICE_HOST%%/*}"
 echo "==> Successfully deployed to Cloud Run!"
 echo "==> Service URL: ${SERVICE_URL}"
 echo "==> Web Review UI: ${SERVICE_URL}/"
 echo "==> API Endpoint: ${SERVICE_URL}/api/sessions"
 echo ""
-echo "Reminder (first-time setup): ensure '${SERVICE_HOST}' is listed under Firebase Authorized Domains:"
-echo "  https://console.firebase.google.com/project/${PROJECT_ID}/authentication/settings"
+
+# Ensure Cloud Run hostname is present in Firebase Authorized Domains
+IDENTITY_TOOLKIT_API_BASE="${IDENTITY_TOOLKIT_API_BASE:-https://identitytoolkit.googleapis.com/admin/v2}"
+AUTH_SETTINGS_URL="https://console.firebase.google.com/project/${PROJECT_ID}/authentication/settings"
+
+echo "==> Checking Firebase Authorized Domains for '${SERVICE_HOST}'..."
+ACCESS_TOKEN="$(gcloud auth print-access-token 2>/dev/null || true)"
+if [[ -z "${ACCESS_TOKEN}" ]]; then
+  echo "Warning: Could not obtain gcloud access token to check Firebase Authorized Domains."
+  echo "  Please add '${SERVICE_HOST}' manually in Firebase Console > Authentication > Settings > Authorized domains:"
+  echo "  ${AUTH_SETTINGS_URL}"
+else
+  TMP_RESP="$(mktemp)"
+  CONFIG_URL="${IDENTITY_TOOLKIT_API_BASE}/projects/${PROJECT_ID}/config"
+  GET_CODE="$(curl -sS -o "${TMP_RESP}" -w "%{http_code}" "${CONFIG_URL}" \
+    -H "Authorization: Bearer ${ACCESS_TOKEN}" \
+    -H "X-Goog-User-Project: ${PROJECT_ID}" 2>/dev/null || echo "000")"
+  CONFIG_BODY="$(cat "${TMP_RESP}" 2>/dev/null || true)"
+  rm -f "${TMP_RESP}"
+
+  if [[ "${GET_CODE}" == "200" ]]; then
+    CURRENT_DOMAINS="$(printf '%s' "${CONFIG_BODY}" | awk '
+      { buf = buf $0 " " }
+      END {
+        pos = index(buf, "\"authorizedDomains\"")
+        if (pos == 0) exit 0
+        rest = substr(buf, pos + length("\"authorizedDomains\""))
+        lb = index(rest, "[")
+        if (lb == 0) exit 0
+        rest = substr(rest, lb + 1)
+        rb = index(rest, "]")
+        if (rb == 0) exit 0
+        arr = substr(rest, 1, rb - 1)
+        while (match(arr, /"[^"]*"/)) {
+          dom = substr(arr, RSTART + 1, RLENGTH - 2)
+          if (dom != "") print dom
+          arr = substr(arr, RSTART + RLENGTH)
+        }
+      }
+    ')"
+
+    if printf '%s\n' "${CURRENT_DOMAINS}" | grep -Fxq "${SERVICE_HOST}"; then
+      echo "✓ Firebase Authorized Domains already includes '${SERVICE_HOST}'."
+    else
+      DOMAINS_JSON=""
+      if [[ -n "${CURRENT_DOMAINS}" ]]; then
+        while IFS= read -r dom; do
+          [[ -z "${dom}" ]] && continue
+          if [[ -n "${DOMAINS_JSON}" ]]; then
+            DOMAINS_JSON="${DOMAINS_JSON},\"${dom}\""
+          else
+            DOMAINS_JSON="\"${dom}\""
+          fi
+        done <<< "${CURRENT_DOMAINS}"
+      else
+        DOMAINS_JSON="\"localhost\",\"${PROJECT_ID}.firebaseapp.com\",\"${PROJECT_ID}.web.app\""
+      fi
+      DOMAINS_JSON="${DOMAINS_JSON},\"${SERVICE_HOST}\""
+      PATCH_BODY="{\"authorizedDomains\":[${DOMAINS_JSON}]}"
+
+      TMP_PATCH="$(mktemp)"
+      PATCH_CODE="$(curl -sS -o "${TMP_PATCH}" -w "%{http_code}" -X PATCH \
+        "${CONFIG_URL}?updateMask=authorizedDomains" \
+        -H "Authorization: Bearer ${ACCESS_TOKEN}" \
+        -H "X-Goog-User-Project: ${PROJECT_ID}" \
+        -H "Content-Type: application/json" \
+        -d "${PATCH_BODY}" 2>/dev/null || echo "000")"
+      rm -f "${TMP_PATCH}"
+
+      if [[ "${PATCH_CODE}" == "200" ]]; then
+        echo "✓ Added '${SERVICE_HOST}' to Firebase Authorized Domains."
+      else
+        echo "Warning: Could not automatically add '${SERVICE_HOST}' to Firebase Authorized Domains (HTTP ${PATCH_CODE})."
+        echo "  Please add '${SERVICE_HOST}' manually in Firebase Console > Authentication > Settings > Authorized domains:"
+        echo "  ${AUTH_SETTINGS_URL}"
+      fi
+    fi
+  else
+    echo "Warning: Could not read Firebase Authorized Domains (HTTP ${GET_CODE}; IAM permissions may be restricted or Firebase Auth may not be initialized yet)."
+    echo "  Please ensure '${SERVICE_HOST}' is listed under Firebase Console > Authentication > Settings > Authorized domains:"
+    echo "  ${AUTH_SETTINGS_URL}"
+  fi
+fi
+
 echo ""
 echo "Next: run ./postflight.sh (or 'make postflight') to verify service health and Firestore connectivity."

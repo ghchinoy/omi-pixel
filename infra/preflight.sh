@@ -37,7 +37,7 @@ fi
 if command -v go >/dev/null 2>&1; then
   pass "go toolchain found ($(go version | awk '{print $3}'))"
 else
-  fail "go toolchain not found. Install Go 1.26.10+."
+  warn "go toolchain not found (optional — Cloud Run builds remotely via Cloud Build; needed only for local 'make run-local' / 'make test')"
 fi
 
 # Optional tools (warn only)
@@ -104,7 +104,7 @@ fi
 # 4. Required APIs enabled
 echo ""
 echo "-- Enabled GCP APIs --"
-REQUIRED_APIS=(run.googleapis.com firestore.googleapis.com storage.googleapis.com identitytoolkit.googleapis.com artifactregistry.googleapis.com aiplatform.googleapis.com cloudbuild.googleapis.com)
+REQUIRED_APIS=(run.googleapis.com firestore.googleapis.com storage.googleapis.com identitytoolkit.googleapis.com firebase.googleapis.com artifactregistry.googleapis.com aiplatform.googleapis.com cloudbuild.googleapis.com)
 ENABLED_APIS="$(gcloud services list --enabled --project="${PROJECT_ID}" --format='value(config.name)' 2>/dev/null || true)"
 if [[ -z "${ENABLED_APIS}" ]]; then
   warn "Could not list enabled APIs (permission or auth issue). Skipping API checks."
@@ -152,7 +152,7 @@ if [[ "${AUTH_DISABLED:-false}" == "true" ]]; then
 elif [[ -n "${FIREBASE_API_KEY:-}" && -n "${FIREBASE_APP_ID:-}" && -n "${FIREBASE_MESSAGING_SENDER_ID:-}" ]]; then
   pass "Firebase Web SPA keys present in infra/.env (FIREBASE_API_KEY, FIREBASE_APP_ID, FIREBASE_MESSAGING_SENDER_ID)"
 else
-  warn "Firebase Web SPA keys missing in infra/.env. Web Review UI will show 'Config Required' until populated. Run: make configure-firebase (or make sync-firebase-env)"
+  warn "Firebase Web SPA keys missing in infra/.env. Web Review UI will show 'Config Required' until populated. Run: make setup (or make configure-firebase for local mobile builds)"
 fi
 
 # 7. Authorized Users allowlist check
