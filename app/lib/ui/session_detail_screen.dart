@@ -12,11 +12,19 @@ import '../services/recording_file_store.dart';
 import '../services/session_manager.dart';
 import '../services/settings_service.dart';
 import '../theme/lustrous_theme.dart';
+import 'widgets/accessible_icon_button.dart';
 
 class SessionDetailScreen extends StatefulWidget {
   final Session session;
 
-  const SessionDetailScreen({super.key, required this.session});
+  @visibleForTesting
+  final Stream<PlayerState>? playerStateStreamForTesting;
+
+  const SessionDetailScreen({
+    super.key,
+    required this.session,
+    this.playerStateStreamForTesting,
+  });
 
   @override
   State<SessionDetailScreen> createState() => _SessionDetailScreenState();
@@ -73,7 +81,11 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
       }
     });
     _fetchFullSessionDetail();
-    _initAudio();
+    if (widget.playerStateStreamForTesting != null) {
+      _audioAvailable = true;
+    } else {
+      _initAudio();
+    }
     _startProcessingPollIfNeeded();
   }
 
@@ -313,12 +325,12 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
       appBar: AppBar(
         title: Text(session.title.isNotEmpty ? session.title : 'Conversation'),
         actions: [
-          IconButton(
+          AccessibleIconButton(
             icon: const Icon(Icons.copy_all),
             tooltip: 'Copy Transcript',
             onPressed: () => _copyTranscript(context),
           ),
-          IconButton(
+          AccessibleIconButton(
             icon: const Icon(Icons.delete_outline),
             tooltip: 'Delete Conversation',
             onPressed: _confirmDeleteSession,
@@ -561,7 +573,7 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
                       Row(
                         children: [
                           StreamBuilder<PlayerState>(
-                            stream: _audioPlayer.playerStateStream,
+                            stream: widget.playerStateStreamForTesting ?? _audioPlayer.playerStateStream,
                             builder: (context, snapshot) {
                               final playerState = snapshot.data;
                               final processingState = playerState?.processingState;
@@ -575,20 +587,23 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
                                   child: CircularProgressIndicator(strokeWidth: 2),
                                 );
                               } else if (!playing) {
-                                return IconButton(
+                                return AccessibleIconButton(
                                   icon: const Icon(Icons.play_circle_fill, size: 36),
+                                  tooltip: 'Play audio',
                                   color: theme.colorScheme.primary,
                                   onPressed: _audioPlayer.play,
                                 );
                               } else if (processingState != ProcessingState.completed) {
-                                return IconButton(
+                                return AccessibleIconButton(
                                   icon: const Icon(Icons.pause_circle_filled, size: 36),
+                                  tooltip: 'Pause audio',
                                   color: theme.colorScheme.primary,
                                   onPressed: _audioPlayer.pause,
                                 );
                               } else {
-                                return IconButton(
+                                return AccessibleIconButton(
                                   icon: const Icon(Icons.replay_circle_filled, size: 36),
+                                  tooltip: 'Replay audio',
                                   color: theme.colorScheme.primary,
                                   onPressed: () => _audioPlayer.seek(Duration.zero),
                                 );

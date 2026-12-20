@@ -16,6 +16,7 @@ import '../services/session_manager.dart';
 import '../services/settings_service.dart';
 import '../theme/lustrous_theme.dart';
 import 'login_screen.dart';
+import 'widgets/accessible_icon_button.dart';
 
 class SettingsScreen extends StatefulWidget {
   static const String appVersion = String.fromEnvironment('APP_VERSION', defaultValue: '0.5.2+15');
@@ -429,7 +430,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
       appBar: AppBar(
         title: const Text('Settings'),
         actions: [
-          IconButton(
+          AccessibleIconButton(
+            tooltip: _savingSettings ? 'Saving settings' : 'Save settings',
             icon: _savingSettings
                 ? const SizedBox(
                     width: 18,
@@ -916,17 +918,17 @@ class _DiagnosticLogViewerScreenState extends State<_DiagnosticLogViewerScreen> 
       appBar: AppBar(
         title: Text('Diagnostic Logs (${DiagnosticLogService.instance.entryCount})'),
         actions: [
-          IconButton(
+          AccessibleIconButton(
             tooltip: 'Copy logs',
             icon: const Icon(Icons.copy),
             onPressed: () => widget.onCopy(),
           ),
-          IconButton(
+          AccessibleIconButton(
             tooltip: 'Share logs',
             icon: const Icon(Icons.share),
             onPressed: () => widget.onShare(),
           ),
-          IconButton(
+          AccessibleIconButton(
             tooltip: 'Clear logs',
             icon: const Icon(Icons.delete_outline),
             onPressed: () async {

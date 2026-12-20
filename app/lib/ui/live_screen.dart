@@ -6,6 +6,7 @@ import '../services/gemini_live_service.dart';
 import '../services/session_manager.dart';
 import '../theme/lustrous_theme.dart';
 import 'session_detail_screen.dart';
+import 'widgets/accessible_icon_button.dart';
 
 class LiveScreen extends StatefulWidget {
   static bool isActive = false;
@@ -227,7 +228,7 @@ class _LiveScreenState extends State<LiveScreen> with SingleTickerProviderStateM
       child: Scaffold(
         appBar: AppBar(
           title: const Text('Live Recording'),
-          leading: IconButton(
+          leading: AccessibleIconButton(
             icon: const Icon(Icons.keyboard_arrow_down),
             tooltip: 'Minimize (keep recording)',
             onPressed: _stopping ? null : _minimizeToHome,

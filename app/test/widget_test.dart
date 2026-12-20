@@ -2,11 +2,13 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
+import 'package:flutter/semantics.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:intl/intl.dart';
+import 'package:just_audio/just_audio.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 
@@ -28,6 +30,7 @@ import 'package:omi_pixel/ui/home_screen.dart';
 import 'package:omi_pixel/ui/live_screen.dart';
 import 'package:omi_pixel/ui/session_detail_screen.dart';
 import 'package:omi_pixel/ui/settings_screen.dart';
+import 'package:omi_pixel/ui/widgets/accessible_icon_button.dart';
 
 void main() {
   group('Models & Codec Tests', () {
@@ -1709,6 +1712,220 @@ void main() {
       expect(find.text('Smart Detail Session (Refreshed)'), findsWidgets);
       expect(find.text('SMART'), findsOneWidget);
       expect(find.text(fullSmartText), findsOneWidget);
+    });
+  });
+
+  group('AccessibleIconButton & Screen Semantics Tests', () {
+    Matcher accessibleButtonSemantics(String tooltip, {bool enabled = true}) {
+      return matchesSemantics(
+        tooltip: tooltip,
+        isButton: true,
+        hasEnabledState: true,
+        isEnabled: enabled,
+        hasTapAction: enabled,
+        hasFocusAction: true,
+        isFocusable: true,
+        role: enabled ? SemanticsRole.none : SemanticsRole.loadingSpinner,
+      );
+    }
+
+    testWidgets('AccessibleIconButton rejects blank tooltips and exposes semantic label', (WidgetTester tester) async {
+      expect(
+        () => AccessibleIconButton(
+          icon: const Icon(Icons.refresh),
+          tooltip: '',
+          onPressed: () {},
+        ),
+        throwsAssertionError,
+      );
+      expect(
+        () => AccessibleIconButton(
+          icon: const Icon(Icons.refresh),
+          tooltip: '   \t\n ',
+          onPressed: () {},
+        ),
+        throwsAssertionError,
+      );
+
+      final semantics = tester.ensureSemantics();
+      try {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: AccessibleIconButton(
+                icon: const Icon(Icons.refresh),
+                tooltip: 'Refresh list',
+                onPressed: () {},
+              ),
+            ),
+          ),
+        );
+
+        final finder = find.byTooltip('Refresh list');
+        expect(finder, findsOneWidget);
+        expect(tester.getSemantics(finder), accessibleButtonSemantics('Refresh list'));
+      } finally {
+        semantics.dispose();
+      }
+    });
+
+    testWidgets('HomeScreen exposes Refresh conversations and existing icon button labels', (WidgetTester tester) async {
+      SharedPreferences.setMockInitialValues({});
+      await SettingsService.instance.init();
+
+      final semantics = tester.ensureSemantics();
+      try {
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: LustrousTheme.light(),
+            home: const HomeScreen(),
+          ),
+        );
+        await tester.pump();
+
+        for (final label in ['Refresh conversations', 'Settings', 'Dismiss setup banner']) {
+          final finder = find.byTooltip(label);
+          expect(finder, findsOneWidget);
+          expect(tester.getSemantics(finder), accessibleButtonSemantics(label));
+        }
+      } finally {
+        semantics.dispose();
+      }
+    });
+
+    testWidgets('SessionDetailScreen exposes Play, Pause, and Replay audio labels as PlayerState changes', (WidgetTester tester) async {
+      SharedPreferences.setMockInitialValues({});
+      await SettingsService.instance.init();
+
+      final playerStateController = StreamController<PlayerState>.broadcast(sync: true);
+      addTearDown(playerStateController.close);
+
+      final semantics = tester.ensureSemantics();
+      try {
+        final session = Session(
+          id: 'sess_audio_a11y',
+          deviceId: 'omi_dev',
+          title: 'Playback Accessibility Test',
+          summary: 'Verifying playback semantic labels.',
+          status: SessionStatus.completed,
+          hasAudio: true,
+          durationSeconds: 30.0,
+          startedAt: DateTime.now(),
+          createdAt: DateTime.now(),
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: LustrousTheme.light(),
+            home: SessionDetailScreen(
+              session: session,
+              playerStateStreamForTesting: playerStateController.stream,
+            ),
+          ),
+        );
+        await tester.pump();
+
+        // AppBar actions expose accessible names
+        for (final label in ['Copy Transcript', 'Delete Conversation']) {
+          final finder = find.byTooltip(label);
+          expect(finder, findsOneWidget);
+          expect(tester.getSemantics(finder), accessibleButtonSemantics(label));
+        }
+
+        // Initial idle/not-playing state -> Play audio
+        playerStateController.add(PlayerState(false, ProcessingState.ready));
+        await tester.pump();
+        expect(find.byTooltip('Play audio'), findsOneWidget);
+        expect(
+          tester.getSemantics(find.byTooltip('Play audio')),
+          accessibleButtonSemantics('Play audio'),
+        );
+        expect(find.byTooltip('Pause audio'), findsNothing);
+        expect(find.byTooltip('Replay audio'), findsNothing);
+
+        // Playing state -> Pause audio
+        playerStateController.add(PlayerState(true, ProcessingState.ready));
+        await tester.pump();
+        expect(find.byTooltip('Pause audio'), findsOneWidget);
+        expect(
+          tester.getSemantics(find.byTooltip('Pause audio')),
+          accessibleButtonSemantics('Pause audio'),
+        );
+        expect(find.byTooltip('Play audio'), findsNothing);
+        expect(find.byTooltip('Replay audio'), findsNothing);
+
+        // Completed state -> Replay audio
+        playerStateController.add(PlayerState(true, ProcessingState.completed));
+        await tester.pump();
+        expect(find.byTooltip('Replay audio'), findsOneWidget);
+        expect(
+          tester.getSemantics(find.byTooltip('Replay audio')),
+          accessibleButtonSemantics('Replay audio'),
+        );
+        expect(find.byTooltip('Play audio'), findsNothing);
+        expect(find.byTooltip('Pause audio'), findsNothing);
+      } finally {
+        semantics.dispose();
+      }
+    });
+
+    testWidgets('SettingsScreen toggles save action semantic label between Save settings and Saving settings', (WidgetTester tester) async {
+      SharedPreferences.setMockInitialValues({
+        'cloud_run_url': 'https://example.run.app',
+      });
+      await SettingsService.instance.init();
+
+      final saveCompleter = Completer<http.Response>();
+
+      final semantics = tester.ensureSemantics();
+      try {
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: LustrousTheme.light(),
+            home: SettingsScreen(
+              httpGet: (uri) {
+                if (uri.path.endsWith('/api/health')) {
+                  return Future.value(http.Response('{"version":"1.0.0"}', 200));
+                }
+                return saveCompleter.future;
+              },
+            ),
+          ),
+        );
+        await tester.pump();
+
+        // Idle state exposes Save settings
+        expect(find.byTooltip('Save settings'), findsOneWidget);
+        expect(
+          tester.getSemantics(find.byTooltip('Save settings')),
+          accessibleButtonSemantics('Save settings'),
+        );
+        expect(find.byTooltip('Saving settings'), findsNothing);
+
+        // Tapping Save enters _savingSettings=true and updates label to Saving settings
+        await tester.tap(find.byTooltip('Save settings'));
+        await tester.pump();
+
+        expect(find.byTooltip('Saving settings'), findsOneWidget);
+        expect(
+          tester.getSemantics(find.byTooltip('Saving settings')),
+          accessibleButtonSemantics('Saving settings', enabled: false),
+        );
+        expect(find.byTooltip('Save settings'), findsNothing);
+
+        // Completing save restores Save settings
+        saveCompleter.complete(http.Response('{"auth_disabled":true}', 200));
+        await tester.pumpAndSettle();
+
+        expect(find.byTooltip('Save settings'), findsOneWidget);
+        expect(
+          tester.getSemantics(find.byTooltip('Save settings')),
+          accessibleButtonSemantics('Save settings'),
+        );
+        expect(find.byTooltip('Saving settings'), findsNothing);
+      } finally {
+        semantics.dispose();
+      }
     });
   });
 }
