@@ -24,7 +24,13 @@ const (
 	StatusProcessing SessionStatus = "processing"
 	StatusCompleted  SessionStatus = "completed"
 	StatusFailed     SessionStatus = "failed"
+
+	// maxSegmentsPerSession bounds per-session segment writes to protect Cloud Run memory,
+	// cap Firestore BulkWriter fan-out, and stay within 5-digit (%05d) segment document IDs.
+	maxSegmentsPerSession = 10000
 )
+
+var ErrTooManySegments = errors.New("too many segments")
 
 type Segment struct {
 	Speaker   string  `json:"speaker" firestore:"speaker"`
@@ -272,6 +278,9 @@ func (m *MemoryStore) ListSessions(_ context.Context, filter SessionFilter, limi
 }
 
 func (m *MemoryStore) SaveSegments(_ context.Context, sessionID string, segs []Segment) error {
+	if len(segs) > maxSegmentsPerSession {
+		return fmt.Errorf("%w: %d exceeds maximum of %d", ErrTooManySegments, len(segs), maxSegmentsPerSession)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	copied := make([]Segment, len(segs))
@@ -451,6 +460,9 @@ func (f *FirestoreStore) ListSessions(ctx context.Context, filter SessionFilter,
 }
 
 func (f *FirestoreStore) SaveSegments(ctx context.Context, sessionID string, segs []Segment) error {
+	if len(segs) > maxSegmentsPerSession {
+		return fmt.Errorf("%w: %d exceeds maximum of %d", ErrTooManySegments, len(segs), maxSegmentsPerSession)
+	}
 	if len(segs) == 0 {
 		return nil
 	}

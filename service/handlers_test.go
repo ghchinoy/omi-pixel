@@ -2534,3 +2534,181 @@ func TestLiveProxyWaitAndRecoverAbortsWhenSupersededByReconnect(t *testing.T) {
 		t.Errorf("expected gen2 (%d) to be eligible for orphan recovery once unregistered", gen2)
 	}
 }
+
+func buildEmptySegmentsPayload(n int) []byte {
+	var b strings.Builder
+	b.Grow(16 + n*3)
+	b.WriteString(`{"segments":[`)
+	for i := 0; i < n; i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(`{}`)
+	}
+	b.WriteString(`]}`)
+	return []byte(b.String())
+}
+
+func TestSaveSegments_EnforcesSegmentLimit(t *testing.T) {
+	ctx := t.Context()
+	store := NewMemoryStore()
+	auth, err := NewAuthenticator(ctx, "test-proj", store, true)
+	if err != nil {
+		t.Fatalf("NewAuthenticator failed: %v", err)
+	}
+	server := NewServer(store, &NoopAudioStore{}, nil, nil, auth, nil, web.DefaultWebConfig)
+	handler := server.Routes()
+
+	// 1. Oversized payload for a non-existent session must be rejected without creating the session.
+	oversized := buildEmptySegmentsPayload(maxSegmentsPerSession + 1)
+	req := httptest.NewRequest(http.MethodPost, "/api/sessions/sess_too_many_new/segments", bytes.NewReader(oversized))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("POST oversized segments status = %d, want %d (body: %s)", rec.Code, http.StatusRequestEntityTooLarge, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "too many segments") {
+		t.Errorf("oversized error body = %q, want mention of %q", rec.Body.String(), "too many segments")
+	}
+	if _, err := store.GetSession(ctx, "sess_too_many_new"); err == nil {
+		t.Errorf("expected session sess_too_many_new not to be created on oversized segments request")
+	}
+
+	// 2. Oversized payload for an existing session must be rejected without mutating metadata or segments.
+	existingSess := &Session{
+		ID:        "sess_too_many_existing",
+		OwnerUID:  "dev-user-uid",
+		Title:     "Original Title",
+		Status:    StatusRecording,
+		StartedAt: time.Now().UTC(),
+	}
+	if err := store.SaveSession(ctx, existingSess); err != nil {
+		t.Fatalf("SaveSession failed: %v", err)
+	}
+	if err := store.SaveSegments(ctx, existingSess.ID, []Segment{{Speaker: "Speaker 1", Text: "Keep me", Start: 0, End: 1}}); err != nil {
+		t.Fatalf("SaveSegments failed: %v", err)
+	}
+	oversizedWithTitle := []byte(fmt.Sprintf(`{"title":"Mutated Title","segments":[%s]}`, strings.TrimSuffix(strings.Repeat("{},", maxSegmentsPerSession+1), ",")))
+	req = httptest.NewRequest(http.MethodPost, "/api/sessions/sess_too_many_existing/segments", bytes.NewReader(oversizedWithTitle))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("POST oversized segments (existing) status = %d, want %d (body: %s)", rec.Code, http.StatusRequestEntityTooLarge, rec.Body.String())
+	}
+	gotSess, err := store.GetSession(ctx, existingSess.ID)
+	if err != nil {
+		t.Fatalf("GetSession failed: %v", err)
+	}
+	if gotSess.Title != "Original Title" || gotSess.Status != StatusRecording {
+		t.Errorf("existing session mutated on oversized request: title=%q status=%q", gotSess.Title, gotSess.Status)
+	}
+	gotSegs, err := store.GetSegments(ctx, existingSess.ID)
+	if err != nil {
+		t.Fatalf("GetSegments failed: %v", err)
+	}
+	if len(gotSegs) != 1 || gotSegs[0].Text != "Keep me" {
+		t.Errorf("existing segments mutated on oversized request: %+v", gotSegs)
+	}
+
+	// 3. Exact boundary (maxSegmentsPerSession) must be accepted.
+	atLimit := buildEmptySegmentsPayload(maxSegmentsPerSession)
+	req = httptest.NewRequest(http.MethodPost, "/api/sessions/sess_at_limit/segments", bytes.NewReader(atLimit))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST segments at limit status = %d, want %d (body: %s)", rec.Code, http.StatusOK, rec.Body.String())
+	}
+	var resp map[string]any
+	if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+		t.Fatalf("Decode response failed: %v", err)
+	}
+	if gotCount, ok := resp["count"].(float64); !ok || int(gotCount) != maxSegmentsPerSession {
+		t.Errorf("response count = %v, want %d", resp["count"], maxSegmentsPerSession)
+	}
+}
+
+func TestStoreSaveSegments_EnforcesSegmentLimit(t *testing.T) {
+	ctx := t.Context()
+	tooMany := make([]Segment, maxSegmentsPerSession+1)
+
+	mem := NewMemoryStore()
+	if err := mem.SaveSegments(ctx, "sess_mem_limit", tooMany); !errors.Is(err, ErrTooManySegments) {
+		t.Errorf("MemoryStore.SaveSegments(len=%d) err = %v, want ErrTooManySegments", len(tooMany), err)
+	}
+	if segs, err := mem.GetSegments(ctx, "sess_mem_limit"); err != nil || len(segs) != 0 {
+		t.Errorf("MemoryStore.GetSegments after rejected write = (%d, %v), want (0, nil)", len(segs), err)
+	}
+
+	// FirestoreStore checks the segment count before touching f.client.
+	fs := &FirestoreStore{}
+	if err := fs.SaveSegments(ctx, "sess_fs_limit", tooMany); !errors.Is(err, ErrTooManySegments) {
+		t.Errorf("FirestoreStore.SaveSegments(len=%d) err = %v, want ErrTooManySegments", len(tooMany), err)
+	}
+}
+
+func TestRunDiarizationAndPersist_ExceedsSegmentLimit(t *testing.T) {
+	ctx := t.Context()
+	store := NewMemoryStore()
+
+	// Build a mock Interactions API response with alternating speakers so DiarizeAudio
+	// emits maxSegmentsPerSession+1 distinct segments.
+	var ann strings.Builder
+	ann.Grow((maxSegmentsPerSession + 1) * 90)
+	for i := 0; i < maxSegmentsPerSession+1; i++ {
+		if i > 0 {
+			ann.WriteByte(',')
+		}
+		fmt.Fprintf(&ann, `{"type":"word_info","text":"w","start_offset":"%d.0s","end_offset":"%d.5s","speaker":"spk:%d"}`, i, i, i%2)
+	}
+	interactionsBody := fmt.Sprintf(`{"status":"completed","steps":[{"type":"model_output","content":[{"type":"text","text":"w","annotations":[%s]}]}]}`, ann.String())
+
+	gemini := NewGeminiClient(newTestVertexAuth(), "test-proj", "global", "gemini-transcribe-1", "gemini-3.5-flash-lite", "gemini-4-hydrogen")
+	gemini.httpClient = &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if strings.Contains(req.URL.String(), "/interactions") {
+				return newJSONHTTPResponse(http.StatusOK, interactionsBody), nil
+			}
+			return nil, fmt.Errorf("unexpected URL: %s", req.URL.String())
+		}),
+	}
+
+	server := NewServer(store, &NoopAudioStore{}, gemini, nil, nil, nil, web.DefaultWebConfig)
+	wav := buildPCM16WAV(make([]byte, 3200), 16000, 1)
+	session := &Session{
+		ID:                "sess_diarize_too_many",
+		Status:            StatusProcessing,
+		Language:          "en",
+		TranscriptionMode: "verbatim",
+		StartedAt:         time.Now().UTC(),
+	}
+
+	detail, err := server.runDiarizationAndPersist(ctx, session, wav, "", false, "")
+	if !errors.Is(err, ErrTooManySegments) {
+		t.Fatalf("runDiarizationAndPersist err = %v, want ErrTooManySegments", err)
+	}
+	if detail != nil {
+		t.Errorf("runDiarizationAndPersist detail = %+v, want nil", detail)
+	}
+
+	saved, err := store.GetSession(ctx, session.ID)
+	if err != nil {
+		t.Fatalf("GetSession failed: %v", err)
+	}
+	if saved.Status != StatusFailed {
+		t.Errorf("saved session status = %q, want %q", saved.Status, StatusFailed)
+	}
+	segs, err := store.GetSegments(ctx, session.ID)
+	if err != nil {
+		t.Fatalf("GetSegments failed: %v", err)
+	}
+	if len(segs) != 0 {
+		t.Errorf("saved segments len = %d, want 0", len(segs))
+	}
+}
+
