@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 
+import '../models/backend_access_status.dart';
 import '../models/session.dart';
 import '../services/gemini_live_service.dart';
 import '../services/session_manager.dart';
@@ -254,12 +255,50 @@ class _LiveScreenState extends State<LiveScreen> with SingleTickerProviderStateM
                     ],
                   ),
                 ),
-              // Reassuring live-preview reconnect/pause banner (distinct from BLE audio capture)
+              // Reassuring live-preview reconnect/pause/auth-blocked banner (distinct from BLE audio capture)
               StreamBuilder<LiveTranscriptionState>(
                 stream: SessionManager.instance.liveTranscriptionStateStream,
                 initialData: SessionManager.instance.currentLiveTranscriptionState,
                 builder: (context, liveSnap) {
                   final liveState = liveSnap.data ?? LiveTranscriptionState.disabled;
+                  if (liveState == LiveTranscriptionState.authError) {
+                    return StreamBuilder<BackendAccessStatus?>(
+                      stream: SessionManager.instance.liveAuthErrorStream,
+                      initialData: SessionManager.instance.currentLiveAuthError,
+                      builder: (context, authSnap) {
+                        final authErr = authSnap.data;
+                        final isForbidden = authErr?.isForbidden == true;
+                        final bannerText = isForbidden
+                            ? 'Live transcription blocked (account not allowlisted — run ${authErr!.authorizeCommand}). Audio is still saved locally and will upload after allowlist authorization.'
+                            : 'Live transcription blocked (sign-in required). Audio is still saved locally and will upload after you sign in.';
+                        return Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                          color: lustrous.dangerContainer.withValues(alpha: 0.75),
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Icon(
+                                isForbidden ? Icons.gpp_bad_outlined : Icons.lock_outline,
+                                color: lustrous.danger,
+                                size: 18,
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Text(
+                                  bannerText,
+                                  style: theme.textTheme.bodySmall?.copyWith(
+                                    color: lustrous.onDangerContainer,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        );
+                      },
+                    );
+                  }
                   if (liveState != LiveTranscriptionState.reconnecting &&
                       liveState != LiveTranscriptionState.paused) {
                     return const SizedBox.shrink();
@@ -387,6 +426,9 @@ class _LiveScreenState extends State<LiveScreen> with SingleTickerProviderStateM
                                         break;
                                       case LiveTranscriptionState.paused:
                                         label = 'Live preview paused';
+                                        break;
+                                      case LiveTranscriptionState.authError:
+                                        label = 'Live preview blocked (auth required)';
                                         break;
                                       case LiveTranscriptionState.disabled:
                                         label = 'Gemini Transcribe Live 1 (offline)';

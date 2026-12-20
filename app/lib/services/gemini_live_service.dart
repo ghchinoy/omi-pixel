@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:web_socket_channel/io.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 
+import '../models/backend_access_status.dart';
 import 'auth_service.dart';
 import 'diagnostic_log_service.dart';
 
@@ -14,6 +15,7 @@ enum LiveTranscriptionState {
   connected,
   reconnecting,
   paused,
+  authError,
 }
 
 class LiveTranscriptEvent {
@@ -85,13 +87,20 @@ class GeminiLiveService {
   final _stateController = StreamController<LiveTranscriptionState>.broadcast();
   Stream<LiveTranscriptionState> get stateStream => _stateController.stream;
 
+  final _authErrorController = StreamController<BackendAccessStatus?>.broadcast();
+  Stream<BackendAccessStatus?> get authErrorStream => _authErrorController.stream;
+
   LiveTranscriptionState _state = LiveTranscriptionState.disabled;
   LiveTranscriptionState get state => _state;
+
+  BackendAccessStatus? _authErrorStatus;
+  BackendAccessStatus? get authErrorStatus => _authErrorStatus;
 
   bool _isConnected = false;
   bool get isConnected => _isConnected;
 
   bool _autoReconnectEnabled = false;
+  bool _didAuthRetry = false;
   int _connectionToken = 0;
   int _reconnectAttempt = 0;
   Timer? _reconnectTimer;
@@ -151,10 +160,49 @@ class GeminiLiveService {
     return queryParams.isEmpty ? baseUri : baseUri.replace(queryParameters: queryParams);
   }
 
+  /// Inspects a WebSocket upgrade exception or close reason for HTTP 401 or 403.
+  @visibleForTesting
+  static int? extractHttpAuthStatusCode(
+    Object? error, {
+    int? closeCode,
+    String? closeReason,
+  }) {
+    final candidates = <String>[];
+    if (error != null) {
+      candidates.add(error.toString());
+      if (error is WebSocketChannelException && error.inner != null) {
+        candidates.add(error.inner.toString());
+      }
+    }
+    if (closeReason != null && closeReason.isNotEmpty) {
+      candidates.add(closeReason);
+    }
+
+    final statusRegex = RegExp(
+      r'(?:HTTP\s+status\s+code\s*[:=]\s*|HTTP[/\s]+|status(?:\s+code)?\s*[:=]\s*|\b)(401|403)(?:\b|\s+(?:Unauthorized|Forbidden))',
+      caseSensitive: false,
+    );
+    for (final text in candidates) {
+      final match = statusRegex.firstMatch(text);
+      if (match != null) {
+        final parsed = int.tryParse(match.group(1)!);
+        if (parsed == 401 || parsed == 403) {
+          return parsed;
+        }
+      }
+    }
+    return null;
+  }
+
   void _setState(LiveTranscriptionState next) {
     if (_state == next) return;
     _state = next;
     _stateController.add(next);
+  }
+
+  void _setAuthError(BackendAccessStatus? status) {
+    _authErrorStatus = status;
+    _authErrorController.add(status);
   }
 
   Future<bool> connect({
@@ -167,6 +215,7 @@ class GeminiLiveService {
     if (cloudRunUrl.trim().isEmpty) {
       debugPrint('[GeminiLive] Missing Cloud Run URL for Live Proxy');
       _autoReconnectEnabled = false;
+      _setAuthError(null);
       _setState(LiveTranscriptionState.disabled);
       return false;
     }
@@ -179,12 +228,17 @@ class GeminiLiveService {
     _sessionId = sessionId;
     _autoReconnectEnabled = autoReconnect;
     _reconnectAttempt = 0;
+    _didAuthRetry = false;
+    _setAuthError(null);
 
     _setState(LiveTranscriptionState.connecting);
     return _openSocket(isReconnect: false);
   }
 
-  Future<bool> _openSocket({required bool isReconnect}) async {
+  Future<bool> _openSocket({
+    required bool isReconnect,
+    bool forceTokenRefresh = false,
+  }) async {
     final token = ++_connectionToken;
     _cancelActiveTimers();
 
@@ -196,7 +250,7 @@ class GeminiLiveService {
     );
 
     final headers = <String, dynamic>{};
-    final forceRefresh = isReconnect && _reconnectAttempt >= 2;
+    final forceRefresh = forceTokenRefresh || (isReconnect && _reconnectAttempt >= 2);
     final idToken = _tokenProvider != null
         ? await _tokenProvider(forceRefresh: forceRefresh)
         : await AuthService.instance.getIdToken(forceRefresh: forceRefresh);
@@ -246,6 +300,15 @@ class GeminiLiveService {
             'GeminiLive',
             'Proxy WebSocket error (sentChunks=$_sentChunksCount, closeCode=$code, reason=$reason): $err',
           );
+          final authCode = extractHttpAuthStatusCode(
+            err,
+            closeCode: code,
+            closeReason: reason,
+          );
+          if (authCode != null) {
+            unawaited(_handleAuthRejection(token, authCode, err.toString()));
+            return;
+          }
           _handleUnexpectedDisconnect(token);
         },
         onDone: () {
@@ -256,6 +319,15 @@ class GeminiLiveService {
             'GeminiLive',
             'Proxy WebSocket closed (sentChunks=$_sentChunksCount, closeCode=$code, reason=$reason)',
           );
+          final authCode = extractHttpAuthStatusCode(
+            null,
+            closeCode: code,
+            closeReason: reason,
+          );
+          if (authCode != null) {
+            unawaited(_handleAuthRejection(token, authCode, reason ?? ''));
+            return;
+          }
           _handleUnexpectedDisconnect(token);
         },
         cancelOnError: true,
@@ -264,10 +336,64 @@ class GeminiLiveService {
       return true;
     } catch (e) {
       if (token != _connectionToken) return false;
+      final authCode = extractHttpAuthStatusCode(e);
+      if (authCode != null) {
+        return _handleAuthRejection(token, authCode, e.toString());
+      }
       DiagnosticLogService.instance.error('GeminiLive', 'Failed to connect to proxy', e);
       _handleUnexpectedDisconnect(token);
       return false;
     }
+  }
+
+  Future<bool> _handleAuthRejection(
+    int token,
+    int statusCode,
+    String rawError,
+  ) async {
+    if (token != _connectionToken) return false;
+    _cancelActiveTimers();
+    _isConnected = false;
+    _channel = null;
+    _sub = null;
+    _pcmBuffer.clear();
+    _bufferedBytes = 0;
+    _connectedController.add(false);
+
+    if (statusCode == 401 && !_didAuthRetry) {
+      _didAuthRetry = true;
+      DiagnosticLogService.instance.warn(
+        'GeminiLive',
+        'Live Proxy rejected WebSocket with HTTP 401; refreshing Firebase token and retrying once.',
+      );
+      _setState(LiveTranscriptionState.reconnecting);
+      return _openSocket(isReconnect: true, forceTokenRefresh: true);
+    }
+
+    _autoReconnectEnabled = false;
+    final currentEmail = AuthService.instance.currentUser?.email ??
+        BackendAccessStatus.extractEmailFromMessage(rawError);
+    final status = statusCode == 403
+        ? BackendAccessStatus.forbidden(
+            statusCode: 403,
+            email: currentEmail,
+            message:
+                'Live transcription blocked (HTTP 403). Account is not on the authorized users allowlist.',
+          )
+        : BackendAccessStatus.unauthenticated(
+            statusCode: 401,
+            email: currentEmail,
+            message:
+                'Live transcription blocked (HTTP 401). Sign in again to resume cloud transcription.',
+          );
+
+    DiagnosticLogService.instance.error(
+      'GeminiLive',
+      'Stopping live transcription reconnects due to HTTP $statusCode auth rejection.',
+    );
+    _setAuthError(status);
+    _setState(LiveTranscriptionState.authError);
+    return false;
   }
 
   void _handleUnexpectedDisconnect(int token) {
@@ -407,6 +533,8 @@ class GeminiLiveService {
       if (type == 'ready') {
         _isConnected = true;
         _reconnectAttempt = 0;
+        _didAuthRetry = false;
+        _setAuthError(null);
         _lastAudioSentAt = DateTime.now();
         _connectedController.add(true);
         _setState(LiveTranscriptionState.connected);
@@ -475,11 +603,13 @@ class GeminiLiveService {
 
   Future<void> disconnect({bool resetState = true}) async {
     _autoReconnectEnabled = false;
+    _didAuthRetry = false;
     _connectionToken++;
     _cancelActiveTimers();
     _isConnected = false;
     _connectedController.add(false);
     if (resetState) {
+      _setAuthError(null);
       _setState(LiveTranscriptionState.disabled);
     }
     _pcmBuffer.clear();

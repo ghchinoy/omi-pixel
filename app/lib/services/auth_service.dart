@@ -8,6 +8,7 @@ import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../firebase_options.dart';
+import 'session_manager.dart';
 
 /// Explicit authentication mode derived from backend `GET /api/client-config`
 /// or baked-in `DefaultFirebaseOptions`.
@@ -297,6 +298,7 @@ class AuthService {
       final hadFirebaseSession = _authMode == BackendAuthMode.firebaseConfigured || _isAvailable;
       if (hadFirebaseSession) {
         await (signOutFn ?? signOut)();
+        await SessionManager.instance.clearCachedSessions();
       }
       final previousApp = _activeApp;
       _activeApp = null;
@@ -349,6 +351,9 @@ class AuthService {
       if (!isSameConfig) {
         if (_authMode == BackendAuthMode.firebaseConfigured || _isAvailable) {
           await (signOutFn ?? signOut)();
+        }
+        if (switched) {
+          await SessionManager.instance.clearCachedSessions();
         }
         await _initializeRuntimeFirebaseApp(
           options,
@@ -536,6 +541,7 @@ class AuthService {
     if (_isAvailable) {
       await (signOutFn ?? signOut)();
     }
+    await SessionManager.instance.clearCachedSessions();
     final previousApp = _activeApp;
     _activeApp = null;
     if (previousApp != null && previousApp.name != defaultFirebaseAppName) {
@@ -678,6 +684,8 @@ class AuthService {
       debugPrint('[AuthService] User signed out');
     } catch (e) {
       debugPrint('[AuthService] Sign-out error: $e');
+    } finally {
+      await SessionManager.instance.clearCachedSessions();
     }
   }
 }
