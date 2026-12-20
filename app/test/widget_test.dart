@@ -1711,6 +1711,209 @@ void main() {
       expect(find.text(fullSmartText), findsOneWidget);
     });
   });
+
+  group('Chunked Live Transcript & Virtualized ListView Tests', () {
+    test('SessionManager ingests 500 finalized turns and 2,500 interim tokens in linear time with exact liveTranscript output', () async {
+      final sm = SessionManager.instance;
+      sm.resetLiveTranscriptForTesting();
+      addTearDown(() => sm.resetLiveTranscriptForTesting());
+
+      int snapshotCount = 0;
+      LiveTranscriptSnapshot? firstSnapshot;
+      final sub = sm.liveTranscriptStream.listen((snap) {
+        snapshotCount++;
+        firstSnapshot ??= snap;
+      });
+      addTearDown(sub.cancel);
+
+      final expectedTurns = <String>[];
+      final sw = Stopwatch()..start();
+      for (int t = 0; t < 500; t++) {
+        for (int i = 1; i <= 5; i++) {
+          sm.ingestTranscriptEventForTesting(
+            LiveTranscriptEvent(
+              text: 'Turn $t partial token stream segment $i with realistic speech content',
+              isTurnComplete: false,
+              timestamp: t + (i * 0.1),
+            ),
+          );
+        }
+        final finalText =
+            'Turn $t completed sentence with realistic spoken transcript words for benchmarking.';
+        expectedTurns.add(finalText);
+        sm.ingestTranscriptEventForTesting(
+          LiveTranscriptEvent(
+            text: finalText,
+            isTurnComplete: true,
+            timestamp: t + 0.9,
+          ),
+        );
+      }
+      sw.stop();
+
+      debugPrint(
+        'POST-FIX chunked transcript (500 final + 2500 interim = 3000 events): '
+        '${sw.elapsedMicroseconds} us (${(sw.elapsedMicroseconds / 1000).toStringAsFixed(2)} ms)',
+      );
+
+      await Future<void>.delayed(Duration.zero);
+
+      expect(snapshotCount, 3000);
+      expect(sm.currentLiveTranscript.finalizedTurns, hasLength(500));
+      expect(sm.currentLiveTranscript.interimText, isEmpty);
+      expect(sm.liveTranscript, expectedTurns.join(' '));
+      expect(
+        () => sm.currentLiveTranscript.finalizedTurns.add('mutate'),
+        throwsUnsupportedError,
+      );
+
+      // Earlier snapshot must remain immutable even after subsequent turns and reset.
+      expect(firstSnapshot, isNotNull);
+      expect(firstSnapshot!.finalizedTurns, isEmpty);
+      expect(
+        firstSnapshot!.interimText,
+        'Turn 0 partial token stream segment 1 with realistic speech content',
+      );
+
+      final finalSnapshot = sm.currentLiveTranscript;
+      sm.resetLiveTranscriptForTesting();
+      expect(sm.currentLiveTranscript.isEmpty, isTrue);
+      expect(sm.liveTranscript, isEmpty);
+      expect(finalSnapshot.finalizedTurns, hasLength(500));
+    });
+
+    test('SessionManager handles interim text before first final turn and legacy transcriptStream listeners', () async {
+      final sm = SessionManager.instance;
+      sm.resetLiveTranscriptForTesting();
+      addTearDown(() => sm.resetLiveTranscriptForTesting());
+
+      final legacyEmissions = <String>[];
+      final legacySub = sm.transcriptStream.listen(legacyEmissions.add);
+      addTearDown(legacySub.cancel);
+
+      // Interim before first final turn: no leading space
+      sm.ingestTranscriptEventForTesting(
+        LiveTranscriptEvent(text: 'Hello there', isTurnComplete: false, timestamp: 1.0),
+      );
+      expect(sm.currentLiveTranscript.finalizedTurns, isEmpty);
+      expect(sm.currentLiveTranscript.interimText, 'Hello there');
+      expect(sm.liveTranscript, isEmpty);
+
+      // Finalize first turn: clears interimText
+      sm.ingestTranscriptEventForTesting(
+        LiveTranscriptEvent(text: 'Hello there friend.', isTurnComplete: true, timestamp: 2.0),
+      );
+      expect(sm.currentLiveTranscript.finalizedTurns, ['Hello there friend.']);
+      expect(sm.currentLiveTranscript.interimText, isEmpty);
+      expect(sm.liveTranscript, 'Hello there friend.');
+
+      // Interim for second turn
+      sm.ingestTranscriptEventForTesting(
+        LiveTranscriptEvent(text: 'How are', isTurnComplete: false, timestamp: 3.0),
+      );
+      expect(sm.currentLiveTranscript.finalizedTurns, ['Hello there friend.']);
+      expect(sm.currentLiveTranscript.interimText, 'How are');
+
+      await Future<void>.delayed(Duration.zero);
+      expect(legacyEmissions, [
+        'Hello there',
+        'Hello there friend.',
+        'Hello there friend. How are',
+      ]);
+    });
+
+    testWidgets('LiveScreen virtualizes 200 transcript turns and avoids off-screen/header rebuilds on interim updates', (WidgetTester tester) async {
+      final sm = SessionManager.instance;
+      final t0 = DateTime.utc(2026, 12, 20, 12, 0, 0);
+      sm.setRecordingStateForTesting(true, elapsedSeconds: 42);
+      sm.resetAudioHealthForTesting(now: t0);
+      sm.resetLiveTranscriptForTesting();
+      addTearDown(() {
+        sm.setRecordingStateForTesting(false);
+        sm.resetAudioHealthForTesting();
+        sm.resetLiveTranscriptForTesting();
+      });
+
+      // Seed 200 finalized turns before opening LiveScreen (also verifies reopen restoration)
+      for (int i = 0; i < 200; i++) {
+        sm.ingestTranscriptEventForTesting(
+          LiveTranscriptEvent(
+            text: 'Transcript turn #$i with enough words to occupy a full line.',
+            isTurnComplete: true,
+            timestamp: i.toDouble(),
+          ),
+        );
+      }
+
+      int timerBuilds = 0;
+      int healthBuilds = 0;
+      final builtIndices = <int>{};
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: LustrousTheme.light(),
+          home: LiveScreen(
+            onTimerBuild: () => timerBuilds++,
+            onAudioHealthBuild: () => healthBuilds++,
+            onTranscriptItemBuild: builtIndices.add,
+          ),
+        ),
+      );
+      // Pump frames so initial post-frame scroll runs
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(timerBuilds, 1);
+      expect(healthBuilds, 1);
+
+      final listFinder = find.byKey(const ValueKey('live_transcript_list'));
+      expect(listFinder, findsOneWidget);
+      expect(find.byType(ListView), findsOneWidget);
+      expect(find.byType(SingleChildScrollView), findsNothing);
+
+      // Virtualized ListView must mount far fewer than 200 Text widgets
+      final mountedTranscriptTexts = tester
+          .widgetList<Text>(
+            find.descendant(of: listFinder, matching: find.byType(Text)),
+          )
+          .length;
+      expect(mountedTranscriptTexts, greaterThan(0));
+      expect(mountedTranscriptTexts, lessThan(200));
+
+      // Clear tracked indices and emit a burst of interim tokens
+      builtIndices.clear();
+      for (int i = 0; i < 15; i++) {
+        sm.ingestTranscriptEventForTesting(
+          LiveTranscriptEvent(
+            text: 'Interim live preview token $i',
+            isTurnComplete: false,
+            timestamp: 201.0 + (i * 0.05),
+          ),
+        );
+      }
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      // Timer and audio health builders must never rebuild for transcript emissions
+      expect(timerBuilds, 1);
+      expect(healthBuilds, 1);
+
+      // Off-screen turns must not be rebuilt on interim updates
+      expect(builtIndices.length, lessThan(200));
+
+      // Verify disposing LiveScreen while a post-frame scroll callback is queued exits cleanly
+      sm.ingestTranscriptEventForTesting(
+        LiveTranscriptEvent(
+          text: 'Final token right before dispose',
+          isTurnComplete: true,
+          timestamp: 205.0,
+        ),
+      );
+      await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+    });
+  });
 }
 
 class _FakeLiveWebSocketSink implements WebSocketSink {

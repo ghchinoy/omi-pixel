@@ -16,10 +16,14 @@ class LiveScreen extends StatefulWidget {
   @visibleForTesting
   final VoidCallback? onAudioHealthBuild;
 
+  @visibleForTesting
+  final ValueChanged<int>? onTranscriptItemBuild;
+
   const LiveScreen({
     super.key,
     this.onTimerBuild,
     this.onAudioHealthBuild,
+    this.onTranscriptItemBuild,
   });
 
   @override
@@ -29,9 +33,10 @@ class LiveScreen extends StatefulWidget {
 class _LiveScreenState extends State<LiveScreen> with SingleTickerProviderStateMixin {
   final ScrollController _scrollController = ScrollController();
   late AnimationController _pulseController;
-  StreamSubscription? _transcriptSub;
+  StreamSubscription<LiveTranscriptSnapshot>? _transcriptSub;
   StreamSubscription? _warningSub;
   StreamSubscription<RecordingAudioHealth>? _audioHealthSub;
+  bool _scrollScheduled = false;
   bool _stopping = false;
   bool _confirmDialogOpen = false;
   String? _foregroundWarning;
@@ -70,16 +75,30 @@ class _LiveScreenState extends State<LiveScreen> with SingleTickerProviderStateM
       }
     });
 
-    _transcriptSub = SessionManager.instance.transcriptStream.listen((_) {
-      _scrollToBottom();
+    _transcriptSub = SessionManager.instance.liveTranscriptStream.listen((snapshot) {
+      if (snapshot.isNotEmpty) {
+        _scrollToBottom();
+      }
     });
+    if (SessionManager.instance.currentLiveTranscript.isNotEmpty) {
+      _scrollToBottom();
+    }
   }
 
   void _scrollToBottom() {
+    if (_scrollScheduled) return;
+    _scrollScheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (_scrollController.hasClients) {
+      _scrollScheduled = false;
+      if (!mounted || !_scrollController.hasClients) return;
+      final position = _scrollController.position;
+      final target = position.maxScrollExtent;
+      if ((target - position.pixels).abs() < 1.0) return;
+      if (position.isScrollingNotifier.value) {
+        _scrollController.jumpTo(target);
+      } else {
         _scrollController.animateTo(
-          _scrollController.position.maxScrollExtent,
+          target,
           duration: const Duration(milliseconds: 250),
           curve: Curves.easeOut,
         );
@@ -444,11 +463,11 @@ class _LiveScreenState extends State<LiveScreen> with SingleTickerProviderStateM
                 child: Container(
                   padding: const EdgeInsets.all(20.0),
                   width: double.infinity,
-                  child: StreamBuilder<String>(
-                    stream: SessionManager.instance.transcriptStream,
-                    initialData: SessionManager.instance.liveTranscript,
+                  child: StreamBuilder<LiveTranscriptSnapshot>(
+                    stream: SessionManager.instance.liveTranscriptStream,
+                    initialData: SessionManager.instance.currentLiveTranscript,
                     builder: (context, snapshot) {
-                      final transcript = snapshot.data ?? '';
+                      final transcript = snapshot.data ?? LiveTranscriptSnapshot.empty;
 
                       if (transcript.isEmpty) {
                         return Center(
@@ -481,16 +500,35 @@ class _LiveScreenState extends State<LiveScreen> with SingleTickerProviderStateM
                         );
                       }
 
-                      return SingleChildScrollView(
+                      final finalizedTurns = transcript.finalizedTurns;
+                      final hasInterim = transcript.interimText.isNotEmpty;
+                      final itemCount = transcript.itemCount;
+                      final textStyle = theme.textTheme.bodyLarge?.copyWith(
+                        fontSize: 18,
+                        height: 1.6,
+                        fontWeight: FontWeight.w400,
+                      );
+
+                      return ListView.builder(
+                        key: const ValueKey('live_transcript_list'),
                         controller: _scrollController,
-                        child: Text(
-                          transcript,
-                          style: theme.textTheme.bodyLarge?.copyWith(
-                            fontSize: 18,
-                            height: 1.6,
-                            fontWeight: FontWeight.w400,
-                          ),
-                        ),
+                        itemCount: itemCount,
+                        itemBuilder: (context, index) {
+                          widget.onTranscriptItemBuild?.call(index);
+                          final isInterim = hasInterim && index == finalizedTurns.length;
+                          final text = isInterim
+                              ? transcript.interimText
+                              : finalizedTurns[index];
+                          return Padding(
+                            padding: EdgeInsets.only(
+                              bottom: index == itemCount - 1 ? 0 : 8,
+                            ),
+                            child: Text(
+                              text,
+                              style: textStyle,
+                            ),
+                          );
+                        },
                       );
                     },
                   ),

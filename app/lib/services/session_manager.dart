@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/services.dart';
@@ -37,6 +38,58 @@ class RecordingAudioHealth {
   });
 
   bool get hasWarning => !bleConnected || stalled;
+}
+
+class _FrozenTurnList extends ListBase<String> {
+  final List<String> _backing;
+  @override
+  final int length;
+
+  _FrozenTurnList(this._backing, this.length);
+
+  @override
+  String operator [](int index) {
+    RangeError.checkValidIndex(index, this, 'index', length);
+    return _backing[index];
+  }
+
+  @override
+  void operator []=(int index, String value) {
+    throw UnsupportedError('Cannot modify an unmodifiable list');
+  }
+
+  @override
+  set length(int newLength) {
+    throw UnsupportedError('Cannot change the length of an unmodifiable list');
+  }
+}
+
+/// Immutable snapshot of finalized live transcript turns and the current interim preview.
+class LiveTranscriptSnapshot {
+  final List<String> finalizedTurns;
+  final String interimText;
+
+  const LiveTranscriptSnapshot._({
+    this.finalizedTurns = const <String>[],
+    this.interimText = '',
+  });
+
+  factory LiveTranscriptSnapshot({
+    List<String> finalizedTurns = const <String>[],
+    String interimText = '',
+  }) {
+    return LiveTranscriptSnapshot._(
+      finalizedTurns: List<String>.unmodifiable(finalizedTurns),
+      interimText: interimText,
+    );
+  }
+
+  static const LiveTranscriptSnapshot empty = LiveTranscriptSnapshot._();
+
+  bool get isEmpty => finalizedTurns.isEmpty && interimText.isEmpty;
+  bool get isNotEmpty => !isEmpty;
+
+  int get itemCount => finalizedTurns.length + (interimText.isNotEmpty ? 1 : 0);
 }
 
 @pragma('vm:entry-point')
@@ -84,8 +137,16 @@ class SessionManager with WidgetsBindingObserver {
   bool _isRecording = false;
   bool get isRecording => _isRecording;
 
-  final StringBuffer _liveTranscriptBuffer = StringBuffer();
-  String get liveTranscript => _liveTranscriptBuffer.toString();
+  List<String> _finalizedTranscriptTurns = <String>[];
+  List<String> _finalizedTranscriptView = const <String>[];
+  String _interimTranscript = '';
+  LiveTranscriptSnapshot _currentLiveTranscript = LiveTranscriptSnapshot.empty;
+
+  LiveTranscriptSnapshot get currentLiveTranscript => _currentLiveTranscript;
+  String get liveTranscript => _finalizedTranscriptTurns.join(' ');
+
+  final _liveTranscriptController = StreamController<LiveTranscriptSnapshot>.broadcast();
+  Stream<LiveTranscriptSnapshot> get liveTranscriptStream => _liveTranscriptController.stream;
 
   final _transcriptStreamController = StreamController<String>.broadcast();
   Stream<String> get transcriptStream => _transcriptStreamController.stream;
@@ -172,6 +233,60 @@ class SessionManager with WidgetsBindingObserver {
   void setLiveTranscriptionStateForTesting(LiveTranscriptionState state) {
     _currentLiveTranscriptionState = state;
     _liveTranscriptionStateController.add(state);
+  }
+
+  void _ingestTranscriptEvent(LiveTranscriptEvent event) {
+    final text = event.text;
+    if (event.isTurnComplete) {
+      if (text.isNotEmpty) {
+        _finalizedTranscriptTurns.add(text);
+        _finalizedTranscriptView = _FrozenTurnList(
+          _finalizedTranscriptTurns,
+          _finalizedTranscriptTurns.length,
+        );
+      }
+      _interimTranscript = '';
+    } else {
+      _interimTranscript = text;
+    }
+
+    _currentLiveTranscript = LiveTranscriptSnapshot._(
+      finalizedTurns: _finalizedTranscriptView,
+      interimText: _interimTranscript,
+    );
+    _liveTranscriptController.add(_currentLiveTranscript);
+
+    if (_transcriptStreamController.hasListener) {
+      final finalized = _finalizedTranscriptTurns.join(' ');
+      if (_interimTranscript.isEmpty) {
+        _transcriptStreamController.add(finalized);
+      } else if (finalized.isEmpty) {
+        _transcriptStreamController.add(_interimTranscript);
+      } else {
+        _transcriptStreamController.add('$finalized $_interimTranscript');
+      }
+    }
+  }
+
+  void _resetLiveTranscript() {
+    _finalizedTranscriptTurns = <String>[];
+    _finalizedTranscriptView = const <String>[];
+    _interimTranscript = '';
+    _currentLiveTranscript = LiveTranscriptSnapshot.empty;
+    _liveTranscriptController.add(_currentLiveTranscript);
+    if (_transcriptStreamController.hasListener) {
+      _transcriptStreamController.add('');
+    }
+  }
+
+  @visibleForTesting
+  void ingestTranscriptEventForTesting(LiveTranscriptEvent event) {
+    _ingestTranscriptEvent(event);
+  }
+
+  @visibleForTesting
+  void resetLiveTranscriptForTesting() {
+    _resetLiveTranscript();
   }
 
   String? _lastForegroundServiceError;
@@ -500,14 +615,13 @@ class SessionManager with WidgetsBindingObserver {
     _bleDisconnectedDuringRecording = false;
     _stalledWarningEmitted = false;
     _lastUploadError = null;
-    _liveTranscriptBuffer.clear();
+    _resetLiveTranscript();
     _elapsedSeconds = 0;
     _isRecording = true;
     AudioDecoder.instance.resetStats();
     BleService.instance.resetAudioTelemetry();
     _emitAudioHealth(bleConnected: true, stalled: false, force: true);
     _recordingStateController.add(true);
-    _transcriptStreamController.add('');
 
     String batteryOptStatus = 'n/a';
     if (Platform.isAndroid) {
@@ -578,21 +692,7 @@ class SessionManager with WidgetsBindingObserver {
       });
 
       // Attach transcript listener unconditionally so reconnects stream captions immediately.
-      _geminiTranscriptSub = _geminiLive.transcriptStream.listen((event) {
-        if (event.isTurnComplete) {
-          if (_liveTranscriptBuffer.isNotEmpty) {
-            _liveTranscriptBuffer.write(' ');
-          }
-          _liveTranscriptBuffer.write(event.text);
-          _transcriptStreamController.add(_liveTranscriptBuffer.toString());
-        } else {
-          // Emit accumulated text plus interim preview
-          final preview = _liveTranscriptBuffer.isEmpty
-              ? event.text
-              : '${_liveTranscriptBuffer.toString()} ${event.text}';
-          _transcriptStreamController.add(preview);
-        }
-      });
+      _geminiTranscriptSub = _geminiLive.transcriptStream.listen(_ingestTranscriptEvent);
 
       await _geminiLive.connect(
         cloudRunUrl: cloudRunUrl,
@@ -856,7 +956,7 @@ class SessionManager with WidgetsBindingObserver {
     final updatedSession = await finalizeStoppedSession(
       session: _activeSession!,
       wavFile: wavFile,
-      liveTranscript: _liveTranscriptBuffer.toString(),
+      liveTranscript: liveTranscript,
       finishTime: finishTime,
       durationSec: durationSec,
       awaitUpload: false,
@@ -869,7 +969,7 @@ class SessionManager with WidgetsBindingObserver {
     _lastAudioHealthEmittedAt = null;
     _bleDisconnectedDuringRecording = false;
     _stalledWarningEmitted = false;
-    _liveTranscriptBuffer.clear();
+    _resetLiveTranscript();
 
     if (_activeDiarizingSessions.isNotEmpty) {
       await _updateForegroundNotificationForDiarization();
