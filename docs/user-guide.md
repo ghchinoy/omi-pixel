@@ -21,7 +21,7 @@ Omi-Pixel connects your [Omi](https://www.omi.me/) wearable directly to your Goo
 
 1. **Google Cloud SDK & Tooling**:
    - **Self-Hosting Backend + Pre-Built APK (Recommended)**: Only `gcloud` and standard shell tools (`curl`) are required — no local Go, Flutter, Dart, or `flutterfire` installation is needed because Cloud Run builds remotely via Cloud Build.
-   - **Local Development / Building Mobile App from Source (Optional)**: Install Go `1.26.10+`, Flutter, and `adb` (for USB/wireless Pixel sideloading).
+   - **Local Development / Building Mobile App from Source (Optional)**: Install Go `1.26.12+`, Flutter `3.50+` / Dart `3.14+`, and `adb` (for USB/wireless Pixel sideloading).
    ```bash
    gcloud auth login
    gcloud auth application-default login
@@ -66,7 +66,7 @@ Run `make help` at any time for a summary. All targets automatically load variab
 |---|---|---|
 | `make help` | — | Prints grouped CLI help for all targets |
 | `make run-local` | `PORT=8080`, `GOOGLE_CLOUD_PROJECT`, `FIRESTORE_DATABASE`, `GCS_BUCKET`, `FIREBASE_*` | Starts Go backend locally with Firebase Auth + Vertex AI ADC active |
-| `make run-local-noauth` | `PORT=8080`, `GOOGLE_CLOUD_PROJECT` | Starts Go backend locally with `AUTH_DISABLED=true` for offline/zero-config testing |
+| `make run-local-noauth` | `PORT=8080` | Starts Go backend locally in isolated offline mode (`AUTH_DISABLED=true`, in-memory stores; ignores `infra/.env` cloud vars) |
 | `make adb-reverse` | `PORT=8080` | Forwards `tcp:<PORT>` from a USB-connected Pixel to your local dev server |
 | `make run-app` | `FIREBASE_ANDROID_*` (from `infra/.env`) | Launches the Flutter companion app in debug mode on a connected Android device |
 | `make configure-firebase` | `GOOGLE_CLOUD_PROJECT` | *(Optional, local mobile builds only)* Runs `flutterfire configure --platforms=android,web` inside `app/` and auto-syncs keys to `infra/.env` |

@@ -14,11 +14,34 @@ import (
 	"omi-pixel-service/web"
 )
 
+const placeholderGCPProjectID = "your-gcp-project-id"
+
+func isPlaceholderProjectID(projectID string) bool {
+	return strings.EqualFold(strings.TrimSpace(projectID), placeholderGCPProjectID)
+}
+
+func isEnvTrue(key string) bool {
+	v := strings.TrimSpace(os.Getenv(key))
+	return strings.EqualFold(v, "true") || v == "1"
+}
+
 func initStoreAndAuth(
 	ctx context.Context,
 	projectID string,
 	database string,
 	authDisabled bool,
+	newFirestore func(context.Context, string, string) (Store, error),
+	newAuth func(context.Context, string, Store, bool) (*Authenticator, error),
+) (Store, *Authenticator, error) {
+	return initStoreAndAuthWithOptions(ctx, projectID, database, authDisabled, false, newFirestore, newAuth)
+}
+
+func initStoreAndAuthWithOptions(
+	ctx context.Context,
+	projectID string,
+	database string,
+	authDisabled bool,
+	allowCloudWithoutAuth bool,
 	newFirestore func(context.Context, string, string) (Store, error),
 	newAuth func(context.Context, string, Store, bool) (*Authenticator, error),
 ) (Store, *Authenticator, error) {
@@ -28,6 +51,9 @@ func initStoreAndAuth(
 	if !authDisabled {
 		if trimmedProjectID == "" {
 			return nil, nil, fmt.Errorf("GOOGLE_CLOUD_PROJECT must be set when AUTH_DISABLED is false")
+		}
+		if isPlaceholderProjectID(trimmedProjectID) {
+			return nil, nil, fmt.Errorf("GOOGLE_CLOUD_PROJECT is still set to placeholder %q; set your GCP project ID in infra/.env or run 'make run-local-noauth' for offline development", placeholderGCPProjectID)
 		}
 		fsStore, err := newFirestore(ctx, trimmedProjectID, database)
 		if err != nil {
@@ -40,12 +66,20 @@ func initStoreAndAuth(
 		store = fsStore
 	} else {
 		store = NewMemoryStore()
-		if trimmedProjectID == "" {
+		if !allowCloudWithoutAuth {
+			if trimmedProjectID != "" {
+				log.Println("AUTH_DISABLED=true: using isolated in-memory store (set ALLOW_CLOUD_WITHOUT_AUTH=true to opt in to Firestore).")
+			} else {
+				log.Println("AUTH_DISABLED=true: using isolated in-memory store.")
+			}
+		} else if trimmedProjectID == "" {
 			log.Println("GOOGLE_CLOUD_PROJECT not set. Using in-memory store (AUTH_DISABLED=true).")
+		} else if isPlaceholderProjectID(trimmedProjectID) {
+			return nil, nil, fmt.Errorf("GOOGLE_CLOUD_PROJECT is set to placeholder %q; set a real GCP project ID when using ALLOW_CLOUD_WITHOUT_AUTH=true", placeholderGCPProjectID)
 		} else if fsStore, err := newFirestore(ctx, trimmedProjectID, database); err != nil || fsStore == nil {
 			log.Printf("Warning: Failed to initialize Firestore (%v). Falling back to in-memory store (AUTH_DISABLED=true).", err)
 		} else {
-			log.Printf("Initialized Google Cloud Firestore store for project %q", trimmedProjectID)
+			log.Printf("Initialized Google Cloud Firestore store for project %q (ALLOW_CLOUD_WITHOUT_AUTH=true)", trimmedProjectID)
 			store = fsStore
 		}
 	}
@@ -64,6 +98,62 @@ func initStoreAndAuth(
 	}
 
 	return store, authenticator, nil
+}
+
+func initAudioStore(
+	ctx context.Context,
+	gcsBucket string,
+	authDisabled bool,
+	allowCloudWithoutAuth bool,
+	newGCS func(context.Context, string) (AudioStore, error),
+) AudioStore {
+	trimmedBucket := strings.TrimSpace(gcsBucket)
+	if authDisabled && !allowCloudWithoutAuth {
+		log.Println("AUTH_DISABLED=true: using NoopAudioStore (set ALLOW_CLOUD_WITHOUT_AUTH=true to opt in to Cloud Storage).")
+		return &NoopAudioStore{}
+	}
+	if trimmedBucket == "" {
+		log.Println("GCS_BUCKET not set. Audio will be processed inline without bucket persistence.")
+		return &NoopAudioStore{}
+	}
+	if strings.Contains(strings.ToLower(trimmedBucket), placeholderGCPProjectID) {
+		log.Printf("Warning: Ignoring placeholder GCS_BUCKET %q. Audio will be processed inline without bucket persistence.", trimmedBucket)
+		return &NoopAudioStore{}
+	}
+	gStore, err := newGCS(ctx, trimmedBucket)
+	if err != nil || gStore == nil {
+		log.Printf("Warning: Failed to initialize GCS store (%v). Audio will be processed inline.", err)
+		return &NoopAudioStore{}
+	}
+	log.Printf("Initialized Google Cloud Storage audio store (Bucket: %s)", trimmedBucket)
+	return gStore
+}
+
+func buildWebConfig(projectID string, authDisabled bool, getenv func(string) string) web.WebConfig {
+	webConfig := web.DefaultWebConfig
+	webConfig.AuthDisabled = authDisabled
+	trimmedProjectID := strings.TrimSpace(projectID)
+	if !authDisabled && trimmedProjectID != "" && !isPlaceholderProjectID(trimmedProjectID) {
+		webConfig.ProjectID = trimmedProjectID
+		webConfig.AuthDomain = fmt.Sprintf("%s.firebaseapp.com", trimmedProjectID)
+		webConfig.StorageBucket = fmt.Sprintf("%s.firebasestorage.app", trimmedProjectID)
+	}
+	if v := getenv("FIREBASE_API_KEY"); v != "" {
+		webConfig.APIKey = v
+	}
+	if v := getenv("FIREBASE_APP_ID"); v != "" {
+		webConfig.AppID = v
+	}
+	if v := getenv("FIREBASE_MESSAGING_SENDER_ID"); v != "" {
+		webConfig.MessagingSenderID = v
+	}
+	if v := getenv("FIREBASE_AUTH_DOMAIN"); v != "" {
+		webConfig.AuthDomain = v
+	}
+	if v := getenv("FIREBASE_STORAGE_BUCKET"); v != "" {
+		webConfig.StorageBucket = v
+	}
+	return webConfig
 }
 
 func main() {
@@ -107,13 +197,15 @@ func main() {
 
 	ctx := context.Background()
 
-	authDisabled := os.Getenv("AUTH_DISABLED") == "true" || os.Getenv("AUTH_DISABLED") == "1"
+	authDisabled := isEnvTrue("AUTH_DISABLED")
+	allowCloudWithoutAuth := isEnvTrue("ALLOW_CLOUD_WITHOUT_AUTH")
 
-	store, authenticator, err := initStoreAndAuth(
+	store, authenticator, err := initStoreAndAuthWithOptions(
 		ctx,
 		projectID,
 		database,
 		authDisabled,
+		allowCloudWithoutAuth,
 		func(ctx context.Context, proj, db string) (Store, error) {
 			fsStore, err := NewFirestoreStore(ctx, proj, db)
 			if err != nil {
@@ -132,20 +224,14 @@ func main() {
 		}
 	}()
 
-	var audioStore AudioStore = &NoopAudioStore{}
-	if gcsBucket == "" {
-		log.Println("GCS_BUCKET not set. Audio will be processed inline without bucket persistence.")
-	} else if gStore, err := NewGCSStore(ctx, gcsBucket); err != nil {
-		log.Printf("Warning: Failed to initialize GCS store (%v). Audio will be processed inline.", err)
-	} else {
-		log.Printf("Initialized Google Cloud Storage audio store (Bucket: %s)", gcsBucket)
-		audioStore = gStore
-		defer func() {
-			if err := audioStore.Close(); err != nil {
-				log.Printf("Warning: Failed to close audio store: %v", err)
-			}
-		}()
-	}
+	audioStore := initAudioStore(ctx, gcsBucket, authDisabled, allowCloudWithoutAuth, func(ctx context.Context, bucket string) (AudioStore, error) {
+		return NewGCSStore(ctx, bucket)
+	})
+	defer func() {
+		if err := audioStore.Close(); err != nil {
+			log.Printf("Warning: Failed to close audio store: %v", err)
+		}
+	}()
 
 	vertexAuth, err := NewVertexAuth(ctx)
 	if err != nil {
@@ -168,28 +254,7 @@ func main() {
 		log.Fatalf("Failed to parse HTML templates: %v", err)
 	}
 
-	webConfig := web.DefaultWebConfig
-	webConfig.AuthDisabled = authDisabled
-	if projectID != "" {
-		webConfig.ProjectID = projectID
-		webConfig.AuthDomain = fmt.Sprintf("%s.firebaseapp.com", projectID)
-		webConfig.StorageBucket = fmt.Sprintf("%s.firebasestorage.app", projectID)
-	}
-	if v := os.Getenv("FIREBASE_API_KEY"); v != "" {
-		webConfig.APIKey = v
-	}
-	if v := os.Getenv("FIREBASE_APP_ID"); v != "" {
-		webConfig.AppID = v
-	}
-	if v := os.Getenv("FIREBASE_MESSAGING_SENDER_ID"); v != "" {
-		webConfig.MessagingSenderID = v
-	}
-	if v := os.Getenv("FIREBASE_AUTH_DOMAIN"); v != "" {
-		webConfig.AuthDomain = v
-	}
-	if v := os.Getenv("FIREBASE_STORAGE_BUCKET"); v != "" {
-		webConfig.StorageBucket = v
-	}
+	webConfig := buildWebConfig(projectID, authDisabled, os.Getenv)
 
 	server := NewServer(store, audioStore, geminiClient, liveProxy, authenticator, spaTmpl, webConfig)
 	httpServer := &http.Server{

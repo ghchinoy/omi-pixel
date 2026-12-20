@@ -37,7 +37,7 @@ fi
 if command -v go >/dev/null 2>&1; then
   pass "go toolchain found ($(go version | awk '{print $3}'))"
 else
-  warn "go toolchain not found (optional — Cloud Run builds remotely via Cloud Build; needed only for local 'make run-local' / 'make test')"
+  warn "go toolchain not found (Go 1.26.12+ optional — Cloud Run builds remotely via Cloud Build; needed only for local 'make run-local' / 'make test')"
 fi
 
 # Optional tools (warn only)
