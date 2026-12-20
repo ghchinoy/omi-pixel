@@ -220,6 +220,7 @@ func main() {
 		log.Fatalf("Server forced to shutdown: %v", err)
 	}
 	server.WaitForBackgroundJobs()
+	liveProxy.Shutdown()
 	liveProxy.WaitForFallbackJobs()
 
 	log.Println("Server exited gracefully.")
