@@ -51,13 +51,28 @@ ScaffoldFeatureController<SnackBar, SnackBarClosedReason> showLustrousSnackBar(
     messenger.clearSnackBars();
   }
 
+  final SnackBarAction? resolvedAction =
+      action != null &&
+          action.textColor == null &&
+          severity != LustrousSnackBarSeverity.neutral
+      ? SnackBarAction(
+          key: action.key,
+          label: action.label,
+          onPressed: action.onPressed,
+          textColor: foregroundColor,
+          disabledTextColor: action.disabledTextColor,
+          backgroundColor: action.backgroundColor,
+          disabledBackgroundColor: action.disabledBackgroundColor,
+        )
+      : action;
+
   return messenger.showSnackBar(
     SnackBar(
       persist: persist,
       backgroundColor: backgroundColor,
       closeIconColor: foregroundColor,
       duration: duration,
-      action: action,
+      action: resolvedAction,
       content: Text(
         message,
         style: TextStyle(color: foregroundColor),

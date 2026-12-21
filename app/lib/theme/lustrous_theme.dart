@@ -183,6 +183,8 @@ class LustrousTheme {
     return FilledButton.styleFrom(
       backgroundColor: colorScheme.error,
       foregroundColor: colorScheme.onError,
+      disabledBackgroundColor: colorScheme.error,
+      disabledForegroundColor: colorScheme.onError,
       shape: shape,
     );
   }

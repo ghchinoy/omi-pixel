@@ -114,6 +114,25 @@ void main() {
           reason: '$mode danger SnackBar contrast failed SC 1.4.3',
         );
 
+        // Positive SnackBar (onPositiveContainer on positiveContainer)
+        expect(
+          contrastRatio(lustrous.onPositiveContainer, lustrous.positiveContainer),
+          greaterThanOrEqualTo(4.5),
+          reason: '$mode positive SnackBar contrast failed SC 1.4.3',
+        );
+
+        // Neutral SnackBar (onInverseSurface and default action inversePrimary on inverseSurface)
+        expect(
+          contrastRatio(scheme.onInverseSurface, scheme.inverseSurface),
+          greaterThanOrEqualTo(4.5),
+          reason: '$mode neutral SnackBar contrast failed SC 1.4.3',
+        );
+        expect(
+          contrastRatio(scheme.inversePrimary, scheme.inverseSurface),
+          greaterThanOrEqualTo(4.5),
+          reason: '$mode neutral SnackBar action contrast failed SC 1.4.3',
+        );
+
         // BLE scanner text (subtleText on surfaceContainerLow and surface)
         expect(
           contrastRatio(lustrous.subtleText, scheme.surfaceContainerLow),
@@ -179,33 +198,61 @@ void main() {
       final mode = entry.key;
       final theme = entry.value;
 
-      testWidgets('$mode destructiveButtonStyle pairs error and onError with >= 4.5:1 contrast', (tester) async {
+      testWidgets('$mode destructiveButtonStyle pairs error and onError in enabled and disabled states', (tester) async {
         await tester.pumpWidget(
           MaterialApp(
             theme: theme,
             home: Scaffold(
               body: Builder(
-                builder: (context) => FilledButton(
-                  style: LustrousTheme.destructiveButtonStyle(context),
-                  onPressed: () {},
-                  child: const Text('Delete'),
+                builder: (context) => Column(
+                  children: [
+                    FilledButton(
+                      style: LustrousTheme.destructiveButtonStyle(context),
+                      onPressed: () {},
+                      child: const Text('Delete'),
+                    ),
+                    FilledButton.icon(
+                      style: LustrousTheme.destructiveButtonStyle(context),
+                      onPressed: null,
+                      icon: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: Theme.of(context).colorScheme.onError,
+                      ),
+                      label: const Text('Saving Recording...'),
+                    ),
+                  ],
                 ),
               ),
             ),
           ),
         );
 
-        final button = tester.widget<FilledButton>(find.byType(FilledButton));
-        final bg = button.style!.backgroundColor!.resolve(<WidgetState>{})!;
-        final fg = button.style!.foregroundColor!.resolve(<WidgetState>{})!;
+        final enabledButton = tester.widget<FilledButton>(
+          find.widgetWithText(FilledButton, 'Delete'),
+        );
+        final bg = enabledButton.style!.backgroundColor!.resolve(<WidgetState>{})!;
+        final fg = enabledButton.style!.foregroundColor!.resolve(<WidgetState>{})!;
 
         expect(bg, theme.colorScheme.error);
         expect(fg, theme.colorScheme.onError);
         expect(contrastRatio(fg, bg), greaterThanOrEqualTo(4.5));
+
+        final disabledStates = <WidgetState>{WidgetState.disabled};
+        final disabledBg = enabledButton.style!.backgroundColor!.resolve(disabledStates)!;
+        final disabledFg = enabledButton.style!.foregroundColor!.resolve(disabledStates)!;
+        final spinner = tester.widget<CircularProgressIndicator>(
+          find.byType(CircularProgressIndicator),
+        );
+
+        expect(disabledBg, theme.colorScheme.error);
+        expect(disabledFg, theme.colorScheme.onError);
+        expect(contrastRatio(disabledFg, disabledBg), greaterThanOrEqualTo(4.5));
+        expect(contrastRatio(spinner.color!, disabledBg), greaterThanOrEqualTo(4.5));
       });
 
-      testWidgets('$mode showLustrousSnackBar pairs warning and danger background/text colors', (tester) async {
+      testWidgets('$mode showLustrousSnackBar pairs background, text, and action colors across severities', (tester) async {
         final lustrous = theme.extension<LustrousColors>()!;
+        const customActionColor = Color(0xFF123456);
 
         await tester.pumpWidget(
           MaterialApp(
@@ -219,6 +266,7 @@ void main() {
                         context,
                         message: 'Warning message',
                         severity: LustrousSnackBarSeverity.warning,
+                        action: SnackBarAction(label: 'Retry', onPressed: () {}),
                         clearExisting: true,
                       ),
                       child: const Text('Show Warning'),
@@ -228,9 +276,44 @@ void main() {
                         context,
                         message: 'Danger message',
                         severity: LustrousSnackBarSeverity.danger,
+                        action: SnackBarAction(label: 'Dismiss', onPressed: () {}),
                         clearExisting: true,
                       ),
                       child: const Text('Show Danger'),
+                    ),
+                    ElevatedButton(
+                      onPressed: () => showLustrousSnackBar(
+                        context,
+                        message: 'Positive message',
+                        severity: LustrousSnackBarSeverity.positive,
+                        action: SnackBarAction(label: 'View', onPressed: () {}),
+                        clearExisting: true,
+                      ),
+                      child: const Text('Show Positive'),
+                    ),
+                    ElevatedButton(
+                      onPressed: () => showLustrousSnackBar(
+                        context,
+                        message: 'Neutral message',
+                        severity: LustrousSnackBarSeverity.neutral,
+                        action: SnackBarAction(label: 'Undo', onPressed: () {}),
+                        clearExisting: true,
+                      ),
+                      child: const Text('Show Neutral'),
+                    ),
+                    ElevatedButton(
+                      onPressed: () => showLustrousSnackBar(
+                        context,
+                        message: 'Custom action color',
+                        severity: LustrousSnackBarSeverity.warning,
+                        action: SnackBarAction(
+                          label: 'Custom',
+                          textColor: customActionColor,
+                          onPressed: () {},
+                        ),
+                        clearExisting: true,
+                      ),
+                      child: const Text('Show Custom'),
                     ),
                   ],
                 ),
@@ -245,8 +328,13 @@ void main() {
         final warnText = tester.widget<Text>(find.text('Warning message'));
         expect(warnBar.backgroundColor, lustrous.warningContainer);
         expect(warnText.style?.color, lustrous.onWarningContainer);
+        expect(warnBar.action?.textColor, lustrous.onWarningContainer);
         expect(
           contrastRatio(warnText.style!.color!, warnBar.backgroundColor!),
+          greaterThanOrEqualTo(4.5),
+        );
+        expect(
+          contrastRatio(warnBar.action!.textColor!, warnBar.backgroundColor!),
           greaterThanOrEqualTo(4.5),
         );
 
@@ -257,10 +345,55 @@ void main() {
         final dangerText = tester.widget<Text>(find.text('Danger message'));
         expect(dangerBar.backgroundColor, lustrous.dangerContainer);
         expect(dangerText.style?.color, lustrous.onDangerContainer);
+        expect(dangerBar.action?.textColor, lustrous.onDangerContainer);
         expect(
           contrastRatio(dangerText.style!.color!, dangerBar.backgroundColor!),
           greaterThanOrEqualTo(4.5),
         );
+        expect(
+          contrastRatio(dangerBar.action!.textColor!, dangerBar.backgroundColor!),
+          greaterThanOrEqualTo(4.5),
+        );
+
+        await tester.tap(find.text('Show Positive'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        final positiveBar = tester.widget<SnackBar>(find.byType(SnackBar));
+        final positiveText = tester.widget<Text>(find.text('Positive message'));
+        expect(positiveBar.backgroundColor, lustrous.positiveContainer);
+        expect(positiveText.style?.color, lustrous.onPositiveContainer);
+        expect(positiveBar.action?.textColor, lustrous.onPositiveContainer);
+        expect(
+          contrastRatio(positiveText.style!.color!, positiveBar.backgroundColor!),
+          greaterThanOrEqualTo(4.5),
+        );
+        expect(
+          contrastRatio(positiveBar.action!.textColor!, positiveBar.backgroundColor!),
+          greaterThanOrEqualTo(4.5),
+        );
+
+        await tester.tap(find.text('Show Neutral'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        final neutralBar = tester.widget<SnackBar>(find.byType(SnackBar));
+        final neutralText = tester.widget<Text>(find.text('Neutral message'));
+        expect(neutralBar.backgroundColor, theme.colorScheme.inverseSurface);
+        expect(neutralText.style?.color, theme.colorScheme.onInverseSurface);
+        expect(neutralBar.action?.textColor, isNull);
+        expect(
+          contrastRatio(neutralText.style!.color!, neutralBar.backgroundColor!),
+          greaterThanOrEqualTo(4.5),
+        );
+        expect(
+          contrastRatio(theme.colorScheme.inversePrimary, neutralBar.backgroundColor!),
+          greaterThanOrEqualTo(4.5),
+        );
+
+        await tester.tap(find.text('Show Custom'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        final customBar = tester.widget<SnackBar>(find.byType(SnackBar));
+        expect(customBar.action?.textColor, customActionColor);
       });
 
       testWidgets('$mode LiveStatusDot keeps full opacity and pulses via scale', (tester) async {
