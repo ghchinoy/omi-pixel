@@ -16,11 +16,14 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"cloud.google.com/go/storage"
+	"github.com/coder/websocket"
+	"golang.org/x/oauth2"
 	"google.golang.org/api/option"
 	"omi-pixel-service/web"
 )
@@ -2860,6 +2863,341 @@ func BenchmarkHandleUploadAudio_Multipart10MB(b *testing.B) {
 
 	b.Run("SyncGCS", func(b *testing.B) { runBench(b, false) })
 	b.Run("AsyncGCS", func(b *testing.B) { runBench(b, true) })
+}
+
+func TestValidateClientAudioFrame(t *testing.T) {
+	tests := []struct {
+		name         string
+		msgType      websocket.MessageType
+		payload      []byte
+		wantErr      bool
+		wantMimeType string
+		wantPCM      string
+	}{
+		{
+			name:         "valid_pcm_16000",
+			msgType:      websocket.MessageText,
+			payload:      []byte(`{"audio":"U0VOVElORUw=","mimeType":"audio/pcm;rate=16000"}`),
+			wantMimeType: "audio/pcm;rate=16000",
+			wantPCM:      "SENTINEL",
+		},
+		{
+			name:         "valid_pcm_bare",
+			msgType:      websocket.MessageText,
+			payload:      []byte(`{"audio":"U0VOVElORUw=","mimeType":"audio/pcm"}`),
+			wantMimeType: "audio/pcm",
+			wantPCM:      "SENTINEL",
+		},
+		{
+			name:         "valid_default_mime_when_empty",
+			msgType:      websocket.MessageText,
+			payload:      []byte(`{"audio":"U0VOVElORUw="}`),
+			wantMimeType: "audio/pcm;rate=16000",
+			wantPCM:      "SENTINEL",
+		},
+		{
+			name:         "valid_mime_with_space_normalized",
+			msgType:      websocket.MessageText,
+			payload:      []byte(`{"audio":"U0VOVElORUw=","mimeType":"AUDIO/PCM; rate=16000"}`),
+			wantMimeType: "audio/pcm;rate=16000",
+			wantPCM:      "SENTINEL",
+		},
+		{
+			name:    "reject_non_audio_json",
+			msgType: websocket.MessageText,
+			payload: []byte(`{"marker":"non-audio-passthrough-check"}`),
+			wantErr: true,
+		},
+		{
+			name:    "reject_unknown_field",
+			msgType: websocket.MessageText,
+			payload: []byte(`{"audio":"U0VOVElORUw=","mimeType":"audio/pcm;rate=16000","extra":"nope"}`),
+			wantErr: true,
+		},
+		{
+			name:    "reject_trailing_json",
+			msgType: websocket.MessageText,
+			payload: []byte(`{"audio":"U0VOVElORUw="}{"extra":1}`),
+			wantErr: true,
+		},
+		{
+			name:    "reject_non_pcm_mime_image_png",
+			msgType: websocket.MessageText,
+			payload: []byte(`{"audio":"AAAA","mimeType":"image/png"}`),
+			wantErr: true,
+		},
+		{
+			name:    "reject_disallowed_audio_wav",
+			msgType: websocket.MessageText,
+			payload: []byte(`{"audio":"AAAA","mimeType":"audio/wav"}`),
+			wantErr: true,
+		},
+		{
+			name:    "reject_empty_audio",
+			msgType: websocket.MessageText,
+			payload: []byte(`{"audio":"","mimeType":"audio/pcm;rate=16000"}`),
+			wantErr: true,
+		},
+		{
+			name:    "reject_json_null",
+			msgType: websocket.MessageText,
+			payload: []byte(`null`),
+			wantErr: true,
+		},
+		{
+			name:    "reject_invalid_base64",
+			msgType: websocket.MessageText,
+			payload: []byte(`{"audio":"!!!not-base64!!!","mimeType":"audio/pcm;rate=16000"}`),
+			wantErr: true,
+		},
+		{
+			name:    "reject_base64_with_newline",
+			msgType: websocket.MessageText,
+			payload: []byte("{\"audio\":\"AA\\nAA\",\"mimeType\":\"audio/pcm;rate=16000\"}"),
+			wantErr: true,
+		},
+		{
+			name:    "reject_binary_non_utf8_frame",
+			msgType: websocket.MessageBinary,
+			payload: []byte{0xff, 0xfe, 0x00, 0x01},
+			wantErr: true,
+		},
+		{
+			name:    "reject_non_utf8_text_payload",
+			msgType: websocket.MessageText,
+			payload: []byte{0xff, 0xfe},
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, pcm, mimeType, err := validateClientAudioFrame(tc.msgType, tc.payload)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("validateClientAudioFrame(%s) succeeded (mime=%q, pcm=%d bytes), want error", tc.name, mimeType, len(pcm))
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("validateClientAudioFrame(%s) unexpected error: %v", tc.name, err)
+			}
+			if mimeType != tc.wantMimeType {
+				t.Errorf("mimeType = %q, want %q", mimeType, tc.wantMimeType)
+			}
+			if string(pcm) != tc.wantPCM {
+				t.Errorf("decoded PCM = %q, want %q", string(pcm), tc.wantPCM)
+			}
+		})
+	}
+}
+
+func TestLiveProxyHandleWebSocket_ValidatesAudioFramesAndMimeType(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	var (
+		upstreamMu     sync.Mutex
+		upstreamFrames []string
+	)
+	upstreamCh := make(chan string, 16)
+
+	mockUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close(websocket.StatusNormalClosure, "done") }()
+
+		// 1. Read initial setup message from LiveProxy.
+		_, setupData, err := conn.Read(r.Context())
+		if err != nil {
+			return
+		}
+		if !bytes.Contains(setupData, []byte(`"setup"`)) {
+			return
+		}
+		// 2. Acknowledge setupComplete.
+		if err := conn.Write(r.Context(), websocket.MessageText, []byte(`{"setupComplete":{"sessionId":"vertex-mock-sess"}}`)); err != nil {
+			return
+		}
+		// 3. Record all subsequent frames forwarded by LiveProxy.
+		for {
+			_, data, err := conn.Read(r.Context())
+			if err != nil {
+				return
+			}
+			msg := string(data)
+			upstreamMu.Lock()
+			upstreamFrames = append(upstreamFrames, msg)
+			upstreamMu.Unlock()
+			upstreamCh <- msg
+		}
+	}))
+	defer mockUpstream.Close()
+
+	store := NewMemoryStore()
+	audioStore := &NoopAudioStore{}
+	sessionID := "sess_live_validate"
+	if err := store.SaveSession(ctx, &Session{
+		ID:        sessionID,
+		OwnerUID:  "dev-user-uid",
+		Status:    StatusRecording,
+		StartedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("SaveSession failed: %v", err)
+	}
+
+	vertexAuth := &VertexAuth{
+		tokenSource: oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "test-vertex-token"}),
+	}
+	liveProxy := NewLiveProxy(vertexAuth, "test-proj", "us", "gemini-transcribe-live-1")
+	liveProxy.upstreamURL = "ws" + strings.TrimPrefix(mockUpstream.URL, "http")
+	liveProxy.SetPersistence(store, audioStore)
+	liveProxy.orphanGracePeriod = 20 * time.Millisecond
+
+	auth, err := NewAuthenticator(ctx, "test-proj", store, true)
+	if err != nil {
+		t.Fatalf("NewAuthenticator failed: %v", err)
+	}
+	spaTmpl, err := web.ParseTemplates()
+	if err != nil {
+		t.Fatalf("ParseTemplates failed: %v", err)
+	}
+	server := NewServer(store, audioStore, nil, liveProxy, auth, spaTmpl, web.DefaultWebConfig)
+	handlerDone := make(chan struct{})
+	baseHandler := server.Routes()
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/live" {
+			defer close(handlerDone)
+		}
+		baseHandler.ServeHTTP(w, r)
+	}))
+	defer proxySrv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(proxySrv.URL, "http") + "/api/live?session=" + sessionID
+	clientConn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("websocket.Dial(%s) failed: %v", wsURL, err)
+	}
+
+	readClientEvent := func() ClientTranscriptEvent {
+		t.Helper()
+		_, data, err := clientConn.Read(ctx)
+		if err != nil {
+			t.Fatalf("clientConn.Read failed: %v", err)
+		}
+		var ev ClientTranscriptEvent
+		if err := json.Unmarshal(data, &ev); err != nil {
+			t.Fatalf("json.Unmarshal client event %q failed: %v", string(data), err)
+		}
+		return ev
+	}
+
+	// Wait for {"type":"ready"}.
+	readyEv := readClientEvent()
+	if readyEv.Type != "ready" {
+		t.Fatalf("first client event type = %q, want %q (event=%+v)", readyEv.Type, "ready", readyEv)
+	}
+
+	// Send rejected frames: non-audio JSON, disallowed MIME, invalid base64, binary non-UTF8.
+	injectedNonAudio := `{"marker":"non-audio-passthrough-check"}`
+	injectedMime := `{"audio":"AAAA","mimeType":"image/png"}`
+	invalidBase64 := `{"audio":"!!!not-base64!!!","mimeType":"audio/pcm;rate=16000"}`
+
+	for _, bad := range []struct {
+		name    string
+		msgType websocket.MessageType
+		data    []byte
+	}{
+		{name: "non_audio", msgType: websocket.MessageText, data: []byte(injectedNonAudio)},
+		{name: "bad_mime", msgType: websocket.MessageText, data: []byte(injectedMime)},
+		{name: "bad_base64", msgType: websocket.MessageText, data: []byte(invalidBase64)},
+		{name: "binary_non_utf8", msgType: websocket.MessageBinary, data: []byte{0xff, 0xfe, 0x00, 0x01}},
+	} {
+		if err := clientConn.Write(ctx, bad.msgType, bad.data); err != nil {
+			t.Fatalf("clientConn.Write(%s) failed: %v", bad.name, err)
+		}
+		ev := readClientEvent()
+		if ev.Type != "error" || ev.Error == "" {
+			t.Errorf("after %s frame: client event = %+v, want type=error with message", bad.name, ev)
+		}
+	}
+
+	// Send valid PCM frames (explicit MIME and empty/default MIME).
+	validSentinel := `{"audio":"U0VOVElORUw=","mimeType":"audio/pcm;rate=16000"}`
+	validDefaultMime := `{"audio":"U0VOVElORUw="}`
+
+	if err := clientConn.Write(ctx, websocket.MessageText, []byte(validSentinel)); err != nil {
+		t.Fatalf("clientConn.Write(validSentinel) failed: %v", err)
+	}
+	if err := clientConn.Write(ctx, websocket.MessageText, []byte(validDefaultMime)); err != nil {
+		t.Fatalf("clientConn.Write(validDefaultMime) failed: %v", err)
+	}
+
+	// Wait for the two valid frames to reach mock upstream.
+	for i := 0; i < 2; i++ {
+		select {
+		case <-upstreamCh:
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for valid audio frame %d at mock upstream", i+1)
+		}
+	}
+
+	// Close client connection and wait for HandleWebSocket + orphan recovery to finish.
+	_ = clientConn.Close(websocket.StatusNormalClosure, "test done")
+	select {
+	case <-handlerDone:
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for LiveProxy handler to finish")
+	}
+	liveProxy.WaitForFallbackJobs()
+
+	upstreamMu.Lock()
+	gotFrames := append([]string(nil), upstreamFrames...)
+	upstreamMu.Unlock()
+
+	if len(gotFrames) != 2 {
+		t.Fatalf("mock upstream received %d frames, want 2: %v", len(gotFrames), gotFrames)
+	}
+
+	for i, raw := range gotFrames {
+		if strings.Contains(raw, "non-audio-passthrough-check") || strings.Contains(raw, "image/png") || strings.Contains(raw, "!!!not-base64!!!") {
+			t.Errorf("upstream frame[%d] leaked rejected payload: %s", i, raw)
+		}
+		var parsed struct {
+			RealtimeInput struct {
+				MediaChunks []struct {
+					MimeType string `json:"mimeType"`
+					Data     string `json:"data"`
+				} `json:"mediaChunks"`
+			} `json:"realtimeInput"`
+		}
+		if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+			t.Fatalf("unmarshal upstream frame[%d]: %v", i, err)
+		}
+		if len(parsed.RealtimeInput.MediaChunks) != 1 {
+			t.Fatalf("upstream frame[%d] mediaChunks len = %d, want 1", i, len(parsed.RealtimeInput.MediaChunks))
+		}
+		chunk := parsed.RealtimeInput.MediaChunks[0]
+		if chunk.Data != "U0VOVElORUw=" {
+			t.Errorf("upstream frame[%d] data = %q, want %q", i, chunk.Data, "U0VOVElORUw=")
+		}
+		if chunk.MimeType != "audio/pcm;rate=16000" {
+			t.Errorf("upstream frame[%d] mimeType = %q, want %q", i, chunk.MimeType, "audio/pcm;rate=16000")
+		}
+	}
+
+	// Verify fallback PCM recovery captured only the two valid decoded sentinel frames ("SENTINEL" x2 = 16 bytes).
+	reader, wavSize, err := audioStore.DownloadWAV(ctx, sessionID)
+	if err != nil {
+		t.Fatalf("audioStore.DownloadWAV(%s) failed: %v", sessionID, err)
+	}
+	_ = reader.Close()
+	wantWAVSize := int64(44 + len("SENTINEL")*2)
+	if wavSize != wantWAVSize {
+		t.Errorf("recovered fallback WAV size = %d, want %d (rejected frames must not leak into fallback PCM)", wavSize, wantWAVSize)
+	}
 }
 
 func buildEmptySegmentsPayload(n int) []byte {
