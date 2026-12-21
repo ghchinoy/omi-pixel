@@ -13,6 +13,7 @@ type WebConfig struct {
 	AuthDomain        string
 	StorageBucket     string
 	AuthDisabled      bool
+	CSPNonce          string
 }
 
 var DefaultWebConfig = WebConfig{}
@@ -26,8 +27,8 @@ const spaTemplate = `<!doctype html>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🎙️</text></svg>" />
 
   <!-- Lustrous Design System (@ghchinoy/lustrous-lit@0.3.1) -->
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@ghchinoy/lustrous-lit@0.3.1/fonts/lustrous-fonts.css" />
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@ghchinoy/lustrous-lit@0.3.1/dist/lustrous-theme.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@ghchinoy/lustrous-lit@0.3.1/fonts/lustrous-fonts.css" integrity="sha384-f3RN3zbRgDKIEU4Gp10/RdpbX37uamh0Wx/3jZ18sdoRahDmkz2BKq2z2RNVr9/L" crossorigin="anonymous" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@ghchinoy/lustrous-lit@0.3.1/dist/lustrous-theme.css" integrity="sha384-PQP8FI9Pa8AnMC9v1iptJ1etpgmKBizavh1fC2yGmFP07rLAHG2GjBKg8XCc/5PH" crossorigin="anonymous" />
 
   <style>
     * { box-sizing: border-box; }
@@ -282,8 +283,8 @@ const spaTemplate = `<!doctype html>
   </style>
 
   <!-- Firebase App & Auth SDKs (Compat) -->
-  <script src="https://www.gstatic.com/firebasejs/13.4.0/firebase-app-compat.js"></script>
-  <script src="https://www.gstatic.com/firebasejs/13.4.0/firebase-auth-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/13.4.0/firebase-app-compat.js" integrity="sha384-vUeQRrZnYEGSJG28QTRheyEPzsOvJZ7eZtcwAXRYwqdXxbds3zzelpA5IkfJst4T" crossorigin="anonymous"></script>
+  <script src="https://www.gstatic.com/firebasejs/13.4.0/firebase-auth-compat.js" integrity="sha384-8vGoPNF0eSBQDVwYPTtpMBKGLPlwt3i4Fcm0S2n/yBS9Hm/K73f8BEbq5QVm8LGu" crossorigin="anonymous"></script>
 </head>
 <body>
   <div class="page-shell">
@@ -322,12 +323,12 @@ const spaTemplate = `<!doctype html>
   </dialog>
   <lustrous-live-region id="app-live-region" region-role="status"></lustrous-live-region>
 
-  <script type="module">
+  <script type="module"{{if .CSPNonce}} nonce="{{.CSPNonce}}"{{end}}>
     import {
       readLustrousThemePreference,
       setLustrousTheme,
       showSnack,
-    } from "https://esm.sh/@ghchinoy/lustrous-lit@0.3.1";
+    } from "/static/lustrous-lit-0.3.1.bundle.js";
 
     const APP_TITLE = "Omi-Pixel Review";
     let liveRegionCounter = 0;

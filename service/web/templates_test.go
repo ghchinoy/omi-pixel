@@ -9,7 +9,7 @@ import (
 )
 
 var (
-	moduleScriptRe = regexp.MustCompile(`(?s)<script type="module">(.*?)</script>`)
+	moduleScriptRe = regexp.MustCompile(`(?s)<script type="module"(?:\s+nonce="[^"]*")?>(.*?)</script>`)
 	esmImportRe    = regexp.MustCompile(`(?s)import\s*\{.*?\}\s*from\s*"[^"]+";`)
 )
 
@@ -496,7 +496,7 @@ func TestLustrousUpgradeAndHeadingSemantics(t *testing.T) {
 	for _, want := range []string{
 		`https://cdn.jsdelivr.net/npm/@ghchinoy/lustrous-lit@0.3.1/fonts/lustrous-fonts.css`,
 		`https://cdn.jsdelivr.net/npm/@ghchinoy/lustrous-lit@0.3.1/dist/lustrous-theme.css`,
-		`from "https://esm.sh/@ghchinoy/lustrous-lit@0.3.1"`,
+		`from "/static/lustrous-lit-0.3.1.bundle.js"`,
 		`<h1 class="brand-heading">`,
 	} {
 		if !strings.Contains(html, want) {

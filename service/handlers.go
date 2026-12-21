@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -32,6 +34,8 @@ var (
 	validSessionIDRe = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
 	// Firebase UIDs are 1-128 characters of ASCII alphanumerics, hyphens, or underscores.
 	validShareUIDRe = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
+	// Strict DNS hostname pattern for safely interpolating Firebase AuthDomain into CSP.
+	validAuthDomainRe = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)+$`)
 )
 
 // normalizeShareRecipient validates and normalizes a shared_with entry.
@@ -114,9 +118,10 @@ func (s *Server) protectedRoutes() http.Handler {
 func (s *Server) Routes() http.Handler {
 	mux := http.NewServeMux()
 
-	// 1. Public Endpoints (SPA Shell, Client Config & Liveness)
+	// 1. Public Endpoints (SPA Shell, Embedded Static Assets, Client Config & Liveness)
 	mux.HandleFunc("GET /{$}", s.handleWebSPA)
 	mux.HandleFunc("GET /sessions/{id}", s.handleWebSPA)
+	mux.Handle("GET /static/", http.StripPrefix("/static/", web.StaticHandler()))
 	mux.HandleFunc("GET /api/health", s.handleHealth)
 	mux.HandleFunc("GET /api/client-config", s.handleClientConfig)
 
@@ -139,7 +144,7 @@ func (s *Server) Routes() http.Handler {
 	mux.Handle("/api/sessions/", protectedAPI)
 	mux.Handle("/api/live", protectedAPI)
 
-	return withCORS(mux)
+	return withSecurityHeaders(withCORS(mux))
 }
 
 func (s *Server) handleLiveWS(w http.ResponseWriter, r *http.Request) {
@@ -148,6 +153,15 @@ func (s *Server) handleLiveWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.liveProxy.HandleWebSocket(w, r)
+}
+
+func withSecurityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		next.ServeHTTP(w, r)
+	})
 }
 
 func withCORS(next http.Handler) http.Handler {
@@ -1354,9 +1368,63 @@ func (s *Server) handleResolveDuplicate(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
+func generateCSPNonce() (string, error) {
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", err
+	}
+	// Use RawURLEncoding ([A-Za-z0-9_-]): valid CSP3 base64-value that avoids
+	// '+' being HTML-escaped to '&#43;' by html/template in attribute context.
+	return base64.RawURLEncoding.EncodeToString(buf[:]), nil
+}
+
+func buildSPACSP(nonce, authDomain string) string {
+	scriptSrc := "'self' https://www.gstatic.com https://apis.google.com"
+	if nonce != "" {
+		scriptSrc = fmt.Sprintf("'self' 'nonce-%s' https://www.gstatic.com https://apis.google.com", nonce)
+	}
+
+	connectSrc := "'self' https://*.googleapis.com https://*.firebaseio.com"
+	frameSrc := "'self' https://*.firebaseapp.com https://*.web.app https://accounts.google.com"
+
+	trimmedDomain := strings.TrimSpace(authDomain)
+	if validAuthDomainRe.MatchString(trimmedDomain) {
+		origin := "https://" + trimmedDomain
+		connectSrc += " " + origin
+		frameSrc += " " + origin
+	}
+
+	directives := []string{
+		"default-src 'self'",
+		"base-uri 'self'",
+		"object-src 'none'",
+		"frame-ancestors 'none'",
+		"form-action 'self'",
+		"script-src " + scriptSrc,
+		"style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net",
+		"font-src 'self' https://cdn.jsdelivr.net data:",
+		"img-src 'self' data: blob:",
+		"media-src 'self' blob:",
+		"connect-src " + connectSrc,
+		"frame-src " + frameSrc,
+	}
+	return strings.Join(directives, "; ")
+}
+
 func (s *Server) handleWebSPA(w http.ResponseWriter, _ *http.Request) {
+	nonce, err := generateCSPNonce()
+	if err != nil {
+		log.Printf("Failed to generate CSP nonce: %v", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if err := s.spaTmpl.Execute(w, s.webConfig); err != nil {
+	w.Header().Set("Content-Security-Policy", buildSPACSP(nonce, s.webConfig.AuthDomain))
+
+	cfg := s.webConfig
+	cfg.CSPNonce = nonce
+	if err := s.spaTmpl.Execute(w, cfg); err != nil {
 		log.Printf("Template render error: %v", err)
 	}
 }
