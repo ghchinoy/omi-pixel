@@ -5,6 +5,48 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENV_FILE="${SCRIPT_DIR}/.env"
 
+CLEAR_AUDIO_LIFECYCLE=false
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --clear-audio-lifecycle)
+      CLEAR_AUDIO_LIFECYCLE=true
+      shift
+      ;;
+    -h|--help)
+      cat <<'USAGE'
+Usage: ./infra/setup.sh [OPTIONS]
+
+Provision GCP APIs, Service Account, Firestore DB, GCS audio bucket,
+Artifact Registry repository, and Firebase Web App config from infra/.env.
+
+Options:
+  --clear-audio-lifecycle  When AUDIO_RETENTION_DAYS=0, explicitly clear
+                           existing lifecycle rules on the GCS audio bucket.
+                           Without this flag, AUDIO_RETENTION_DAYS=0 leaves
+                           existing bucket lifecycle rules untouched.
+  -h, --help               Show this help message and exit.
+USAGE
+      exit 0
+      ;;
+    *)
+      echo "Error: unknown option '$1' (run with --help for usage)" >&2
+      exit 1
+      ;;
+  esac
+done
+
+GCS_LIFECYCLE_FILE=""
+AR_POLICY_FILE=""
+cleanup_temp_files() {
+  if [[ -n "${GCS_LIFECYCLE_FILE:-}" ]]; then
+    rm -f "${GCS_LIFECYCLE_FILE}"
+  fi
+  if [[ -n "${AR_POLICY_FILE:-}" ]]; then
+    rm -f "${AR_POLICY_FILE}"
+  fi
+}
+trap cleanup_temp_files EXIT
+
 if [[ -f "${ENV_FILE}" ]]; then
   # shellcheck disable=SC1090
   source "${ENV_FILE}"
@@ -30,6 +72,23 @@ fi
 
 SA_NAME="${SERVICE_ACCOUNT_NAME:-sa-omi-pixel}"
 SA_EMAIL="${SA_NAME}@${GOOGLE_CLOUD_PROJECT}.iam.gserviceaccount.com"
+RETENTION_DAYS="${AUDIO_RETENTION_DAYS:-0}"
+KEEP_COUNT="${IMAGE_KEEP_COUNT:-3}"
+
+if ! [[ "${RETENTION_DAYS}" =~ ^[0-9]+$ ]]; then
+  echo "Error: AUDIO_RETENTION_DAYS must be a non-negative integer (got '${RETENTION_DAYS}')"
+  exit 1
+fi
+
+if [[ "${CLEAR_AUDIO_LIFECYCLE}" == "true" && "${RETENTION_DAYS}" -gt 0 ]]; then
+  echo "Error: --clear-audio-lifecycle cannot be combined with AUDIO_RETENTION_DAYS=${RETENTION_DAYS} (set AUDIO_RETENTION_DAYS=0 to clear lifecycle rules)" >&2
+  exit 1
+fi
+
+if ! [[ "${KEEP_COUNT}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "Error: IMAGE_KEEP_COUNT must be a positive integer (got '${KEEP_COUNT}')"
+  exit 1
+fi
 
 echo "==> Configuring gcloud project: ${GOOGLE_CLOUD_PROJECT}"
 gcloud config set project "${GOOGLE_CLOUD_PROJECT}"
@@ -89,7 +148,16 @@ gcloud firestore indexes composite create \
   --collection-group=omi_sessions \
   --field-config=field-path=owner_uid,order=ascending \
   --field-config=field-path=created_at,order=descending \
-  --quiet 2>/dev/null || echo "==> Firestore composite index on 'omi_sessions' already exists or is building."
+  --quiet 2>/dev/null || echo "==> Firestore composite index on 'omi_sessions' (owner_uid, created_at) already exists or is building."
+
+echo "==> Ensuring Firestore composite index on 'omi_sessions' (shared_with CONTAINS, created_at DESC)..."
+gcloud firestore indexes composite create \
+  --database="${DATABASE}" \
+  --project="${GOOGLE_CLOUD_PROJECT}" \
+  --collection-group=omi_sessions \
+  --field-config=field-path=shared_with,array-config=contains \
+  --field-config=field-path=created_at,order=descending \
+  --quiet 2>/dev/null || echo "==> Firestore composite index on 'omi_sessions' (shared_with, created_at) already exists or is building."
 
 echo "==> Checking Google Cloud Storage bucket '${BUCKET}'..."
 if ! gcloud storage buckets describe "gs://${BUCKET}" --project="${GOOGLE_CLOUD_PROJECT}" >/dev/null 2>&1; then
@@ -102,6 +170,41 @@ else
   echo "==> Cloud Storage bucket 'gs://${BUCKET}' already exists."
 fi
 
+if [[ "${RETENTION_DAYS}" -gt 0 ]]; then
+  echo "==> Applying GCS lifecycle rule on 'gs://${BUCKET}' (delete sessions/*.wav after ${RETENTION_DAYS} days; Firestore transcripts remain intact)..."
+  GCS_LIFECYCLE_FILE="$(mktemp)"
+  cat > "${GCS_LIFECYCLE_FILE}" <<EOF
+{
+  "lifecycle": {
+    "rule": [
+      {
+        "action": {
+          "type": "Delete"
+        },
+        "condition": {
+          "age": ${RETENTION_DAYS},
+          "matchesPrefix": ["sessions/"],
+          "matchesSuffix": [".wav"]
+        }
+      }
+    ]
+  }
+}
+EOF
+  gcloud storage buckets update "gs://${BUCKET}" \
+    --project="${GOOGLE_CLOUD_PROJECT}" \
+    --lifecycle-file="${GCS_LIFECYCLE_FILE}"
+  rm -f "${GCS_LIFECYCLE_FILE}"
+  GCS_LIFECYCLE_FILE=""
+elif [[ "${CLEAR_AUDIO_LIFECYCLE}" == "true" ]]; then
+  echo "==> AUDIO_RETENTION_DAYS=0 with --clear-audio-lifecycle: clearing GCS lifecycle rules on 'gs://${BUCKET}'..."
+  gcloud storage buckets update "gs://${BUCKET}" \
+    --project="${GOOGLE_CLOUD_PROJECT}" \
+    --clear-lifecycle
+else
+  echo "==> AUDIO_RETENTION_DAYS=0: leaving existing GCS lifecycle rules on 'gs://${BUCKET}' untouched (set AUDIO_RETENTION_DAYS>0 to opt in, or pass --clear-audio-lifecycle to clear)."
+fi
+
 echo "==> Setting up Artifact Registry repository 'omi-pixel' in ${REGION}..."
 if ! gcloud artifacts repositories describe omi-pixel --location="${REGION}" --project="${GOOGLE_CLOUD_PROJECT}" >/dev/null 2>&1; then
   gcloud artifacts repositories create omi-pixel \
@@ -112,6 +215,38 @@ if ! gcloud artifacts repositories describe omi-pixel --location="${REGION}" --p
 else
   echo "==> Artifact repository 'omi-pixel' already exists."
 fi
+
+echo "==> Applying Artifact Registry cleanup policy on 'omi-pixel' (keep latest ${KEEP_COUNT} image version(s))..."
+AR_POLICY_FILE="$(mktemp)"
+cat > "${AR_POLICY_FILE}" <<EOF
+[
+  {
+    "name": "delete-old-versions",
+    "action": {
+      "type": "Delete"
+    },
+    "condition": {
+      "tagState": "any"
+    }
+  },
+  {
+    "name": "keep-recent-versions",
+    "action": {
+      "type": "Keep"
+    },
+    "mostRecentVersions": {
+      "keepCount": ${KEEP_COUNT}
+    }
+  }
+]
+EOF
+gcloud artifacts repositories set-cleanup-policies omi-pixel \
+  --project="${GOOGLE_CLOUD_PROJECT}" \
+  --location="${REGION}" \
+  --policy="${AR_POLICY_FILE}" \
+  --no-dry-run
+rm -f "${AR_POLICY_FILE}"
+AR_POLICY_FILE=""
 
 # Provision Firebase on the project, locate/create a Web App, and sync SDK config to infra/.env
 FIREBASE_API_BASE="${FIREBASE_API_BASE:-https://firebase.googleapis.com/v1beta1}"

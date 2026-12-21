@@ -8,6 +8,7 @@ import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../firebase_options.dart';
+import 'backend_url_validator.dart';
 
 /// Callback invoked when the active auth session or backend changes and
 /// cached user sessions must be invalidated.
@@ -440,27 +441,26 @@ class AuthService {
     Future<void> Function(FirebaseOptions options)? initializeFirebase,
     Future<void> Function()? signOutFn,
   }) async {
-    final base = normalizeBaseUrl(cloudRunUrl);
-    if (base.isEmpty) {
+    final validation = BackendUrlValidator.validate(cloudRunUrl);
+    if (!validation.isValid || validation.normalizedUrl == null) {
       return BackendBootstrapResult(
         reachable: false,
         authMode: _authMode,
-        errorMessage: 'Please enter a backend URL.',
+        errorMessage: validation.errorMessage ?? 'Enter a valid https:// backend URL.',
       );
     }
 
     final Uri healthUri;
     final Uri configUri;
     try {
-      healthUri = Uri.parse('$base/api/health');
-      configUri = Uri.parse('$base/api/client-config');
-      if (!healthUri.hasScheme || (healthUri.scheme != 'http' && healthUri.scheme != 'https') || healthUri.host.isEmpty) {
-        return BackendBootstrapResult(
-          reachable: false,
-          authMode: _authMode,
-          errorMessage: 'Enter a valid http:// or https:// URL.',
-        );
-      }
+      healthUri = BackendUrlValidator.buildEndpointUri(
+        validation.normalizedUrl!,
+        '/api/health',
+      );
+      configUri = BackendUrlValidator.buildEndpointUri(
+        validation.normalizedUrl!,
+        '/api/client-config',
+      );
     } catch (e) {
       return BackendBootstrapResult(
         reachable: false,
@@ -550,11 +550,19 @@ class AuthService {
     Future<void> Function(FirebaseOptions options)? initializeFirebase,
     Future<void> Function()? signOutFn,
   }) async {
-    final base = normalizeBaseUrl(cloudRunUrl);
-    if (base.isEmpty) return false;
+    final validation = BackendUrlValidator.validate(cloudRunUrl);
+    if (!validation.isValid || validation.normalizedUrl == null) {
+      debugPrint(
+        '[AuthService] Rejected backend URL for client-config bootstrap: ${validation.errorMessage}',
+      );
+      return false;
+    }
 
     try {
-      final uri = Uri.parse('$base/api/client-config');
+      final uri = BackendUrlValidator.buildEndpointUri(
+        validation.normalizedUrl!,
+        '/api/client-config',
+      );
       final resp = await (httpGet ?? (u) => http.get(u).timeout(const Duration(seconds: 6)))(uri);
       if (resp.statusCode != 200) {
         final err = 'GET /api/client-config failed: HTTP ${resp.statusCode}';

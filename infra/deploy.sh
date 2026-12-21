@@ -41,13 +41,22 @@ if [[ -z "${PROJECT_ID}" || "${PROJECT_ID}" == "your-gcp-project-id" ]]; then
   exit 1
 fi
 
-echo "==> Deploying ${SERVICE} to Cloud Run in ${REGION} (Project: ${PROJECT_ID}, SA: ${SA_EMAIL}, GCS: gs://${BUCKET}, Vertex: ${LOCATION}, Summary: ${SUMMARY_MODEL})..."
+IMAGE_REPO="${REGION}-docker.pkg.dev/${PROJECT_ID}/omi-pixel/${SERVICE}"
+IMAGE_TAG="${IMAGE_TAG:-$(date -u +%Y%m%d-%H%M%S)}"
+IMAGE_URI="${IMAGE_REPO}:${IMAGE_TAG}"
+
+echo "==> Building container image ${IMAGE_URI} from ${SERVICE_DIR}/Dockerfile via Cloud Build..."
+gcloud builds submit "${SERVICE_DIR}" \
+  --project="${PROJECT_ID}" \
+  --tag="${IMAGE_URI}"
+
+echo "==> Deploying ${SERVICE} to Cloud Run in ${REGION} (Project: ${PROJECT_ID}, Image: ${IMAGE_URI}, SA: ${SA_EMAIL}, GCS: gs://${BUCKET}, Vertex: ${LOCATION}, Summary: ${SUMMARY_MODEL})..."
 
 gcloud run deploy "${SERVICE}" \
   --project="${PROJECT_ID}" \
   --region="${REGION}" \
   --service-account="${SA_EMAIL}" \
-  --source="${SERVICE_DIR}" \
+  --image="${IMAGE_URI}" \
   --set-env-vars="GOOGLE_CLOUD_PROJECT=${PROJECT_ID},FIRESTORE_DATABASE=${DATABASE},GOOGLE_CLOUD_LOCATION=${LOCATION},TRANSCRIBE_LOCATION=${TRANSCRIBE_LOCATION},GCS_BUCKET=${BUCKET},AUTH_DISABLED=${AUTH_DISABLED},FIREBASE_API_KEY=${FIREBASE_API_KEY},FIREBASE_APP_ID=${FIREBASE_APP_ID},FIREBASE_MESSAGING_SENDER_ID=${FIREBASE_MESSAGING_SENDER_ID},GEMINI_MODEL=${GEMINI_MODEL},GEMINI_LIVE_MODEL=${GEMINI_LIVE_MODEL},TITLE_MODEL=${TITLE_MODEL},SUMMARY_MODEL=${SUMMARY_MODEL}" \
   --allow-unauthenticated \
   --min-instances=0 \

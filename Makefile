@@ -33,7 +33,7 @@ DART_DEFINES := --dart-define=FIREBASE_PROJECT_ID=$(GOOGLE_CLOUD_PROJECT) \
 	--dart-define=FIREBASE_APP_ID=$(FIREBASE_ANDROID_APP_ID) \
 	--dart-define=FIREBASE_MESSAGING_SENDER_ID=$(FIREBASE_MESSAGING_SENDER_ID)
 
-.PHONY: help run-local run-local-noauth run-app adb-reverse configure-firebase sync-firebase-env doctor-app authorize deauthorize setup preflight deploy postflight release test analyze build-apk install-apk icons vendor-lustrous clean
+.PHONY: help run-local run-local-noauth run-app adb-reverse configure-firebase sync-firebase-env doctor-app authorize deauthorize setup preflight deploy postflight release teardown test analyze build-apk install-apk icons vendor-lustrous clean
 
 ## help: Display this help message
 help:
@@ -59,6 +59,7 @@ help:
 	@echo "  make deploy            Build and deploy Go service to Google Cloud Run"
 	@echo "  make postflight        Verify Cloud Run health, Firestore, and GCS"
 	@echo "  make release           Execute preflight -> deploy -> postflight pipeline"
+	@echo "  make teardown          Preview or delete Omi-Pixel GCP resources (dry-run by default)"
 	@echo ""
 	@echo "Quality & Testing:"
 	@echo "  make test              Run unit tests for Go backend and Flutter app"
@@ -154,6 +155,10 @@ postflight:
 
 ## release: Full deployment pipeline (preflight -> deploy -> postflight)
 release: preflight deploy postflight
+
+## teardown: Preview or delete Omi-Pixel GCP resources (dry-run by default; pass EXECUTE=true [DELETE_DATA=true])
+teardown:
+	@./infra/teardown.sh $(if $(filter true,$(EXECUTE)),--execute,) $(if $(filter true,$(DELETE_DATA)),--delete-data,) $(if $(CONFIRM_PROJECT),--confirm-project "$(CONFIRM_PROJECT)",) $(TEARDOWN_ARGS)
 
 ## test: Run unit tests across Go backend and Flutter mobile companion
 test:

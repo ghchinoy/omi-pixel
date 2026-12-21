@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"maps"
 	"slices"
 	"strconv"
@@ -28,6 +29,12 @@ const (
 	// maxSegmentsPerSession bounds per-session segment writes to protect Cloud Run memory,
 	// cap Firestore BulkWriter fan-out, and stay within 5-digit (%05d) segment document IDs.
 	maxSegmentsPerSession = 10000
+
+	// Bounded single-field created_at DESC scan limits used only as a zero-downtime
+	// fallback when composite indexes are missing or CREATING (codes.FailedPrecondition).
+	listSessionsFallbackScanMultiplier = 10
+	listSessionsFallbackScanMinDocs    = 500
+	listSessionsFallbackScanMaxDocs    = 2000
 )
 
 var (
@@ -437,19 +444,159 @@ func (f *FirestoreStore) GetSession(ctx context.Context, id string) (*Session, e
 	return &session, nil
 }
 
-func (f *FirestoreStore) ListSessions(ctx context.Context, filter SessionFilter, limit int) ([]*Session, error) {
+// buildSessionShareKeys returns the non-empty, deduplicated lookup keys for the
+// shared_with array-contains-any query: normalized lowercase email and trimmed UID.
+func buildSessionShareKeys(callerUID, callerEmail string) []string {
+	normUID := strings.TrimSpace(callerUID)
+	normEmail := strings.ToLower(strings.TrimSpace(callerEmail))
+	keys := make([]string, 0, 2)
+	if normEmail != "" {
+		keys = append(keys, normEmail)
+	}
+	if normUID != "" && normUID != normEmail {
+		keys = append(keys, normUID)
+	}
+	return keys
+}
+
+func grpcStatusCode(err error) (codes.Code, bool) {
+	var grpcStatus interface{ GRPCStatus() *status.Status }
+	if errors.As(err, &grpcStatus) {
+		return grpcStatus.GRPCStatus().Code(), true
+	}
+	return codes.OK, false
+}
+
+func isCanceledErr(err error) bool {
+	if errors.Is(err, context.Canceled) {
+		return true
+	}
+	code, ok := grpcStatusCode(err)
+	return ok && code == codes.Canceled
+}
+
+func isFailedPreconditionErr(err error) bool {
+	code, ok := grpcStatusCode(err)
+	return ok && code == codes.FailedPrecondition
+}
+
+func fallbackScanLimit(limit int) int {
+	scanLimit := limit * listSessionsFallbackScanMultiplier
+	if scanLimit < listSessionsFallbackScanMinDocs {
+		scanLimit = listSessionsFallbackScanMinDocs
+	}
+	if scanLimit > listSessionsFallbackScanMaxDocs {
+		scanLimit = listSessionsFallbackScanMaxDocs
+	}
+	if scanLimit < limit {
+		scanLimit = limit
+	}
+	return scanLimit
+}
+
+type sessionBranchFetcher func(ctx context.Context) ([]*Session, error)
+
+// listSessionsParallel executes bounded session branch queries concurrently,
+// canceling sibling queries on the first error, then merges, deduplicates by
+// Session.ID, enforces canReadSession as defense-in-depth, populates derived
+// flags, sorts by CreatedAt descending (with ID tie-breaking), and truncates to limit.
+func listSessionsParallel(
+	ctx context.Context,
+	filter SessionFilter,
+	limit int,
+	branches []sessionBranchFetcher,
+) ([]*Session, error) {
 	if strings.TrimSpace(filter.CallerUID) == "" {
 		return []*Session{}, nil
 	}
 	if limit <= 0 {
 		limit = 50
 	}
-	// Query by created_at DESC (automatic single-field index — no composite index required,
-	// avoiding FAILED_PRECONDITION on rollout) and filter in-process so owned sessions,
-	// shared sessions, and legacy unmigrated sessions (for admins) are all returned seamlessly.
-	iter := f.client.Collection("omi_sessions").
-		OrderBy("created_at", firestore.Desc).
-		Documents(ctx)
+	if len(branches) == 0 {
+		return []*Session{}, nil
+	}
+
+	childCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	results := make([][]*Session, len(branches))
+	errs := make([]error, len(branches))
+
+	var wg sync.WaitGroup
+	wg.Add(len(branches))
+	for i, fetch := range branches {
+		go func(idx int, fn sessionBranchFetcher) {
+			defer wg.Done()
+			if fn == nil {
+				return
+			}
+			sessions, err := fn(childCtx)
+			if err != nil {
+				errs[idx] = err
+				cancel()
+				return
+			}
+			results[idx] = sessions
+		}(i, fetch)
+	}
+	wg.Wait()
+
+	var firstErr error
+	for _, err := range errs {
+		if err == nil {
+			continue
+		}
+		if !isCanceledErr(err) {
+			return nil, err
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	if firstErr != nil {
+		return nil, firstErr
+	}
+
+	seen := make(map[string]struct{}, limit)
+	merged := make([]*Session, 0, limit)
+	for _, branchSessions := range results {
+		for _, s := range branchSessions {
+			if s == nil {
+				continue
+			}
+			if !canReadSession(s, filter.CallerUID, filter.CallerEmail, filter.IsAdmin) {
+				continue
+			}
+			if s.ID != "" {
+				if _, dup := seen[s.ID]; dup {
+					continue
+				}
+				seen[s.ID] = struct{}{}
+			}
+			s.HasAudio = s.AudioURL != ""
+			s.HasSmartTranscript = strings.TrimSpace(s.SmartTranscript) != ""
+			merged = append(merged, s)
+		}
+	}
+
+	slices.SortFunc(merged, func(a, b *Session) int {
+		if a.CreatedAt.After(b.CreatedAt) {
+			return -1
+		}
+		if a.CreatedAt.Before(b.CreatedAt) {
+			return 1
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+
+	if len(merged) > limit {
+		merged = merged[:limit]
+	}
+	return merged, nil
+}
+
+func (f *FirestoreStore) fetchSessionQuery(ctx context.Context, q firestore.Query) ([]*Session, error) {
+	iter := q.Documents(ctx)
 	defer iter.Stop()
 
 	var sessions []*Session
@@ -465,6 +612,42 @@ func (f *FirestoreStore) ListSessions(ctx context.Context, filter SessionFilter,
 		if err := doc.DataTo(&s); err != nil {
 			continue
 		}
+		if s.ID == "" && doc.Ref != nil {
+			s.ID = doc.Ref.ID
+		}
+		sessions = append(sessions, &s)
+	}
+	return sessions, nil
+}
+
+// listSessionsFallbackScan performs a bounded single-field created_at DESC scan
+// (using Firestore's automatic single-field index) and filters in-process with
+// canReadSession. Used only as a zero-downtime fallback when composite indexes
+// are missing or CREATING (codes.FailedPrecondition).
+func (f *FirestoreStore) listSessionsFallbackScan(ctx context.Context, filter SessionFilter, limit int) ([]*Session, error) {
+	scanLimit := fallbackScanLimit(limit)
+	iter := f.client.Collection("omi_sessions").
+		OrderBy("created_at", firestore.Desc).
+		Limit(scanLimit).
+		Documents(ctx)
+	defer iter.Stop()
+
+	sessions := make([]*Session, 0, limit)
+	for {
+		doc, err := iter.Next()
+		if err == iterator.Done {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("error iterating sessions (fallback scan): %w", err)
+		}
+		var s Session
+		if err := doc.DataTo(&s); err != nil {
+			continue
+		}
+		if s.ID == "" && doc.Ref != nil {
+			s.ID = doc.Ref.ID
+		}
 		if !canReadSession(&s, filter.CallerUID, filter.CallerEmail, filter.IsAdmin) {
 			continue
 		}
@@ -476,6 +659,55 @@ func (f *FirestoreStore) ListSessions(ctx context.Context, filter SessionFilter,
 		}
 	}
 	return sessions, nil
+}
+
+func (f *FirestoreStore) ListSessions(ctx context.Context, filter SessionFilter, limit int) ([]*Session, error) {
+	normUID := strings.TrimSpace(filter.CallerUID)
+	if normUID == "" {
+		return []*Session{}, nil
+	}
+	if limit <= 0 {
+		limit = 50
+	}
+
+	col := f.client.Collection("omi_sessions")
+	branches := make([]sessionBranchFetcher, 0, 3)
+
+	// Owned sessions: uses (owner_uid ASC, created_at DESC) composite index.
+	ownedQuery := col.Where("owner_uid", "==", normUID).
+		OrderBy("created_at", firestore.Desc).
+		Limit(limit)
+	branches = append(branches, func(ctx context.Context) ([]*Session, error) {
+		return f.fetchSessionQuery(ctx, ownedQuery)
+	})
+
+	// Shared sessions: uses (shared_with CONTAINS, created_at DESC) composite index.
+	if shareKeys := buildSessionShareKeys(normUID, filter.CallerEmail); len(shareKeys) > 0 {
+		sharedQuery := col.Where("shared_with", "array-contains-any", shareKeys).
+			OrderBy("created_at", firestore.Desc).
+			Limit(limit)
+		branches = append(branches, func(ctx context.Context) ([]*Session, error) {
+			return f.fetchSessionQuery(ctx, sharedQuery)
+		})
+	}
+
+	// Admin legacy sessions with explicit empty owner_uid: uses (owner_uid ASC, created_at DESC).
+	// Legacy documents that omit owner_uid entirely must be backfilled with infra/backfill-owner.sh.
+	if filter.IsAdmin {
+		legacyQuery := col.Where("owner_uid", "==", "").
+			OrderBy("created_at", firestore.Desc).
+			Limit(limit)
+		branches = append(branches, func(ctx context.Context) ([]*Session, error) {
+			return f.fetchSessionQuery(ctx, legacyQuery)
+		})
+	}
+
+	sessions, err := listSessionsParallel(ctx, filter, limit, branches)
+	if err != nil && isFailedPreconditionErr(err) {
+		log.Printf("[FirestoreStore] WARNING: ListSessions indexed query failed with FailedPrecondition (composite index missing or CREATING — run 'make setup' and verify 'make preflight'); falling back to bounded created_at DESC scan (limit=%d): %v", fallbackScanLimit(limit), err)
+		return f.listSessionsFallbackScan(ctx, filter, limit)
+	}
+	return sessions, err
 }
 
 func (f *FirestoreStore) SaveSegments(ctx context.Context, sessionID string, segs []Segment) error {
@@ -583,33 +815,42 @@ func (f *FirestoreStore) GetSessionDetail(ctx context.Context, id string) (*Sess
 
 func (f *FirestoreStore) DeleteSession(ctx context.Context, id string) error {
 	docRef := f.client.Collection("omi_sessions").Doc(id)
-	// Delete segments subcollection first via BulkWriter
+	// Delete segments subcollection first and verify all segment deletes succeed
+	// before deleting the parent session document. If a segment delete fails,
+	// leaving the parent document intact allows retrying DELETE /api/sessions/{id}
+	// instead of returning 404 and leaving orphaned segment documents permanently.
 	iter := docRef.Collection("segments").DocumentRefs(ctx)
-	bw := f.client.BulkWriter(ctx)
-	var jobs []*firestore.BulkWriterJob
+	var bw *firestore.BulkWriter
+	var segJobs []*firestore.BulkWriterJob
 	for {
 		segRef, err := iter.Next()
 		if err == iterator.Done {
 			break
 		}
 		if err != nil {
-			bw.End()
+			if bw != nil {
+				bw.End()
+			}
 			return fmt.Errorf("error listing segments for delete: %w", err)
+		}
+		if bw == nil {
+			bw = f.client.BulkWriter(ctx)
 		}
 		job, err := bw.Delete(segRef)
 		if err != nil {
 			bw.End()
 			return fmt.Errorf("failed to enqueue segment delete: %w", err)
 		}
-		jobs = append(jobs, job)
+		segJobs = append(segJobs, job)
 	}
-	bw.End()
-	for _, job := range jobs {
-		if _, err := job.Results(); err != nil {
-			return fmt.Errorf("failed to delete segment doc: %w", err)
+	if bw != nil {
+		bw.End()
+		for _, job := range segJobs {
+			if _, err := job.Results(); err != nil {
+				return fmt.Errorf("failed to delete segment doc: %w", err)
+			}
 		}
 	}
-
 	if _, err := docRef.Delete(ctx); err != nil {
 		return fmt.Errorf("failed to delete session %s: %w", id, err)
 	}
