@@ -393,6 +393,62 @@ void main() {
       final prefs = await SharedPreferences.getInstance();
       expect(prefs.getString('cloud_run_url'), isNull);
       expect(find.textContaining('Remote backend URLs must use https://'), findsWidgets);
+
+      final snackBar = tester.widget<SnackBar>(find.byType(SnackBar));
+      expect(snackBar.backgroundColor, LustrousColors.light.danger);
+      final snackText = snackBar.content as Text;
+      expect(snackText.style?.color, LustrousTheme.light().colorScheme.onError);
+    });
+
+    testWidgets('SettingsScreen danger SnackBar uses explicit onError foreground in dark theme', (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: LustrousTheme.dark(),
+          home: const SettingsScreen(),
+        ),
+      );
+      await tester.pump();
+
+      await tester.enterText(find.byType(TextField), 'http://backend.example.invalid');
+      await tester.tap(find.byIcon(Icons.check));
+      await tester.pumpAndSettle();
+
+      final snackBar = tester.widget<SnackBar>(find.byType(SnackBar));
+      expect(snackBar.backgroundColor, LustrousColors.dark.danger);
+      final snackText = snackBar.content as Text;
+      expect(snackText.style?.color, LustrousTheme.dark().colorScheme.onError);
+    });
+
+    testWidgets('SetupWizardScreen gates localhost helperText on debug mode', (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: LustrousTheme.light(),
+          home: const SetupWizardScreen(isDebugMode: true),
+        ),
+      );
+      await tester.pump();
+
+      expect(
+        find.text('Use http://localhost:8080 for local make run-local-noauth'),
+        findsOneWidget,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: LustrousTheme.light(),
+          home: const SetupWizardScreen(isDebugMode: false),
+        ),
+      );
+      await tester.pump();
+
+      expect(
+        find.text('Use http://localhost:8080 for local make run-local-noauth'),
+        findsNothing,
+      );
+      expect(
+        find.text('Use an https:// URL for your Cloud Run backend'),
+        findsOneWidget,
+      );
     });
 
     testWidgets('SessionDetailScreen._initAudio refuses to send Bearer token to non-loopback http:// URL', (tester) async {

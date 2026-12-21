@@ -1,5 +1,6 @@
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:material_ui/material_ui.dart';
@@ -27,6 +28,8 @@ class SetupWizardScreen extends StatefulWidget {
   final Future<void> Function()? signOut;
   final String? Function()? currentUserEmail;
   final VoidCallback? onCompleted;
+  @visibleForTesting
+  final bool isDebugMode;
 
   const SetupWizardScreen({
     super.key,
@@ -37,6 +40,7 @@ class SetupWizardScreen extends StatefulWidget {
     this.signOut,
     this.currentUserEmail,
     this.onCompleted,
+    this.isDebugMode = kDebugMode,
   });
 
   @override
@@ -409,13 +413,15 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
           onSubmitted: (_) {
             if (!_connecting) _handleConnectBackend();
           },
-          decoration: const InputDecoration(
+          decoration: InputDecoration(
             labelText: 'Backend Service URL',
             hintText: 'https://omi-pixel-service-xyz.a.run.app',
-            helperText: 'Use http://localhost:8080 for local make run-local-noauth',
+            helperText: widget.isDebugMode
+                ? 'Use http://localhost:8080 for local make run-local-noauth'
+                : 'Use an https:// URL for your Cloud Run backend',
             helperMaxLines: 2,
-            border: OutlineInputBorder(),
-            prefixIcon: Icon(Icons.cloud),
+            border: const OutlineInputBorder(),
+            prefixIcon: const Icon(Icons.cloud),
           ),
         ),
         if (_step1Error != null) ...[

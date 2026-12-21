@@ -228,10 +228,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
           _connectionStatusMessage = errMsg;
           _connectionSuccess = false;
         });
+        final theme = Theme.of(context);
         final lustrous = LustrousColors.of(context);
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text(errMsg),
+            content: Text(
+              errMsg,
+              style: TextStyle(color: theme.colorScheme.onError),
+            ),
             backgroundColor: lustrous.danger,
           ),
         );
