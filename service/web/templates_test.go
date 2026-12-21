@@ -812,8 +812,10 @@ function createDomSpaContext(options = {}) {
   vm.runInContext(` + "`" + strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(inlineScript, `\`, `\\`), "`", "\\`"), "${", `\${`) + "`" + ` + ` + "`" + `
     let __renderDuplicatesBannerCalls = 0;
     let __updateSessionCardsCalls = 0;
+    let __buildSessionListSnapshotCalls = 0;
     const __origRenderDuplicatesBanner = renderDuplicatesBanner;
     const __origUpdateSessionCards = updateSessionCards;
+    const __origBuildSessionListSnapshot = buildSessionListSnapshot;
     renderDuplicatesBanner = function (...args) {
       __renderDuplicatesBannerCalls += 1;
       return __origRenderDuplicatesBanner.apply(this, args);
@@ -821,6 +823,10 @@ function createDomSpaContext(options = {}) {
     updateSessionCards = function (...args) {
       __updateSessionCardsCalls += 1;
       return __origUpdateSessionCards.apply(this, args);
+    };
+    buildSessionListSnapshot = function (...args) {
+      __buildSessionListSnapshotCalls += 1;
+      return __origBuildSessionListSnapshot.apply(this, args);
     };
 
     globalThis.__spa = {
@@ -838,10 +844,12 @@ function createDomSpaContext(options = {}) {
       getCounts: () => ({
         renderDuplicatesBanner: __renderDuplicatesBannerCalls,
         updateSessionCards: __updateSessionCardsCalls,
+        buildSessionListSnapshot: __buildSessionListSnapshotCalls,
       }),
       resetCounts() {
         __renderDuplicatesBannerCalls = 0;
         __updateSessionCardsCalls = 0;
+        __buildSessionListSnapshotCalls = 0;
       },
     };
   ` + "`" + `, sandbox);
@@ -928,6 +936,20 @@ func TestSessionListPollingSnapshotAndFocusPreservation(t *testing.T) {
   assert.equal(ctx.spa.getCounts().updateSessionCards, 0);
   assert.equal(ctx.document.activeElement, card1, "activeElement must remain on the exact same node");
 
+  // 1b. Typing in #session-search does not recompute buildSessionListSnapshot, and subsequent unchanged poll still skips DOM replacement
+  const searchInput = ctx.document.getElementById("session-search");
+  assert.ok(searchInput, "expected #session-search");
+  ctx.spa.resetCounts();
+  searchInput.dispatchEvent("input", { target: { value: "Morning" } });
+  searchInput.dispatchEvent("input", { target: { value: "" } });
+  assert.equal(ctx.spa.getCounts().buildSessionListSnapshot, 0, "search keystrokes must not recompute buildSessionListSnapshot");
+  const cardsWritesAfterSearch = cardsEl.innerHTMLWrites;
+  ctx.spa.resetCounts();
+  await ctx.spa.renderSessionList(true);
+  assert.equal(cardsEl.innerHTMLWrites, cardsWritesAfterSearch, "unchanged silent poll after search must still skip #sessions-cards rewrite");
+  assert.equal(ctx.spa.getCounts().updateSessionCards, 0);
+  const cardsWritesBeforeChangedPoll = cardsEl.innerHTMLWrites;
+
   // 2. Changed silent poll restores focus to matching .session-card with preventScroll
   const updatedSessions = initialSessions.map((s) =>
     s.id === "s2" ? { ...s, status: "completed" } : s
@@ -935,7 +957,7 @@ func TestSessionListPollingSnapshotAndFocusPreservation(t *testing.T) {
   ctx.setApiSessions(updatedSessions);
   await ctx.spa.renderSessionList(true);
 
-  assert.equal(cardsEl.innerHTMLWrites, cardsWritesBefore + 1, "changed silent poll should update #sessions-cards");
+  assert.equal(cardsEl.innerHTMLWrites, cardsWritesBeforeChangedPoll + 1, "changed silent poll should update #sessions-cards");
   assert.notEqual(ctx.document.activeElement, ctx.document.body, "focus must not drop to body");
   assert.equal(ctx.document.activeElement.getAttribute("data-session-id"), "s1");
   assert.equal(ctx.document.activeElement.lastFocusOptions?.preventScroll, true);
@@ -1154,6 +1176,54 @@ func TestSessionDetailPollingFocusAndNavigationRaceGuard(t *testing.T) {
   assert.equal(ctx.document.activeElement.selectionStart, 2);
   assert.equal(ctx.document.activeElement.selectionEnd, 5);
   assert.equal(ctx.document.getElementById("speaker-roster-details").open, true);
+
+  // 5b. Changed poll when all speakers are labeled reopens #speaker-roster-details for .speaker-save-btn and .speaker-me-btn
+  const allLabeledSession = {
+    ...baseDetail.Session,
+    speaker_labels: { "0": "Host", "1": "Guest" },
+  };
+  const allLabeledV1 = {
+    Session: allLabeledSession,
+    segments: detailV5.segments,
+  };
+  ctx.setApiDetail("d1", allLabeledV1);
+  await ctx.spa.renderSessionDetail("d1", false, { moveFocus: true });
+  assert.equal(ctx.document.getElementById("speaker-roster-details").open, false, "all-labeled roster starts collapsed");
+
+  ctx.document.getElementById("speaker-roster-details").open = true;
+  const saveBtn0 = main.querySelector('.speaker-save-btn[data-speaker-id="0"]');
+  assert.ok(saveBtn0, "expected speaker-save-btn");
+  saveBtn0.focus();
+  const allLabeledV2 = {
+    Session: allLabeledSession,
+    segments: [
+      ...allLabeledV1.segments,
+      { speaker_id: 0, speaker: "Host", start: 21.0, end: 23.0, text: "Follow-up." },
+    ],
+  };
+  ctx.setApiDetail("d1", allLabeledV2);
+  await ctx.spa.renderSessionDetail("d1", true);
+  assert.equal(ctx.document.getElementById("speaker-roster-details").open, true, "speaker-save-btn focus restore must reopen #speaker-roster-details");
+  assert.equal(ctx.document.activeElement.classList.contains("speaker-save-btn"), true);
+  assert.equal(ctx.document.activeElement.getAttribute("data-speaker-id"), "0");
+  assert.equal(ctx.document.activeElement.lastFocusOptions?.preventScroll, true);
+
+  const meBtn1 = main.querySelector('.speaker-me-btn[data-speaker-id="1"]');
+  assert.ok(meBtn1, "expected speaker-me-btn");
+  meBtn1.focus();
+  const allLabeledV3 = {
+    Session: allLabeledSession,
+    segments: [
+      ...allLabeledV2.segments,
+      { speaker_id: 1, speaker: "Guest", start: 24.0, end: 26.0, text: "Thanks!" },
+    ],
+  };
+  ctx.setApiDetail("d1", allLabeledV3);
+  await ctx.spa.renderSessionDetail("d1", true);
+  assert.equal(ctx.document.getElementById("speaker-roster-details").open, true, "speaker-me-btn focus restore must reopen #speaker-roster-details");
+  assert.equal(ctx.document.activeElement.classList.contains("speaker-me-btn"), true);
+  assert.equal(ctx.document.activeElement.getAttribute("data-speaker-id"), "1");
+  assert.equal(ctx.document.activeElement.lastFocusOptions?.preventScroll, true);
 
   // 6. Removed detail control falls back to detail heading="2" via activateView
   const turnCardLast = main.querySelector('.turn-card[data-turn-key="18:5"]');
