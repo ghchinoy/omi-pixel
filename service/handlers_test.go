@@ -936,8 +936,13 @@ func TestSessionOwnershipIsolationAcrossUsers(t *testing.T) {
 	}
 
 	wavA := buildPCM16WAV(make([]byte, 3200), 16000, 1)
-	if _, err := audioStore.UploadWAV(ctx, "sess_owner_a", wavA); err != nil {
+	wavURLA, err := audioStore.UploadWAV(ctx, "sess_owner_a", wavA)
+	if err != nil {
 		t.Fatalf("UploadWAV(sess_owner_a) error = %v", err)
+	}
+	if sessA, err := store.GetSession(ctx, "sess_owner_a"); err == nil {
+		sessA.AudioURL = wavURLA
+		_ = store.SaveSession(ctx, sessA)
 	}
 
 	// User B creates their own session to verify list isolation and resolve-duplicate atomicity.
@@ -1277,8 +1282,13 @@ func TestSessionTranscriptSharing(t *testing.T) {
 		{Speaker: "Speaker 1", SpeakerID: 0, Text: "Shared transcript content", Start: 0, End: 2},
 	})
 	wav := buildPCM16WAV(make([]byte, 3200), 16000, 1)
-	if _, err := audioStore.UploadWAV(ctx, "sess_shared_1", wav); err != nil {
+	wavURL, err := audioStore.UploadWAV(ctx, "sess_shared_1", wav)
+	if err != nil {
 		t.Fatalf("UploadWAV failed: %v", err)
+	}
+	if sharedSess, err := store.GetSession(ctx, "sess_shared_1"); err == nil {
+		sharedSess.AudioURL = wavURL
+		_ = store.SaveSession(ctx, sharedSess)
 	}
 
 	// Non-owner User B cannot share User A's session (uniform 404 since User B has no read access)
@@ -1467,19 +1477,21 @@ func TestLegacySessionSharedWithNonAdmin(t *testing.T) {
 	}
 
 	// Seed a legacy un-backfilled session (empty OwnerUID) with segments and audio
+	wav := buildPCM16WAV(make([]byte, 3200), 16000, 1)
+	legacyWavURL, err := audioStore.UploadWAV(ctx, "sess_legacy_shared", wav)
+	if err != nil {
+		t.Fatalf("UploadWAV failed: %v", err)
+	}
 	_ = store.SaveSession(ctx, &Session{
 		ID:       "sess_legacy_shared",
 		OwnerUID: "",
 		Title:    "Legacy Recording",
 		Status:   StatusCompleted,
+		AudioURL: legacyWavURL,
 	})
 	_ = store.SaveSegments(ctx, "sess_legacy_shared", []Segment{
 		{Speaker: "Speaker 1", SpeakerID: 0, Text: "Legacy shared transcript", Start: 0, End: 2},
 	})
-	wav := buildPCM16WAV(make([]byte, 3200), 16000, 1)
-	if _, err := audioStore.UploadWAV(ctx, "sess_legacy_shared", wav); err != nil {
-		t.Fatalf("UploadWAV failed: %v", err)
-	}
 
 	// Before sharing, non-admin member gets uniform 404
 	preReq := asCaller(httptest.NewRequest(http.MethodGet, "/api/sessions/sess_legacy_shared", nil), "uid-member", "member@example.com", "member")
@@ -1647,7 +1659,7 @@ func TestWebSPALiveRegionMarkup(t *testing.T) {
 		`function renderStatusBanner(`,
 		`function activateView(`,
 		`updateSessionCards({ announceSearch: false })`,
-		`loadAudioPlayer(sessionId, token, { silent })`,
+		`loadAudioPlayer(sessionId, token, { autoplay: true })`,
 	}
 	for _, marker := range requiredMarkers {
 		if !strings.Contains(body, marker) {
@@ -4343,6 +4355,7 @@ func TestHTTPErrorsSanitizedAndLoggedServerSide(t *testing.T) {
 			OwnerUID:   "uid-alice",
 			OwnerEmail: "alice@example.com",
 			Status:     StatusCompleted,
+			AudioURL:   "gs://secret-prod-bucket/sessions/sess_backend_err/audio.wav",
 		})
 		audioErr := errors.New("failed creating reader for sessions/sess_backend_err/audio.wav: gs://secret-prod-bucket permission denied")
 		audioStore := &failingAudioStore{AudioStore: &NoopAudioStore{}, downloadErr: audioErr}
@@ -4501,6 +4514,77 @@ func TestLiveProxyGetSessionFailClosedAndErrorSanitization(t *testing.T) {
 			t.Errorf("expected server logs to contain upstream URL/error, got: %s", logBuf.String())
 		}
 	})
+}
+
+type spyDownloadAudioStore struct {
+	AudioStore
+	downloadCalls int
+}
+
+func (s *spyDownloadAudioStore) DownloadWAV(ctx context.Context, sessionID string) (io.ReadCloser, int64, error) {
+	s.downloadCalls++
+	return s.AudioStore.DownloadWAV(ctx, sessionID)
+}
+
+func TestHandleDownloadAudioSkipsStoreWhenHasAudioFalse(t *testing.T) {
+	ctx := t.Context()
+	store := NewMemoryStore()
+	backing := &NoopAudioStore{}
+	spy := &spyDownloadAudioStore{AudioStore: backing}
+	server := NewServer(store, spy, nil, nil, nil, nil, web.DefaultWebConfig)
+	handler := server.protectedRoutes()
+
+	// 1. Session without audio (AudioURL == "" -> HasAudio == false) must return 404 without calling DownloadWAV.
+	_ = store.SaveSession(ctx, &Session{
+		ID:         "sess_no_audio",
+		OwnerUID:   "uid-alice",
+		OwnerEmail: "alice@example.com",
+		Status:     StatusCompleted,
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/sessions/sess_no_audio/audio", nil)
+	req = req.WithContext(ContextWithCaller(req.Context(), "uid-alice", "alice@example.com", "member"))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("GET /audio (HasAudio=false) status = %d, want %d", rec.Code, http.StatusNotFound)
+	}
+	if strings.TrimSpace(rec.Body.String()) != "audio not found" {
+		t.Errorf("GET /audio (HasAudio=false) body = %q, want %q", strings.TrimSpace(rec.Body.String()), "audio not found")
+	}
+	if spy.downloadCalls != 0 {
+		t.Errorf("DownloadWAV calls = %d, want 0 when HasAudio is false", spy.downloadCalls)
+	}
+
+	// 2. Session with audio (AudioURL != "" -> HasAudio == true) calls DownloadWAV once and streams 200.
+	wav := buildPCM16WAV(make([]byte, 1600), 16000, 1)
+	wavURL, err := backing.UploadWAV(ctx, "sess_with_audio", wav)
+	if err != nil {
+		t.Fatalf("UploadWAV failed: %v", err)
+	}
+	_ = store.SaveSession(ctx, &Session{
+		ID:         "sess_with_audio",
+		OwnerUID:   "uid-alice",
+		OwnerEmail: "alice@example.com",
+		Status:     StatusCompleted,
+		AudioURL:   wavURL,
+	})
+
+	req = httptest.NewRequest(http.MethodGet, "/api/sessions/sess_with_audio/audio", nil)
+	req = req.WithContext(ContextWithCaller(req.Context(), "uid-alice", "alice@example.com", "member"))
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /audio (HasAudio=true) status = %d, want %d (body: %s)", rec.Code, http.StatusOK, rec.Body.String())
+	}
+	if spy.downloadCalls != 1 {
+		t.Errorf("DownloadWAV calls = %d, want 1 when HasAudio is true", spy.downloadCalls)
+	}
+	if rec.Body.Len() != len(wav) {
+		t.Errorf("GET /audio body length = %d, want %d", rec.Body.Len(), len(wav))
+	}
 }
 
 type reprocessSpyAudioStore struct {
@@ -4949,4 +5033,3 @@ func TestHandleReprocessSession_SkipsGCSDownload(t *testing.T) {
 		}
 	})
 }
-

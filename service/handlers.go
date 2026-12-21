@@ -1134,7 +1134,12 @@ func (s *Server) handleDownloadAudio(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
-	if _, ok := s.loadReadableSession(w, ctx, id, callerUID, callerEmail, isAdmin); !ok {
+	session, ok := s.loadReadableSession(w, ctx, id, callerUID, callerEmail, isAdmin)
+	if !ok {
+		return
+	}
+	if !session.HasAudio {
+		http.Error(w, "audio not found", http.StatusNotFound)
 		return
 	}
 
