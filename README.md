@@ -20,7 +20,7 @@ A standalone, self-hosted **Flutter companion app for Google Pixel** and **Go Cl
 - **⏯️ Tap-to-Seek Audio Review (Mobile & Web)**: Toggle between **Smart Transcript** and **Diarized Turns**, and tap any speaker turn card on your phone or in the Lustrous Web Review Dashboard to seek the 16kHz WAV player directly to that timestamp.
 
 > [!TIP]
-> **Scales to $0 When Idle**: The Go backend deploys to Google Cloud Run with `--min-instances=0`. When you aren't actively recording or reviewing sessions, compute scales to zero (`$0.00/mo`), and Firestore + Cloud Storage usage typically stays well within the Google Cloud Free Tier.
+> **Bounded Idle Costs & Easy Teardown**: The Go backend deploys to Google Cloud Run with `--min-instances=0`, so idle compute scales to zero (`$0.00/mo`). To keep idle storage within the Google Cloud Free Tier, `make setup` configures an Artifact Registry cleanup policy (`IMAGE_KEEP_COUNT=3` by default) and a Cloud Storage lifecycle rule (`AUDIO_RETENTION_DAYS=90` by default; `0` disables expiration) for uncompressed 16kHz WAV recordings (`~1.9 MB/min`). Expiring WAV files removes audio playback for expired sessions while keeping Firestore transcripts readable. When evaluating Omi-Pixel, run `make teardown` anytime to preview and remove cloud resources cleanly.
 
 ---
 
@@ -91,6 +91,11 @@ make release
 
 # Optional: authorize additional Google accounts in the Firestore allowlist
 make authorize EMAIL=teammate@gmail.com
+
+# Optional: preview (dry-run) or remove all Omi-Pixel cloud resources
+make teardown
+# make teardown EXECUTE=true                 # delete Cloud Run, Artifact Registry images, IAM, & SA (keeps Firestore & GCS)
+# make teardown EXECUTE=true DELETE_DATA=true # also delete named Firestore DB & GCS audio bucket
 ```
 
 > [!NOTE]
@@ -131,7 +136,7 @@ make run-app
 
 ## 🧪 Development & Testing
 
-Run `make help` to view all 21 workflow targets (full target reference with parameters in [docs/user-guide.md](docs/user-guide.md#makefile-target-reference)).
+Run `make help` to view all 22 workflow targets (full target reference with parameters in [docs/user-guide.md](docs/user-guide.md#makefile-target-reference)).
 
 ```bash
 # Check local Flutter, ADB, and Firebase mobile readiness
@@ -163,7 +168,7 @@ omi-pixel/
 │   ├── store.go                # Firestore persistence adapter with in-memory fallback
 │   ├── storage.go              # Google Cloud Storage WAV store with in-memory fallback
 │   └── web/                    # Server-rendered Web Review SPA & synchronized audio player
-├── infra/                      # Cloud automation (setup, preflight, deploy, postflight, authorize-user)
+├── infra/                      # Cloud automation (setup, preflight, deploy, postflight, teardown, authorize-user)
 └── docs/                       # User/Developer guides, Graphviz diagrams, & screenshots
 ```
 

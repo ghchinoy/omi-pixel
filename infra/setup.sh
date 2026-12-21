@@ -30,6 +30,18 @@ fi
 
 SA_NAME="${SERVICE_ACCOUNT_NAME:-sa-omi-pixel}"
 SA_EMAIL="${SA_NAME}@${GOOGLE_CLOUD_PROJECT}.iam.gserviceaccount.com"
+RETENTION_DAYS="${AUDIO_RETENTION_DAYS:-90}"
+KEEP_COUNT="${IMAGE_KEEP_COUNT:-3}"
+
+if ! [[ "${RETENTION_DAYS}" =~ ^[0-9]+$ ]]; then
+  echo "Error: AUDIO_RETENTION_DAYS must be a non-negative integer (got '${RETENTION_DAYS}')"
+  exit 1
+fi
+
+if ! [[ "${KEEP_COUNT}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "Error: IMAGE_KEEP_COUNT must be a positive integer (got '${KEEP_COUNT}')"
+  exit 1
+fi
 
 echo "==> Configuring gcloud project: ${GOOGLE_CLOUD_PROJECT}"
 gcloud config set project "${GOOGLE_CLOUD_PROJECT}"
@@ -102,6 +114,38 @@ else
   echo "==> Cloud Storage bucket 'gs://${BUCKET}' already exists."
 fi
 
+if [[ "${RETENTION_DAYS}" -gt 0 ]]; then
+  echo "==> Applying GCS lifecycle rule on 'gs://${BUCKET}' (delete sessions/*.wav after ${RETENTION_DAYS} days; Firestore transcripts remain intact)..."
+  GCS_LIFECYCLE_FILE="$(mktemp)"
+  cat > "${GCS_LIFECYCLE_FILE}" <<EOF
+{
+  "lifecycle": {
+    "rule": [
+      {
+        "action": {
+          "type": "Delete"
+        },
+        "condition": {
+          "age": ${RETENTION_DAYS},
+          "matchesPrefix": ["sessions/"],
+          "matchesSuffix": [".wav"]
+        }
+      }
+    ]
+  }
+}
+EOF
+  gcloud storage buckets update "gs://${BUCKET}" \
+    --project="${GOOGLE_CLOUD_PROJECT}" \
+    --lifecycle-file="${GCS_LIFECYCLE_FILE}"
+  rm -f "${GCS_LIFECYCLE_FILE}"
+else
+  echo "==> AUDIO_RETENTION_DAYS=0: clearing GCS lifecycle rules on 'gs://${BUCKET}' (WAV expiration disabled)..."
+  gcloud storage buckets update "gs://${BUCKET}" \
+    --project="${GOOGLE_CLOUD_PROJECT}" \
+    --clear-lifecycle
+fi
+
 echo "==> Setting up Artifact Registry repository 'omi-pixel' in ${REGION}..."
 if ! gcloud artifacts repositories describe omi-pixel --location="${REGION}" --project="${GOOGLE_CLOUD_PROJECT}" >/dev/null 2>&1; then
   gcloud artifacts repositories create omi-pixel \
@@ -112,6 +156,37 @@ if ! gcloud artifacts repositories describe omi-pixel --location="${REGION}" --p
 else
   echo "==> Artifact repository 'omi-pixel' already exists."
 fi
+
+echo "==> Applying Artifact Registry cleanup policy on 'omi-pixel' (keep latest ${KEEP_COUNT} image version(s))..."
+AR_POLICY_FILE="$(mktemp)"
+cat > "${AR_POLICY_FILE}" <<EOF
+[
+  {
+    "name": "delete-old-versions",
+    "action": {
+      "type": "Delete"
+    },
+    "condition": {
+      "tagState": "any"
+    }
+  },
+  {
+    "name": "keep-recent-versions",
+    "action": {
+      "type": "Keep"
+    },
+    "mostRecentVersions": {
+      "keepCount": ${KEEP_COUNT}
+    }
+  }
+]
+EOF
+gcloud artifacts repositories set-cleanup-policies omi-pixel \
+  --project="${GOOGLE_CLOUD_PROJECT}" \
+  --location="${REGION}" \
+  --policy="${AR_POLICY_FILE}" \
+  --no-dry-run
+rm -f "${AR_POLICY_FILE}"
 
 # Provision Firebase on the project, locate/create a Web App, and sync SDK config to infra/.env
 FIREBASE_API_BASE="${FIREBASE_API_BASE:-https://firebase.googleapis.com/v1beta1}"
