@@ -121,12 +121,95 @@ fi
 # 5. Firestore named database exists
 echo ""
 echo "-- Firestore database --"
+DB_INFO=""
 if [[ -n "${DATABASE}" ]]; then
   DB_INFO="$(gcloud firestore databases describe --database="${DATABASE}" --project="${PROJECT_ID}" --format='value(type,locationId)' 2>/dev/null || true)"
   if [[ -n "${DB_INFO}" ]]; then
     pass "Firestore database '${DATABASE}' exists (${DB_INFO})"
   else
     fail "Firestore database '${DATABASE}' not found in project ${PROJECT_ID}. Run ./setup.sh to create it."
+  fi
+fi
+
+# 5b. Firestore composite indexes ready
+echo ""
+echo "-- Firestore composite indexes --"
+if [[ -n "${DB_INFO}" ]]; then
+  INDEXES_JSON="$(gcloud firestore indexes composite list --database="${DATABASE}" --project="${PROJECT_ID}" --format=json 2>/dev/null || true)"
+  if [[ -z "${INDEXES_JSON}" ]]; then
+    fail "Could not list Firestore composite indexes for database '${DATABASE}'. Run ./setup.sh to create required indexes."
+  elif ! command -v python3 >/dev/null 2>&1; then
+    warn "python3 not found — skipping Firestore composite index verification."
+  else
+    INDEX_STATUS="$(python3 -c '
+import json, sys
+
+try:
+    indexes = json.load(sys.stdin)
+except Exception:
+    print("PARSE_ERROR")
+    sys.exit(0)
+
+if not isinstance(indexes, list):
+    indexes = []
+
+required = [
+    ("owner_uid_created_at", [("owner_uid", "order", "ASCENDING"), ("created_at", "order", "DESCENDING")]),
+    ("shared_with_created_at", [("shared_with", "arrayConfig", "CONTAINS"), ("created_at", "order", "DESCENDING")]),
+]
+
+def matches(idx, spec):
+    name = idx.get("name", "")
+    if "/collectionGroups/omi_sessions/" not in name:
+        return False
+    scope = idx.get("queryScope", "")
+    if scope and scope != "COLLECTION":
+        return False
+    fields = [f for f in idx.get("fields", []) if f.get("fieldPath") != "__name__"]
+    if len(fields) != len(spec):
+        return False
+    for f, (path, key, val) in zip(fields, spec):
+        if f.get("fieldPath") != path or f.get(key) != val:
+            return False
+    return True
+
+for label, spec in required:
+    found_state = "MISSING"
+    for idx in indexes:
+        if matches(idx, spec):
+            state = idx.get("state", "UNKNOWN")
+            if state == "READY":
+                found_state = "READY"
+                break
+            found_state = state
+    print(f"{label}={found_state}")
+' <<< "${INDEXES_JSON}")"
+
+    if [[ "${INDEX_STATUS}" == "PARSE_ERROR" ]]; then
+      fail "Could not parse Firestore composite index list JSON for database '${DATABASE}'."
+    else
+      OWNER_IDX_STATE="$(printf '%s\n' "${INDEX_STATUS}" | awk -F= '$1=="owner_uid_created_at"{print $2}')"
+      SHARED_IDX_STATE="$(printf '%s\n' "${INDEX_STATUS}" | awk -F= '$1=="shared_with_created_at"{print $2}')"
+
+      if [[ "${OWNER_IDX_STATE}" == "READY" ]]; then
+        pass "Composite index on 'omi_sessions' (owner_uid ASC, created_at DESC) is READY"
+      elif [[ -n "${OWNER_IDX_STATE}" && "${OWNER_IDX_STATE}" != "MISSING" ]]; then
+        fail "Composite index on 'omi_sessions' (owner_uid ASC, created_at DESC) is ${OWNER_IDX_STATE} (wait until READY before deploying)"
+      else
+        fail "Composite index on 'omi_sessions' (owner_uid ASC, created_at DESC) not found. Run ./setup.sh to create it."
+      fi
+
+      if [[ "${SHARED_IDX_STATE}" == "READY" ]]; then
+        pass "Composite index on 'omi_sessions' (shared_with CONTAINS, created_at DESC) is READY"
+      elif [[ -n "${SHARED_IDX_STATE}" && "${SHARED_IDX_STATE}" != "MISSING" ]]; then
+        fail "Composite index on 'omi_sessions' (shared_with CONTAINS, created_at DESC) is ${SHARED_IDX_STATE} (wait until READY before deploying)"
+      else
+        fail "Composite index on 'omi_sessions' (shared_with CONTAINS, created_at DESC) not found. Run ./setup.sh to create it."
+      fi
+
+      echo "       Note: Unmigrated legacy docs omitting owner_uid will not match Where(\"owner_uid\", \"==\", \"\")."
+      echo "             Run ./backfill-owner.sh --owner-uid <firebase-uid> [--owner-email <email>] before deploying to legacy environments."
+    fi
   fi
 fi
 
