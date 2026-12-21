@@ -26,6 +26,8 @@ push-state.json
 .local_version
 
 proxied_server_client_info.json
+http_target.json
+http_local_metadata.json
 
 # Worktree redirect file (contains relative path to main repo's .beads/)
 # Must not be committed as paths would be wrong in other clones

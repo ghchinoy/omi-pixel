@@ -37,13 +37,22 @@ rtk tsc                 rtk lint
 
 ## Issue Tracking
 
-This project uses **bd (beads)** for issue tracking.
+This project uses **bd (beads)** for issue tracking (requires `bd >= 1.4.1` and `dolt >= 2.6.0`).
 Run `bd prime` for workflow context, or install hooks (`bd hooks install`) for auto-injection.
 
 **Quick reference:**
 - `bd ready` - Find unblocked work
 - `bd create "Title" --type task --priority 2` - Create issue
 - `bd close <id>` - Complete work
-- `bd dolt push` - Push beads to remote
+- `bd dolt pull` / `bd dolt push` - Sync Dolt history via GitHub `refs/dolt/data`
+- `bd export -o .beads/issues.jsonl` - Keep git-tracked JSONL aligned with Dolt
+
+**Dolt (`refs/dolt/data`) Hygiene:**
+- **Fresh clones:** Run `bd bootstrap` (never `bd init`) so the clone adopts the existing `refs/dolt/data` history instead of creating a divergent root (`no common ancestor`).
+- **Sync discipline:** Pull (`bd dolt pull`) before editing on another clone; after a batch of writes, run `bd export -o .beads/issues.jsonl` before committing and `bd dolt push` to publish Dolt commits.
+- **Schema upgrades:** Only **one** designated machine applies schema migrations (`bd migrate schema --force && bd migrate --force && bd dolt push`). All other clones upgrade `bd` and run `bd dolt pull` (never `--force` on a second clone).
+- **Hook & working-tree safety:** Commit important untracked files before running git commands that trigger `bd` hooks, and export `BEADS_HOOK_TIMEOUT=120` in your shell profile. Never commit `.beads/dolt/`, `.beads/backup/`, `.beads/dolt-server.*`, or `.beads/.beads-credential-key`.
+- **Lock contention recovery:** If `bd dolt start` reports `database "dolt" is locked by another dolt process`, stop only the `dolt sql-server` whose CWD is this repo's `.beads/dolt` (never blanket-kill across projects), remove `.beads/dolt-server.*`, and run `bd dolt start` immediately before any other `bd` command.
+- **Expected `bd doctor` warning:** `Dolt Remote vs Git Origin` is expected while intentionally syncing Dolt via GitHub `refs/dolt/data`. Do not run `bd dolt remote remove origin` or set `dolt.local-only=true` unless migrating off `refs/dolt/data`.
 
 For full workflow details: `bd prime`
