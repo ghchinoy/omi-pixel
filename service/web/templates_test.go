@@ -86,12 +86,16 @@ function makeMockElement(id = "") {
 
 function createSpaContext(initialSessions = []) {
   let apiSessions = initialSessions;
+  let customFetch = null;
+  const snackCalls = [];
   const elements = new Map();
   for (const id of [
     "app-view",
     "app-live-region",
     "dup-live-region",
     "dup-compare-dialog",
+    "dup-dialog-content",
+    "dup-dialog-error",
     "header-actions",
     "theme-switcher",
     "brand-home-btn",
@@ -103,6 +107,14 @@ function createSpaContext(initialSessions = []) {
   ]) {
     elements.set(id, makeMockElement(id));
   }
+  const dupDialog = elements.get("dup-compare-dialog");
+  dupDialog.showModal = function () {
+    this.open = true;
+  };
+  dupDialog.close = function () {
+    this.open = false;
+    if (typeof this.onclose === "function") this.onclose();
+  };
 
   let dateParseCalls = 0;
   const RealDate = Date;
@@ -139,12 +151,19 @@ function createSpaContext(initialSessions = []) {
     requestAnimationFrame: (cb) => cb(),
     readLustrousThemePreference: () => "system",
     setLustrousTheme: () => {},
-    showSnack: () => {},
-    fetch: async () => ({
-      ok: true,
-      status: 200,
-      json: async () => apiSessions,
-    }),
+    showSnack: (msg, opts) => {
+      snackCalls.push({ msg, opts: opts || null, dialogOpen: dupDialog.open });
+    },
+    fetch: async (...args) => {
+      if (typeof customFetch === "function") {
+        return customFetch(...args);
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => apiSessions,
+      };
+    },
     document: {
       title: "",
       activeElement: null,
@@ -183,7 +202,12 @@ function createSpaContext(initialSessions = []) {
       renderSessionList,
       paintSessionList,
       updateSessionCards,
+      renderSpeakerRosterPanel,
+      saveSpeakerLabel,
       activateView,
+      openDuplicateCompareModal,
+      renderDuplicateCompareContent,
+      resolveDuplicatePair,
       findDuplicatePairs: __origFindDuplicatePairs,
       getCachedDuplicatePairs: () => cachedDuplicatePairs,
       getCachedDuplicateSessionIds: () => cachedDuplicateSessionIds,
@@ -202,9 +226,13 @@ function createSpaContext(initialSessions = []) {
 
   return {
     spa: sandbox.__spa,
+    sandbox,
     elements,
     document: sandbox.document,
     setApiSessions(next) { apiSessions = next; },
+    setFetchImpl(fn) { customFetch = fn; },
+    getSnackCalls() { return snackCalls.slice(); },
+    resetSnackCalls() { snackCalls.length = 0; },
     getDateParseCalls() { return dateParseCalls; },
     resetDateParseCalls() { dateParseCalls = 0; },
   };
@@ -1252,6 +1280,405 @@ func TestSessionDetailPollingFocusAndNavigationRaceGuard(t *testing.T) {
 
   assert.equal(ctx.document.activeElement.tagName, "LUSTROUS-TEXT");
   assert.equal(ctx.document.activeElement.getAttribute("heading"), "2", "stale list RAF must not steal focus from newly navigated detail view");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+	runNodeScript(t, harness)
+}
+
+func TestDuplicateCompareModalErrorBannerAndLiveRegion(t *testing.T) {
+	inlineScript := extractInlineScript(t)
+	harness := buildHarnessPrefix(inlineScript) + `
+(async () => {
+  const ctx = createSpaContext([]);
+  const dialog = ctx.elements.get("dup-compare-dialog");
+  const content = ctx.elements.get("dup-dialog-content");
+  const errorSlot = ctx.elements.get("dup-dialog-error");
+  const dupLiveRegion = ctx.elements.get("dup-live-region");
+
+  const detailA = {
+    id: "sess-a",
+    title: "Standup A",
+    status: "completed",
+    duration_seconds: 120,
+    has_audio: false,
+    segments: [{ speaker: "Speaker 1", text: "Hello" }],
+  };
+  const detailB = {
+    id: "sess-b",
+    title: "Standup B",
+    status: "completed",
+    duration_seconds: 118,
+    has_audio: false,
+    segments: [{ speaker: "Speaker 1", text: "Hello" }],
+  };
+
+  // 1. Opening compare modal for recordings without audio updates #dup-live-region to ready state
+  //    and renders #dup-dialog-error directly above .dup-actions.
+  ctx.setFetchImpl(async (url) => {
+    if (url === "/api/sessions/sess-a") return { ok: true, status: 200, json: async () => detailA };
+    if (url === "/api/sessions/sess-b") return { ok: true, status: 200, json: async () => detailB };
+    return { ok: true, status: 200, json: async () => [] };
+  });
+
+  await ctx.spa.openDuplicateCompareModal("sess-a", "sess-b", "Overlapping recording window");
+  assert.equal(dialog.open, true, "compare dialog should remain open");
+  assert.equal(
+    dupLiveRegion.getAttribute("message"),
+    "Comparison details ready.",
+    "#dup-live-region must clear stale loading text when neither recording has audio"
+  );
+  const errorSlotIdx = content.innerHTML.indexOf('<div id="dup-dialog-error"></div>');
+  const actionsIdx = content.innerHTML.indexOf('<div class="dup-actions">');
+  assert.ok(errorSlotIdx !== -1, "expected #dup-dialog-error slot inside compare dialog");
+  assert.ok(actionsIdx > errorSlotIdx, "#dup-dialog-error must appear directly above .dup-actions");
+
+  // 2. Failed resolveDuplicatePair renders role="alert" banner inside #dup-dialog-error,
+  //    updates #dup-live-region, keeps dialog open, and skips showSnack.
+  ctx.resetSnackCalls();
+  const readyKey = Number(dupLiveRegion.getAttribute("announcement-key"));
+  ctx.setFetchImpl(async (url) => {
+    if (url === "/api/sessions/resolve-duplicate") {
+      return { ok: false, status: 500, json: async () => ({}) };
+    }
+    return { ok: true, status: 200, json: async () => [] };
+  });
+
+  await ctx.spa.resolveDuplicatePair(dialog, ["sess-a"], ["sess-b"], "Kept Recording A and deleted Recording B.");
+  assert.equal(dialog.open, true, "compare dialog must stay open on resolve error");
+  assert.equal(ctx.getSnackCalls().length, 0, "showSnack must not be called while modal is open on error");
+  assert.match(
+    errorSlot.innerHTML,
+    /<lustrous-banner[^>]*role="alert"[^>]*variant="error"[^>]*icon="warning"[^>]*>Failed to resolve duplicate: API error: HTTP 500<\/lustrous-banner>/,
+    "expected role=alert error banner inside #dup-dialog-error"
+  );
+  assert.equal(
+    dupLiveRegion.getAttribute("message"),
+    "Failed to resolve duplicate: API error: HTTP 500",
+    "#dup-live-region must announce duplicate resolution error"
+  );
+  const firstErrKey = Number(dupLiveRegion.getAttribute("announcement-key"));
+  assert.ok(firstErrKey > readyKey, "announcement-key must increment on error");
+
+  // 3. Repeated failure clears #dup-dialog-error before sending request and re-announces the same error.
+  let clearedBeforeRequest = false;
+  ctx.setFetchImpl(async (url) => {
+    if (url === "/api/sessions/resolve-duplicate") {
+      clearedBeforeRequest = errorSlot.innerHTML === "";
+      return { ok: false, status: 500, json: async () => ({}) };
+    }
+    return { ok: true, status: 200, json: async () => [] };
+  });
+
+  await ctx.spa.resolveDuplicatePair(dialog, ["sess-a"], ["sess-b"], "Kept Recording A and deleted Recording B.");
+  assert.equal(clearedBeforeRequest, true, "#dup-dialog-error must be cleared before retrying resolveDuplicatePair");
+  assert.equal(ctx.getSnackCalls().length, 0, "showSnack must still not be called on repeated error");
+  assert.match(errorSlot.innerHTML, /role="alert"/, "error banner must be re-inserted on repeated failure");
+  const secondErrKey = Number(dupLiveRegion.getAttribute("announcement-key"));
+  assert.ok(secondErrKey > firstErrKey, "announcement-key must increment again on repeated identical error");
+
+  // 4. Successful resolution clears #dup-dialog-error, closes the dialog before calling showSnack,
+  //    and shows the success snackbar.
+  ctx.setFetchImpl(async (url) => {
+    if (url === "/api/sessions/resolve-duplicate") {
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }
+    return { ok: true, status: 200, json: async () => [] };
+  });
+
+  await ctx.spa.resolveDuplicatePair(dialog, ["sess-a"], ["sess-b"], "Kept Recording A and deleted Recording B.");
+  assert.equal(errorSlot.innerHTML, "", "#dup-dialog-error must be cleared on retry/success");
+  assert.equal(dialog.open, false, "dialog must close on successful resolution");
+  const snacks = ctx.getSnackCalls();
+  assert.equal(snacks.length, 1, "showSnack must be called once on success");
+  assert.equal(snacks[0].msg, "Kept Recording A and deleted Recording B.");
+  assert.equal(snacks[0].dialogOpen, false, "dialog.close() must run before showSnack()");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+	runNodeScript(t, harness)
+}
+
+func TestSaveSpeakerLabelFocusRestoration(t *testing.T) {
+	inlineScript := extractInlineScript(t)
+	harness := buildHarnessPrefix(inlineScript) + `
+(async () => {
+  const ctx = createSpaContext();
+  const snacks = [];
+  ctx.sandbox.showSnack = (message, opts) => {
+    snacks.push({ message, opts });
+  };
+
+  let rosterGeneration = 0;
+  let nextSaveBtnUpdateResolve = null;
+  let currentControls = null;
+  let renderCount = 0;
+
+  function buildSpeakerControls(generation) {
+    const controls = {
+      generation,
+      inputs: new Map(),
+      saveBtns: new Map(),
+      meBtns: new Map(),
+    };
+    for (const sid of [0, 1]) {
+      const input = makeMockElement("input-" + generation + "-" + sid);
+      input.setAttribute("data-speaker-input", String(sid));
+      input.focusCalls = 0;
+      input.focus = function () {
+        input.focusCalls += 1;
+        ctx.document.activeElement = input;
+      };
+      controls.inputs.set(sid, input);
+
+      const saveBtn = makeMockElement("save-" + generation + "-" + sid);
+      saveBtn.setAttribute("data-speaker-id", String(sid));
+      saveBtn.focusCalls = 0;
+      saveBtn.updateCompleteResolved = false;
+      saveBtn.updateComplete = new Promise((resolve) => {
+        if (nextSaveBtnUpdateResolve === "defer" && sid === 1) {
+          nextSaveBtnUpdateResolve = () => {
+            saveBtn.updateCompleteResolved = true;
+            resolve();
+          };
+        } else {
+          saveBtn.updateCompleteResolved = true;
+          resolve();
+        }
+      });
+      saveBtn.focus = function () {
+        saveBtn.focusCalls += 1;
+        ctx.document.activeElement = saveBtn;
+      };
+      controls.saveBtns.set(sid, saveBtn);
+
+      const meBtn = makeMockElement("me-" + generation + "-" + sid);
+      meBtn.setAttribute("data-speaker-id", String(sid));
+      controls.meBtns.set(sid, meBtn);
+    }
+    return controls;
+  }
+
+  const body = makeMockElement("body");
+  ctx.document.activeElement = body;
+
+  const rosterContainer = makeMockElement("speaker-roster-container");
+  let _rosterHtml = "";
+  Object.defineProperty(rosterContainer, "innerHTML", {
+    get() { return _rosterHtml; },
+    set(val) {
+      _rosterHtml = String(val || "");
+      renderCount += 1;
+      // Replacing innerHTML destroys old controls and resets focus to BODY if activeElement was inside roster
+      if (currentControls) {
+        const allOld = [
+          ...currentControls.inputs.values(),
+          ...currentControls.saveBtns.values(),
+          ...currentControls.meBtns.values(),
+        ];
+        if (allOld.includes(ctx.document.activeElement)) {
+          ctx.document.activeElement = body;
+        }
+      }
+      rosterGeneration += 1;
+      currentControls = buildSpeakerControls(rosterGeneration);
+    },
+  });
+  rosterContainer.querySelectorAll = (sel) => {
+    if (!currentControls) return [];
+    if (sel === ".speaker-save-btn") return Array.from(currentControls.saveBtns.values());
+    if (sel === ".speaker-name-input") return Array.from(currentControls.inputs.values());
+    if (sel === ".speaker-me-btn") return Array.from(currentControls.meBtns.values());
+    return [];
+  };
+  rosterContainer.querySelector = (sel) => {
+    if (!currentControls) return null;
+    const inputMatch = /^\.speaker-name-input\[data-speaker-input="(\d+)"\]$/.exec(sel);
+    if (inputMatch) return currentControls.inputs.get(Number(inputMatch[1])) || null;
+    const saveMatch = /^\.speaker-save-btn\[data-speaker-id="(\d+)"\]$/.exec(sel);
+    if (saveMatch) return currentControls.saveBtns.get(Number(saveMatch[1])) || null;
+    const meMatch = /^\.speaker-me-btn\[data-speaker-id="(\d+)"\]$/.exec(sel);
+    if (meMatch) return currentControls.meBtns.get(Number(meMatch[1])) || null;
+    return null;
+  };
+  ctx.elements.set("speaker-roster-container", rosterContainer);
+
+  const session = {
+    id: "sess-diarized-1",
+    title: "Diarized Sync",
+    status: "completed",
+    speaker_labels: {},
+  };
+  const segments = [
+    { speaker_id: 0, speaker: "Speaker 1", start: 0, end: 3, text: "Hello." },
+    { speaker_id: 1, speaker: "Speaker 2", start: 4, end: 7, text: "Hi there." },
+  ];
+
+  let nextFetchHandler = null;
+  ctx.sandbox.fetch = async (url, init) => {
+    if (nextFetchHandler) return nextFetchHandler(url, init);
+    throw new Error("unexpected fetch: " + url);
+  };
+
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 6; i += 1) {
+      await new Promise((r) => setImmediate(r));
+    }
+  };
+
+  // Initial render of speaker roster
+  ctx.spa.renderSpeakerRosterPanel(session, segments, false);
+  assert.equal(renderCount, 1);
+
+  // 1. Pressing Enter in .speaker-name-input restores focus to the re-rendered input
+  const input0Before = currentControls.inputs.get(0);
+  input0Before.value = "Alice";
+  input0Before.focus();
+  assert.equal(ctx.document.activeElement, input0Before);
+
+  nextFetchHandler = async (url, init) => {
+    assert.equal(url, "/api/sessions/sess-diarized-1/speakers");
+    assert.equal(init.method, "PATCH");
+    assert.deepEqual(JSON.parse(init.body), { speaker_labels: { "0": "Alice" } });
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        Session: { ...session, speaker_labels: { "0": "Alice" } },
+        segments: [
+          { ...segments[0], speaker: "Alice" },
+          segments[1],
+        ],
+      }),
+    };
+  };
+
+  let prevented = false;
+  input0Before.dispatchEvent("keydown", {
+    key: "Enter",
+    preventDefault() { prevented = true; },
+  });
+  assert.equal(prevented, true);
+  await flushMicrotasks();
+
+  const input0After = currentControls.inputs.get(0);
+  assert.notEqual(input0After, input0Before, "roster re-render must replace the old input element");
+  assert.equal(ctx.document.activeElement, input0After, "Enter save must restore focus to re-rendered .speaker-name-input[data-speaker-input=\"0\"]");
+  assert.ok(input0After.focusCalls >= 1);
+  assert.equal(snacks[snacks.length - 1].message, "Speaker renamed to Alice");
+  assert.equal(snacks[snacks.length - 1].opts.variant, "positive");
+
+  // 2. Clicking .speaker-save-btn restores focus after awaiting Lit updateComplete
+  const input1Before = currentControls.inputs.get(1);
+  const saveBtn1Before = currentControls.saveBtns.get(1);
+  input1Before.value = "Bob";
+  saveBtn1Before.focus();
+  assert.equal(ctx.document.activeElement, saveBtn1Before);
+
+  nextSaveBtnUpdateResolve = "defer";
+  nextFetchHandler = async (url, init) => {
+    assert.equal(url, "/api/sessions/sess-diarized-1/speakers");
+    assert.equal(init.method, "PATCH");
+    assert.deepEqual(JSON.parse(init.body), { speaker_labels: { "1": "Bob" } });
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        Session: { ...session, speaker_labels: { "0": "Alice", "1": "Bob" } },
+        segments: [
+          { ...segments[0], speaker: "Alice" },
+          { ...segments[1], speaker: "Bob" },
+        ],
+      }),
+    };
+  };
+
+  saveBtn1Before.dispatchEvent("click", {});
+  await flushMicrotasks();
+
+  const saveBtn1After = currentControls.saveBtns.get(1);
+  assert.notEqual(saveBtn1After, saveBtn1Before);
+  assert.equal(typeof nextSaveBtnUpdateResolve, "function", "expected deferred updateComplete resolver");
+  assert.equal(saveBtn1After.focusCalls, 0, "focus must wait for Lit updateComplete before focusing lustrous-button");
+
+  const resolveUpdate = nextSaveBtnUpdateResolve;
+  nextSaveBtnUpdateResolve = null;
+  resolveUpdate();
+  await flushMicrotasks();
+
+  assert.equal(ctx.document.activeElement, saveBtn1After, "Save button click must restore focus to re-rendered .speaker-save-btn[data-speaker-id=\"1\"] after updateComplete");
+  assert.ok(saveBtn1After.focusCalls >= 1);
+  assert.equal(snacks[snacks.length - 1].message, "Speaker renamed to Bob");
+
+  // 3. Focus moved to another control while PATCH is in flight does not steal focus back
+  const input0Flight = currentControls.inputs.get(0);
+  input0Flight.value = "Alice Updated";
+  input0Flight.focus();
+  const externalControl = makeMockElement("delete-session-btn");
+  externalControl.focus = function () {
+    ctx.document.activeElement = externalControl;
+  };
+
+  let resolvePatch;
+  nextFetchHandler = () => new Promise((resolve) => {
+    resolvePatch = () => resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        Session: { ...session, speaker_labels: { "0": "Alice Updated", "1": "Bob" } },
+        segments: [
+          { ...segments[0], speaker: "Alice Updated" },
+          { ...segments[1], speaker: "Bob" },
+        ],
+      }),
+    });
+  });
+
+  const inFlightPromise = ctx.spa.saveSpeakerLabel(
+    session.id,
+    0,
+    "Alice Updated",
+    '.speaker-name-input[data-speaker-input="0"]'
+  );
+  // Simulate user tabbing to another control while request is pending
+  externalControl.focus();
+  assert.equal(ctx.document.activeElement, externalControl);
+
+  resolvePatch();
+  await inFlightPromise;
+  await flushMicrotasks();
+
+  assert.equal(ctx.document.activeElement, externalControl, "in-flight focus move must not be stolen back to speaker input");
+  assert.equal(currentControls.inputs.get(0).focusCalls, 0);
+
+  // 4. Failed PATCH response keeps existing DOM and focus intact and shows error snack
+  const input1Fail = currentControls.inputs.get(1);
+  input1Fail.focus();
+  const renderCountBeforeFail = renderCount;
+
+  nextFetchHandler = async () => ({
+    ok: false,
+    status: 500,
+    text: async () => "Internal Server Error",
+    json: async () => ({ error: "boom" }),
+  });
+
+  await ctx.spa.saveSpeakerLabel(
+    session.id,
+    1,
+    "Should Fail",
+    '.speaker-name-input[data-speaker-input="1"]'
+  );
+  await flushMicrotasks();
+
+  assert.equal(renderCount, renderCountBeforeFail, "failed PATCH must not re-render speaker roster");
+  assert.equal(ctx.document.activeElement, input1Fail, "failed PATCH must preserve existing focused control");
+  assert.ok(snacks[snacks.length - 1].message.startsWith("Failed to update speaker:"));
+  assert.equal(snacks[snacks.length - 1].opts.variant, "error");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

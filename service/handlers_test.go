@@ -970,22 +970,25 @@ func TestSessionOwnershipIsolationAcrossUsers(t *testing.T) {
 		t.Errorf("User B GET /api/sessions = %+v, want only [sess_owner_b]", listB)
 	}
 
-	// 3. User B single-session operations on sess_owner_a must all return 403 Forbidden.
+	// 3. User B single-session operations on sess_owner_a must return 404 for read/modify endpoints
+	//    (preventing cross-user session ID enumeration) and 403 for create/upload/live overwrite endpoints.
 	crossUserCases := []struct {
-		name   string
-		method string
-		path   string
-		body   []byte
+		name     string
+		method   string
+		path     string
+		body     []byte
+		wantCode int
+		wantBody string
 	}{
-		{name: "get_session", method: http.MethodGet, path: "/api/sessions/sess_owner_a"},
-		{name: "download_audio", method: http.MethodGet, path: "/api/sessions/sess_owner_a/audio"},
-		{name: "patch_speakers", method: http.MethodPatch, path: "/api/sessions/sess_owner_a/speakers", body: []byte(`{"speaker_labels":{"0":"Mallory"}}`)},
-		{name: "delete_session", method: http.MethodDelete, path: "/api/sessions/sess_owner_a"},
-		{name: "reprocess_session", method: http.MethodPost, path: "/api/sessions/sess_owner_a/reprocess"},
-		{name: "upload_audio", method: http.MethodPost, path: "/api/sessions/sess_owner_a/audio?async=true", body: wavA},
-		{name: "save_segments", method: http.MethodPost, path: "/api/sessions/sess_owner_a/segments", body: []byte(`{"title":"Hijacked","segments":[{"text":"evil"}]}`)},
-		{name: "create_overwrite", method: http.MethodPost, path: "/api/sessions", body: createBody},
-		{name: "live_ws_foreign_session", method: http.MethodGet, path: "/api/live?session=sess_owner_a"},
+		{name: "get_session", method: http.MethodGet, path: "/api/sessions/sess_owner_a", wantCode: http.StatusNotFound, wantBody: "session not found"},
+		{name: "download_audio", method: http.MethodGet, path: "/api/sessions/sess_owner_a/audio", wantCode: http.StatusNotFound, wantBody: "session not found"},
+		{name: "patch_speakers", method: http.MethodPatch, path: "/api/sessions/sess_owner_a/speakers", body: []byte(`{"speaker_labels":{"0":"Mallory"}}`), wantCode: http.StatusNotFound, wantBody: "session not found"},
+		{name: "delete_session", method: http.MethodDelete, path: "/api/sessions/sess_owner_a", wantCode: http.StatusNotFound, wantBody: "session not found"},
+		{name: "reprocess_session", method: http.MethodPost, path: "/api/sessions/sess_owner_a/reprocess", wantCode: http.StatusNotFound, wantBody: "session not found"},
+		{name: "upload_audio", method: http.MethodPost, path: "/api/sessions/sess_owner_a/audio?async=true", body: wavA, wantCode: http.StatusForbidden},
+		{name: "save_segments", method: http.MethodPost, path: "/api/sessions/sess_owner_a/segments", body: []byte(`{"title":"Hijacked","segments":[{"text":"evil"}]}`), wantCode: http.StatusForbidden},
+		{name: "create_overwrite", method: http.MethodPost, path: "/api/sessions", body: createBody, wantCode: http.StatusForbidden},
+		{name: "live_ws_foreign_session", method: http.MethodGet, path: "/api/live?session=sess_owner_a", wantCode: http.StatusForbidden},
 	}
 
 	for _, tc := range crossUserCases {
@@ -1002,14 +1005,17 @@ func TestSessionOwnershipIsolationAcrossUsers(t *testing.T) {
 			}
 			w := httptest.NewRecorder()
 			handler.ServeHTTP(w, r)
-			if w.Code != http.StatusForbidden {
-				t.Errorf("%s %s by uid-b status = %d, want %d (body: %s)", tc.method, tc.path, w.Code, http.StatusForbidden, w.Body.String())
+			if w.Code != tc.wantCode {
+				t.Errorf("%s %s by uid-b status = %d, want %d (body: %s)", tc.method, tc.path, w.Code, tc.wantCode, w.Body.String())
+			}
+			if tc.wantBody != "" && strings.TrimSpace(w.Body.String()) != tc.wantBody {
+				t.Errorf("%s %s by uid-b body = %q, want %q", tc.method, tc.path, strings.TrimSpace(w.Body.String()), tc.wantBody)
 			}
 		})
 	}
 
-	// 4. User B resolve-duplicate referencing sess_owner_a in delete_ids OR keep_ids must return 403
-	//    and must NOT delete User B's own sess_owner_b or User A's sess_owner_a.
+	// 4. User B resolve-duplicate referencing sess_owner_a in delete_ids OR keep_ids must return 404
+	//    ("session not found") and must NOT delete User B's own sess_owner_b or User A's sess_owner_a.
 	for _, payload := range []string{
 		`{"keep_ids":["sess_owner_b"],"delete_ids":["sess_owner_a"]}`,
 		`{"keep_ids":["sess_owner_a"],"delete_ids":["sess_owner_b"]}`,
@@ -1018,20 +1024,26 @@ func TestSessionOwnershipIsolationAcrossUsers(t *testing.T) {
 		r.Header.Set("Content-Type", "application/json")
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, r)
-		if w.Code != http.StatusForbidden {
-			t.Errorf("resolve-duplicate(%s) by uid-b status = %d, want %d", payload, w.Code, http.StatusForbidden)
+		if w.Code != http.StatusNotFound {
+			t.Errorf("resolve-duplicate(%s) by uid-b status = %d, want %d", payload, w.Code, http.StatusNotFound)
+		}
+		if strings.TrimSpace(w.Body.String()) != "session not found" {
+			t.Errorf("resolve-duplicate(%s) by uid-b body = %q, want %q", payload, strings.TrimSpace(w.Body.String()), "session not found")
 		}
 	}
 	if _, err := store.GetSession(ctx, "sess_owner_b"); err != nil {
 		t.Errorf("sess_owner_b should not have been deleted by rejected resolve-duplicate: %v", err)
 	}
 
-	// 5. Even an admin account cannot read another user's owned session.
+	// 5. Even an admin account cannot read another user's owned session (returns uniform 404).
 	req = asCaller(httptest.NewRequest(http.MethodGet, "/api/sessions/sess_owner_a", nil), "uid-admin", "admin@example.com", "admin")
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusForbidden {
-		t.Errorf("admin GET /api/sessions/sess_owner_a status = %d, want %d", rec.Code, http.StatusForbidden)
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("admin GET /api/sessions/sess_owner_a status = %d, want %d", rec.Code, http.StatusNotFound)
+	}
+	if strings.TrimSpace(rec.Body.String()) != "session not found" {
+		t.Errorf("admin GET /api/sessions/sess_owner_a body = %q, want %q", strings.TrimSpace(rec.Body.String()), "session not found")
 	}
 
 	// 6. Requests with empty caller UID must be rejected with 401 Unauthorized.
@@ -1087,13 +1099,16 @@ func TestLegacySessionRestrictedToAdminsAndLiveOrphanOwnership(t *testing.T) {
 		t.Fatalf("SaveSession(sess_legacy_1) error = %v", err)
 	}
 
-	// Non-admin member is denied access to legacy session (both GET and LIST)
+	// Non-admin member is denied access to legacy session with uniform 404 (both GET and LIST)
 	memberReq := httptest.NewRequest(http.MethodGet, "/api/sessions/sess_legacy_1", nil)
 	memberReq = memberReq.WithContext(ContextWithCaller(memberReq.Context(), "uid-member", "member@example.com", "member"))
 	memberRec := httptest.NewRecorder()
 	handler.ServeHTTP(memberRec, memberReq)
-	if memberRec.Code != http.StatusForbidden {
-		t.Errorf("member GET legacy session status = %d, want %d", memberRec.Code, http.StatusForbidden)
+	if memberRec.Code != http.StatusNotFound {
+		t.Errorf("member GET legacy session status = %d, want %d", memberRec.Code, http.StatusNotFound)
+	}
+	if strings.TrimSpace(memberRec.Body.String()) != "session not found" {
+		t.Errorf("member GET legacy session body = %q, want %q", strings.TrimSpace(memberRec.Body.String()), "session not found")
 	}
 
 	memberListReq := httptest.NewRequest(http.MethodGet, "/api/sessions", nil)
@@ -1266,7 +1281,7 @@ func TestSessionTranscriptSharing(t *testing.T) {
 		t.Fatalf("UploadWAV failed: %v", err)
 	}
 
-	// Non-owner User B cannot share User A's session
+	// Non-owner User B cannot share User A's session (uniform 404 since User B has no read access)
 	shareReq := asCaller(
 		httptest.NewRequest(http.MethodPatch, "/api/sessions/sess_shared_1/sharing", bytes.NewReader([]byte(`{"shared_with":["b@example.com"]}`))),
 		"uid-b", "b@example.com", "member",
@@ -1274,8 +1289,11 @@ func TestSessionTranscriptSharing(t *testing.T) {
 	shareReq.Header.Set("Content-Type", "application/json")
 	shareRec := httptest.NewRecorder()
 	handler.ServeHTTP(shareRec, shareReq)
-	if shareRec.Code != http.StatusForbidden {
-		t.Fatalf("non-owner PATCH /sharing status = %d, want %d", shareRec.Code, http.StatusForbidden)
+	if shareRec.Code != http.StatusNotFound {
+		t.Fatalf("non-owner PATCH /sharing status = %d, want %d", shareRec.Code, http.StatusNotFound)
+	}
+	if strings.TrimSpace(shareRec.Body.String()) != "session not found" {
+		t.Fatalf("non-owner PATCH /sharing body = %q, want %q", strings.TrimSpace(shareRec.Body.String()), "session not found")
 	}
 
 	// Owner User A shares sess_shared_1 with User B (testing normalization, dedup, and omitting owner email)
@@ -1357,15 +1375,18 @@ func TestSessionTranscriptSharing(t *testing.T) {
 		})
 	}
 
-	// Unshared User C still cannot list or read sess_shared_1
+	// Unshared User C still cannot list or read sess_shared_1 (uniform 404)
 	cGetReq := asCaller(httptest.NewRequest(http.MethodGet, "/api/sessions/sess_shared_1", nil), "uid-c", "c@example.com", "member")
 	cGetRec := httptest.NewRecorder()
 	handler.ServeHTTP(cGetRec, cGetReq)
-	if cGetRec.Code != http.StatusForbidden {
-		t.Errorf("unshared User C GET status = %d, want %d", cGetRec.Code, http.StatusForbidden)
+	if cGetRec.Code != http.StatusNotFound {
+		t.Errorf("unshared User C GET status = %d, want %d", cGetRec.Code, http.StatusNotFound)
+	}
+	if strings.TrimSpace(cGetRec.Body.String()) != "session not found" {
+		t.Errorf("unshared User C GET body = %q, want %q", strings.TrimSpace(cGetRec.Body.String()), "session not found")
 	}
 
-	// Owner revokes sharing -> User B immediately loses access
+	// Owner revokes sharing -> User B immediately loses access (uniform 404)
 	revokeReq := asCaller(
 		httptest.NewRequest(http.MethodPatch, "/api/sessions/sess_shared_1/sharing", bytes.NewReader([]byte(`{"shared_with":[]}`))),
 		"uid-a", "a@example.com", "member",
@@ -1380,8 +1401,11 @@ func TestSessionTranscriptSharing(t *testing.T) {
 	bAfterReq := asCaller(httptest.NewRequest(http.MethodGet, "/api/sessions/sess_shared_1", nil), "uid-b", "b@example.com", "member")
 	bAfterRec := httptest.NewRecorder()
 	handler.ServeHTTP(bAfterRec, bAfterReq)
-	if bAfterRec.Code != http.StatusForbidden {
-		t.Errorf("revoked User B GET status = %d, want %d", bAfterRec.Code, http.StatusForbidden)
+	if bAfterRec.Code != http.StatusNotFound {
+		t.Errorf("revoked User B GET status = %d, want %d", bAfterRec.Code, http.StatusNotFound)
+	}
+	if strings.TrimSpace(bAfterRec.Body.String()) != "session not found" {
+		t.Errorf("revoked User B GET body = %q, want %q", strings.TrimSpace(bAfterRec.Body.String()), "session not found")
 	}
 
 	// Malformed recipient entries in PATCH /sharing are rejected with 400
@@ -1457,12 +1481,15 @@ func TestLegacySessionSharedWithNonAdmin(t *testing.T) {
 		t.Fatalf("UploadWAV failed: %v", err)
 	}
 
-	// Before sharing, non-admin member gets 403
+	// Before sharing, non-admin member gets uniform 404
 	preReq := asCaller(httptest.NewRequest(http.MethodGet, "/api/sessions/sess_legacy_shared", nil), "uid-member", "member@example.com", "member")
 	preRec := httptest.NewRecorder()
 	mux.ServeHTTP(preRec, preReq)
-	if preRec.Code != http.StatusForbidden {
-		t.Fatalf("unshared member GET legacy session status = %d, want %d", preRec.Code, http.StatusForbidden)
+	if preRec.Code != http.StatusNotFound {
+		t.Fatalf("unshared member GET legacy session status = %d, want %d", preRec.Code, http.StatusNotFound)
+	}
+	if strings.TrimSpace(preRec.Body.String()) != "session not found" {
+		t.Fatalf("unshared member GET legacy session body = %q, want %q", strings.TrimSpace(preRec.Body.String()), "session not found")
 	}
 
 	// Admin shares legacy session with non-admin member via PATCH /api/sessions/{id}/sharing
@@ -1525,12 +1552,15 @@ func TestLegacySessionSharedWithNonAdmin(t *testing.T) {
 		t.Errorf("shared member PATCH /sharing legacy session status = %d, want %d", reshareRec.Code, http.StatusForbidden)
 	}
 
-	// Unshared non-admin still gets 403
+	// Unshared non-admin still gets uniform 404
 	otherReq := asCaller(httptest.NewRequest(http.MethodGet, "/api/sessions/sess_legacy_shared", nil), "uid-other", "other@example.com", "member")
 	otherRec := httptest.NewRecorder()
 	mux.ServeHTTP(otherRec, otherReq)
-	if otherRec.Code != http.StatusForbidden {
-		t.Errorf("unshared non-admin GET legacy session status = %d, want %d", otherRec.Code, http.StatusForbidden)
+	if otherRec.Code != http.StatusNotFound {
+		t.Errorf("unshared non-admin GET legacy session status = %d, want %d", otherRec.Code, http.StatusNotFound)
+	}
+	if strings.TrimSpace(otherRec.Body.String()) != "session not found" {
+		t.Errorf("unshared non-admin GET legacy session body = %q, want %q", strings.TrimSpace(otherRec.Body.String()), "session not found")
 	}
 }
 
@@ -2197,11 +2227,14 @@ func TestHandleGetSession_ParallelReadsAndAuthCancel(t *testing.T) {
 		mux.ServeHTTP(rec, req)
 		elapsed := time.Since(start)
 
-		if rec.Code != http.StatusForbidden {
-			t.Fatalf("status = %d, want %d", rec.Code, http.StatusForbidden)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("status = %d, want %d", rec.Code, http.StatusNotFound)
+		}
+		if strings.TrimSpace(rec.Body.String()) != "session not found" {
+			t.Errorf("body = %q, want %q", strings.TrimSpace(rec.Body.String()), "session not found")
 		}
 		if !store.segmentsCanceled.Load() {
-			t.Errorf("expected GetSegments to be canceled on forbidden session")
+			t.Errorf("expected GetSegments to be canceled on unauthorized session")
 		}
 		if elapsed >= 150*time.Millisecond {
 			t.Errorf("elapsed = %v, expected fast cancellation", elapsed)
@@ -4091,3 +4124,270 @@ func TestWebSPASecurityHeadersAndSRI(t *testing.T) {
 	}
 }
 
+func TestUniformSessionNotFoundPreventsEnumeration(t *testing.T) {
+	ctx := t.Context()
+	store := NewMemoryStore()
+	audioStore := &NoopAudioStore{}
+	server := NewServer(store, audioStore, nil, nil, nil, nil, web.DefaultWebConfig)
+	handler := server.protectedRoutes()
+
+	if err := store.SaveSession(ctx, &Session{
+		ID:         "sess_alice_private",
+		OwnerUID:   "uid-alice",
+		OwnerEmail: "alice@example.com",
+		Title:      "Alice Private",
+		Status:     StatusCompleted,
+	}); err != nil {
+		t.Fatalf("SaveSession(sess_alice_private) error = %v", err)
+	}
+
+	doReq := func(method, path string, body []byte) (int, string) {
+		var rBody io.Reader
+		if body != nil {
+			rBody = bytes.NewReader(body)
+		}
+		req := httptest.NewRequest(method, path, rBody)
+		req = req.WithContext(ContextWithCaller(req.Context(), "uid-bob", "bob@example.com", "member"))
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec.Code, strings.TrimSpace(rec.Body.String())
+	}
+
+	cases := []struct {
+		name        string
+		method      string
+		missingPath string
+		foreignPath string
+		missingBody []byte
+		foreignBody []byte
+	}{
+		{
+			name:        "GET_session",
+			method:      http.MethodGet,
+			missingPath: "/api/sessions/nonexistent_id",
+			foreignPath: "/api/sessions/sess_alice_private",
+		},
+		{
+			name:        "DELETE_session",
+			method:      http.MethodDelete,
+			missingPath: "/api/sessions/nonexistent_id",
+			foreignPath: "/api/sessions/sess_alice_private",
+		},
+		{
+			name:        "POST_reprocess",
+			method:      http.MethodPost,
+			missingPath: "/api/sessions/nonexistent_id/reprocess",
+			foreignPath: "/api/sessions/sess_alice_private/reprocess",
+		},
+		{
+			name:        "PATCH_speakers",
+			method:      http.MethodPatch,
+			missingPath: "/api/sessions/nonexistent_id/speakers",
+			foreignPath: "/api/sessions/sess_alice_private/speakers",
+			missingBody: []byte(`{"speaker_labels":{"0":"Bob"}}`),
+			foreignBody: []byte(`{"speaker_labels":{"0":"Bob"}}`),
+		},
+		{
+			name:        "PATCH_sharing",
+			method:      http.MethodPatch,
+			missingPath: "/api/sessions/nonexistent_id/sharing",
+			foreignPath: "/api/sessions/sess_alice_private/sharing",
+			missingBody: []byte(`{"shared_with":["bob@example.com"]}`),
+			foreignBody: []byte(`{"shared_with":["bob@example.com"]}`),
+		},
+		{
+			name:        "GET_audio",
+			method:      http.MethodGet,
+			missingPath: "/api/sessions/nonexistent_id/audio",
+			foreignPath: "/api/sessions/sess_alice_private/audio",
+		},
+		{
+			name:        "POST_resolve_duplicate_delete",
+			method:      http.MethodPost,
+			missingPath: "/api/sessions/resolve-duplicate",
+			foreignPath: "/api/sessions/resolve-duplicate",
+			missingBody: []byte(`{"keep_ids":[],"delete_ids":["nonexistent_id"]}`),
+			foreignBody: []byte(`{"keep_ids":[],"delete_ids":["sess_alice_private"]}`),
+		},
+		{
+			name:        "POST_resolve_duplicate_keep",
+			method:      http.MethodPost,
+			missingPath: "/api/sessions/resolve-duplicate",
+			foreignPath: "/api/sessions/resolve-duplicate",
+			missingBody: []byte(`{"keep_ids":["nonexistent_id"],"delete_ids":[]}`),
+			foreignBody: []byte(`{"keep_ids":["sess_alice_private"],"delete_ids":[]}`),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			missingCode, missingBody := doReq(tc.method, tc.missingPath, tc.missingBody)
+			foreignCode, foreignBody := doReq(tc.method, tc.foreignPath, tc.foreignBody)
+
+			if missingCode != http.StatusNotFound || foreignCode != http.StatusNotFound {
+				t.Errorf("codes: missing=%d foreign=%d, want both %d", missingCode, foreignCode, http.StatusNotFound)
+			}
+			if missingBody != "session not found" || foreignBody != "session not found" {
+				t.Errorf("bodies: missing=%q foreign=%q, want both %q", missingBody, foreignBody, "session not found")
+			}
+		})
+	}
+}
+
+type failingAudioStore struct {
+	AudioStore
+	downloadErr error
+}
+
+func (f *failingAudioStore) DownloadWAV(ctx context.Context, sessionID string) (io.ReadCloser, int64, error) {
+	if f.downloadErr != nil {
+		return nil, 0, f.downloadErr
+	}
+	return f.AudioStore.DownloadWAV(ctx, sessionID)
+}
+
+func TestHTTPErrorsSanitizedAndLoggedServerSide(t *testing.T) {
+	ctx := t.Context()
+
+	var logBuf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(origOut)
+
+	t.Run("missing_audio_and_unconfigured_gemini", func(t *testing.T) {
+		logBuf.Reset()
+		store := NewMemoryStore()
+		audioStore := &NoopAudioStore{}
+		server := NewServer(store, audioStore, nil, nil, nil, nil, web.DefaultWebConfig)
+		handler := server.protectedRoutes()
+
+		_ = store.SaveSession(ctx, &Session{
+			ID:         "sess_alice_err",
+			OwnerUID:   "uid-alice",
+			OwnerEmail: "alice@example.com",
+			Status:     StatusCompleted,
+		})
+
+		// 1. GET /audio when missing from NoopAudioStore must return generic 404
+		req := httptest.NewRequest(http.MethodGet, "/api/sessions/sess_alice_err/audio", nil)
+		req = req.WithContext(ContextWithCaller(req.Context(), "uid-alice", "alice@example.com", "member"))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("GET /audio status = %d, want %d", rec.Code, http.StatusNotFound)
+		}
+		if strings.Contains(rec.Body.String(), "audio not found in memory store") {
+			t.Errorf("GET /audio leaked internal error: %q", rec.Body.String())
+		}
+		if strings.TrimSpace(rec.Body.String()) != "audio not found" {
+			t.Errorf("GET /audio body = %q, want %q", strings.TrimSpace(rec.Body.String()), "audio not found")
+		}
+
+		// 2. POST /reprocess when audio missing must return generic 404
+		req = httptest.NewRequest(http.MethodPost, "/api/sessions/sess_alice_err/reprocess", nil)
+		req = req.WithContext(ContextWithCaller(req.Context(), "uid-alice", "alice@example.com", "member"))
+		rec = httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("POST /reprocess status = %d, want %d", rec.Code, http.StatusNotFound)
+		}
+		if strings.Contains(rec.Body.String(), "audio not found in memory store") {
+			t.Errorf("POST /reprocess leaked internal error: %q", rec.Body.String())
+		}
+
+		// 3. POST /audio (sync) with nil GeminiClient must return generic 500
+		req = httptest.NewRequest(http.MethodPost, "/api/sessions/sess_alice_err/audio", bytes.NewReader(make([]byte, 44)))
+		req = req.WithContext(ContextWithCaller(req.Context(), "uid-alice", "alice@example.com", "member"))
+		rec = httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("POST /audio status = %d, want %d", rec.Code, http.StatusInternalServerError)
+		}
+		if strings.Contains(rec.Body.String(), "gemini client is not configured") {
+			t.Errorf("POST /audio leaked internal error: %q", rec.Body.String())
+		}
+		if strings.TrimSpace(rec.Body.String()) != "diarization failed" {
+			t.Errorf("POST /audio body = %q, want %q", strings.TrimSpace(rec.Body.String()), "diarization failed")
+		}
+
+		// 4. POST /reprocess (sync) with nil GeminiClient must return generic 500
+		_, _ = audioStore.UploadWAV(ctx, "sess_alice_err", make([]byte, 44))
+		req = httptest.NewRequest(http.MethodPost, "/api/sessions/sess_alice_err/reprocess", nil)
+		req = req.WithContext(ContextWithCaller(req.Context(), "uid-alice", "alice@example.com", "member"))
+		rec = httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("POST /reprocess (nil gemini) status = %d, want %d", rec.Code, http.StatusInternalServerError)
+		}
+		if strings.Contains(rec.Body.String(), "gemini client is not configured") {
+			t.Errorf("POST /reprocess leaked internal error: %q", rec.Body.String())
+		}
+
+		logs := logBuf.String()
+		if !strings.Contains(logs, "audio not found in memory store") || !strings.Contains(logs, "gemini client is not configured") {
+			t.Errorf("expected server logs to record underlying errors, got: %s", logs)
+		}
+	})
+
+	t.Run("backend_store_and_gcs_errors_return_500_without_leaking", func(t *testing.T) {
+		logBuf.Reset()
+		store := newDelayedStore(0, 0, 0)
+		_ = store.MemoryStore.SaveSession(ctx, &Session{
+			ID:         "sess_backend_err",
+			OwnerUID:   "uid-alice",
+			OwnerEmail: "alice@example.com",
+			Status:     StatusCompleted,
+		})
+		audioErr := errors.New("failed creating reader for sessions/sess_backend_err/audio.wav: gs://secret-prod-bucket permission denied")
+		audioStore := &failingAudioStore{AudioStore: &NoopAudioStore{}, downloadErr: audioErr}
+		server := NewServer(store, audioStore, nil, nil, nil, nil, web.DefaultWebConfig)
+		handler := server.protectedRoutes()
+
+		// 1. Backend AudioStore failure -> 500 without bucket/object details
+		req := httptest.NewRequest(http.MethodGet, "/api/sessions/sess_backend_err/audio", nil)
+		req = req.WithContext(ContextWithCaller(req.Context(), "uid-alice", "alice@example.com", "member"))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("GET /audio backend error status = %d, want %d", rec.Code, http.StatusInternalServerError)
+		}
+		if strings.Contains(rec.Body.String(), "secret-prod-bucket") {
+			t.Errorf("GET /audio leaked GCS error: %q", rec.Body.String())
+		}
+
+		// 2. Backend Store.SaveSession failure on PATCH /sharing -> 500 without Firestore details
+		store.saveSessionErr = errors.New("rpc error: code = Unavailable desc = projects/prod-proj-123/databases/(default)/documents/omi_sessions")
+		req = httptest.NewRequest(http.MethodPatch, "/api/sessions/sess_backend_err/sharing", strings.NewReader(`{"shared_with":["bob@example.com"]}`))
+		req = req.WithContext(ContextWithCaller(req.Context(), "uid-alice", "alice@example.com", "member"))
+		req.Header.Set("Content-Type", "application/json")
+		rec = httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("PATCH /sharing backend error status = %d, want %d", rec.Code, http.StatusInternalServerError)
+		}
+		if strings.Contains(rec.Body.String(), "prod-proj-123") || strings.Contains(rec.Body.String(), "omi_sessions") {
+			t.Errorf("PATCH /sharing leaked Firestore error: %q", rec.Body.String())
+		}
+
+		// 3. Backend Store.GetSession failure -> 500 (not 404) without Firestore details
+		store.getSessionErr = errors.New("failed to get session from firestore: rpc error: code = Internal desc = projects/prod-proj-123")
+		req = httptest.NewRequest(http.MethodGet, "/api/sessions/sess_backend_err", nil)
+		req = req.WithContext(ContextWithCaller(req.Context(), "uid-alice", "alice@example.com", "member"))
+		rec = httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("GET /sessions backend error status = %d, want %d", rec.Code, http.StatusInternalServerError)
+		}
+		if strings.Contains(rec.Body.String(), "prod-proj-123") {
+			t.Errorf("GET /sessions leaked Firestore error: %q", rec.Body.String())
+		}
+
+		logs := logBuf.String()
+		if !strings.Contains(logs, "secret-prod-bucket") || !strings.Contains(logs, "prod-proj-123") {
+			t.Errorf("expected server logs to capture backend errors, got: %s", logs)
+		}
+	})
+}
