@@ -150,11 +150,15 @@ service/
 infra/
 ├── .env.template                  # Environment configuration template
 ├── authorize-user.sh              # Adds/removes emails in Firestore authorized_users allowlist
+├── backfill-owner.sh              # Backfills owner_uid onto legacy omi_sessions docs before rollout
 ├── deploy.sh                      # Cloud Run deployment script (dedicated SA, min-instances=0, 3600s timeout)
+├── firestore.indexes.json         # Composite indexes for (owner_uid ASC, created_at DESC) & (shared_with CONTAINS, created_at DESC)
 ├── postflight.sh                  # Post-deployment health, auth, Firestore, and GCS verification
-├── preflight.sh                   # Pre-deployment validation checks
-└── setup.sh                       # GCP API enablement, SA/IAM binding, Firestore DB, and GCS bucket creation
+├── preflight.sh                   # Pre-deployment validation checks (including composite index readiness)
+└── setup.sh                       # GCP API enablement, SA/IAM binding, Firestore DB/indexes, and GCS bucket creation
 ```
+
+> **Pre-Rollout Migration (`infra/backfill-owner.sh`)**: `FirestoreStore.ListSessions` runs parallel bounded indexed queries on `owner_uid` and `shared_with` (plus `owner_uid == ""` for admins) instead of scanning the full `omi_sessions` collection, with a graceful `codes.FailedPrecondition` fallback to a bounded `created_at DESC` scan (logging a warning) so upgrades stay zero-downtime if indexes are still `CREATING`. Because `Where("owner_uid", "==", "")` does not match legacy documents that omit `owner_uid` (`firestore:"owner_uid,omitempty"`), run `./infra/backfill-owner.sh --owner-uid <firebase-uid> [--owner-email <email>]` before deploying to environments with unmigrated legacy sessions, and ensure both composite indexes in `infra/firestore.indexes.json` are `READY` (`make setup && make preflight`).
 
 ---
 

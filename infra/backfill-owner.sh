@@ -5,6 +5,12 @@ set -euo pipefail
 # Stamps owner_uid (and optional owner_email) onto existing omi_sessions documents
 # in Firestore that do not yet have an owner_uid field.
 #
+# Pre-rollout requirement:
+#   FirestoreStore.ListSessions uses indexed queries including Where("owner_uid", "==", "")
+#   for admin legacy visibility, which does NOT match documents that omit the owner_uid field
+#   (due to `firestore:"owner_uid,omitempty"`). Run this script before deploying to environments
+#   that still contain unmigrated legacy documents.
+#
 # Usage:
 #   ./backfill-owner.sh --owner-uid <firebase-uid> [--owner-email <email>] [--dry-run]
 

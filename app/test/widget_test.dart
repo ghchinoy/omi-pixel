@@ -435,7 +435,7 @@ void main() {
   });
 
   group('Localhost Cleartext Audio & Playback Error Tests', () {
-    test('AndroidManifest references network_security_config allowing cleartext only for localhost and 127.0.0.1', () {
+    test('AndroidManifest references release-strict network_security_config with debug-only loopback override', () {
       final manifest = File('android/app/src/main/AndroidManifest.xml').readAsStringSync();
       expect(
         manifest,
@@ -450,13 +450,21 @@ void main() {
       expect(profileManifest, isNot(contains('networkSecurityConfig')));
       expect(profileManifest, isNot(contains('usesCleartextTraffic')));
 
-      final configFile = File('android/app/src/main/res/xml/network_security_config.xml');
-      expect(configFile.existsSync(), isTrue);
-      final config = configFile.readAsStringSync();
-      expect(config, contains('<base-config cleartextTrafficPermitted="false"'));
-      expect(config, contains('<domain-config cleartextTrafficPermitted="true">'));
-      expect(config, contains('<domain includeSubdomains="false">localhost</domain>'));
-      expect(config, contains('<domain includeSubdomains="false">127.0.0.1</domain>'));
+      final releaseConfigFile = File('android/app/src/main/res/xml/network_security_config.xml');
+      expect(releaseConfigFile.existsSync(), isTrue);
+      final releaseConfig = releaseConfigFile.readAsStringSync();
+      expect(releaseConfig, contains('<base-config cleartextTrafficPermitted="false"'));
+      expect(releaseConfig, isNot(contains('cleartextTrafficPermitted="true"')));
+
+      final debugConfigFile = File('android/app/src/debug/res/xml/network_security_config.xml');
+      expect(debugConfigFile.existsSync(), isTrue);
+      final debugConfig = debugConfigFile.readAsStringSync();
+      expect(debugConfig, contains('<base-config cleartextTrafficPermitted="false"'));
+      expect(debugConfig, contains('<domain-config cleartextTrafficPermitted="true">'));
+      expect(debugConfig, contains('<domain includeSubdomains="false">localhost</domain>'));
+      expect(debugConfig, contains('<domain includeSubdomains="false">127.0.0.1</domain>'));
+      expect(debugConfig, contains('<domain includeSubdomains="false">::1</domain>'));
+      expect(debugConfig, contains('<domain includeSubdomains="false">10.0.2.2</domain>'));
     });
 
     testWidgets('SessionDetailScreen logs audio load failure to DiagnosticLogService and Retry restores playback', (WidgetTester tester) async {

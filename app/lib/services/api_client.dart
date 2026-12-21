@@ -7,6 +7,7 @@ import '../models/backend_access_status.dart';
 import '../models/segment.dart';
 import '../models/session.dart';
 import 'auth_service.dart';
+import 'backend_url_validator.dart';
 import 'diagnostic_log_service.dart';
 import 'settings_service.dart';
 
@@ -142,8 +143,21 @@ class ApiClient {
     }
 
     final email = emailOverride ?? AuthService.instance.currentUser?.email;
+    final validation = BackendUrlValidator.validate(baseUrl);
+    if (!validation.isValid || validation.normalizedUrl == null) {
+      return ApiResult<Session>(
+        accessStatus: BackendAccessStatus.networkError(
+          email: email,
+          message: validation.errorMessage ?? 'Invalid backend URL.',
+        ),
+      );
+    }
+
     try {
-      final url = Uri.parse('$baseUrl/api/sessions');
+      final url = BackendUrlValidator.buildEndpointUri(
+        validation.normalizedUrl!,
+        '/api/sessions',
+      );
       final body = jsonEncode({
         'id': session.id,
         'device_id': session.deviceId,
@@ -224,6 +238,12 @@ class ApiClient {
     if (baseUrl.isEmpty) {
       return const AudioUploadResult(error: 'Cloud Run URL is not configured.');
     }
+    final validation = BackendUrlValidator.validate(baseUrl);
+    if (!validation.isValid || validation.normalizedUrl == null) {
+      return AudioUploadResult(
+        error: validation.errorMessage ?? 'Invalid backend URL.',
+      );
+    }
     if (wavFile == null && wavBytes == null) {
       return const AudioUploadResult(error: 'No WAV audio provided for upload.');
     }
@@ -231,10 +251,14 @@ class ApiClient {
     final shouldSummarize = summary ?? SettingsService.instance.generateSummary;
     final selectedSummaryModel = summaryModel ?? SettingsService.instance.summaryModel;
     final selectedMode = mode ?? SettingsService.instance.liveTranscriptionMode;
-    final url = Uri.parse(
-      '$baseUrl/api/sessions/$sessionId/audio?summary=$shouldSummarize'
-      '&summary_model=${Uri.encodeQueryComponent(selectedSummaryModel)}'
-      '&mode=${Uri.encodeQueryComponent(selectedMode)}',
+    final url = BackendUrlValidator.buildEndpointUri(
+      validation.normalizedUrl!,
+      '/api/sessions/$sessionId/audio',
+      queryParameters: {
+        'summary': '$shouldSummarize',
+        'summary_model': selectedSummaryModel,
+        'mode': selectedMode,
+      },
     );
     final getToken = tokenProvider ?? ({bool forceRefresh = false}) => AuthService.instance.getIdToken(forceRefresh: forceRefresh);
     final doSend = sendRequest ??
@@ -340,8 +364,21 @@ class ApiClient {
     }
 
     final email = emailOverride ?? AuthService.instance.currentUser?.email;
+    final validation = BackendUrlValidator.validate(baseUrl);
+    if (!validation.isValid || validation.normalizedUrl == null) {
+      return ApiResult<List<Session>>(
+        accessStatus: BackendAccessStatus.networkError(
+          email: email,
+          message: validation.errorMessage ?? 'Invalid backend URL.',
+        ),
+      );
+    }
+
     try {
-      final url = Uri.parse('$baseUrl/api/sessions');
+      final url = BackendUrlValidator.buildEndpointUri(
+        validation.normalizedUrl!,
+        '/api/sessions',
+      );
       final getFn = httpGet ??
           (Uri u, {Map<String, String>? headers}) =>
               http.get(u, headers: headers).timeout(const Duration(seconds: 10));
@@ -400,8 +437,21 @@ class ApiClient {
     }
 
     final email = emailOverride ?? AuthService.instance.currentUser?.email;
+    final validation = BackendUrlValidator.validate(baseUrl);
+    if (!validation.isValid || validation.normalizedUrl == null) {
+      return ApiResult<Session>(
+        accessStatus: BackendAccessStatus.networkError(
+          email: email,
+          message: validation.errorMessage ?? 'Invalid backend URL.',
+        ),
+      );
+    }
+
     try {
-      final url = Uri.parse('$baseUrl/api/sessions/$sessionId');
+      final url = BackendUrlValidator.buildEndpointUri(
+        validation.normalizedUrl!,
+        '/api/sessions/$sessionId',
+      );
       final getFn = httpGet ??
           (Uri u, {Map<String, String>? headers}) =>
               http.get(u, headers: headers).timeout(const Duration(seconds: 10));
@@ -480,8 +530,22 @@ class ApiClient {
     }
 
     final email = emailOverride ?? AuthService.instance.currentUser?.email;
+    final validation = BackendUrlValidator.validate(baseUrl);
+    if (!validation.isValid || validation.normalizedUrl == null) {
+      return ApiResult<bool>(
+        data: false,
+        accessStatus: BackendAccessStatus.networkError(
+          email: email,
+          message: validation.errorMessage ?? 'Invalid backend URL.',
+        ),
+      );
+    }
+
     try {
-      final url = Uri.parse('$baseUrl/api/sessions/$sessionId/segments');
+      final url = BackendUrlValidator.buildEndpointUri(
+        validation.normalizedUrl!,
+        '/api/sessions/$sessionId/segments',
+      );
       final payload = <String, dynamic>{
         'title': title,
         'summary': summary,
@@ -527,19 +591,39 @@ class ApiClient {
     String sessionId, {
     bool? summary,
     String? summaryModel,
+    @visibleForTesting String? baseUrlOverride,
+    @visibleForTesting Future<String?> Function({bool forceRefresh})? tokenProvider,
+    @visibleForTesting
+    Future<http.Response> Function(Uri url, {Map<String, String>? headers})? httpPost,
   }) async {
-    if (!isConfigured) {
+    final baseUrl = baseUrlOverride ?? _baseUrl;
+    if (baseUrl.isEmpty) {
       return const AudioUploadResult(error: 'Cloud Run URL is not configured.');
+    }
+    final validation = BackendUrlValidator.validate(baseUrl);
+    if (!validation.isValid || validation.normalizedUrl == null) {
+      return AudioUploadResult(
+        error: validation.errorMessage ?? 'Invalid backend URL.',
+      );
     }
     final shouldSummarize = summary ?? SettingsService.instance.generateSummary;
     final selectedSummaryModel = summaryModel ?? SettingsService.instance.summaryModel;
     try {
-      final url = Uri.parse(
-        '$_baseUrl/api/sessions/$sessionId/reprocess?summary=$shouldSummarize&summary_model=${Uri.encodeQueryComponent(selectedSummaryModel)}',
+      final url = BackendUrlValidator.buildEndpointUri(
+        validation.normalizedUrl!,
+        '/api/sessions/$sessionId/reprocess',
+        queryParameters: {
+          'summary': '$shouldSummarize',
+          'summary_model': selectedSummaryModel,
+        },
       );
+      final postFn = httpPost ??
+          (Uri u, {Map<String, String>? headers}) =>
+              http.post(u, headers: headers).timeout(const Duration(minutes: 3));
       final resp = await _sendWithAuthRetry(
         'reprocessSession($sessionId)',
-        (headers) => http.post(url, headers: headers).timeout(const Duration(minutes: 3)),
+        (headers) => postFn(url, headers: headers),
+        tokenProvider: tokenProvider,
       );
       if (resp.statusCode == 200 || resp.statusCode == 202) {
         return AudioUploadResult(
@@ -557,13 +641,34 @@ class ApiClient {
   }
 
   /// Deletes a session, its segments, and its stored GCS audio on the backend.
-  Future<bool> deleteSession(String sessionId) async {
-    if (!isConfigured) return true;
+  Future<bool> deleteSession(
+    String sessionId, {
+    @visibleForTesting String? baseUrlOverride,
+    @visibleForTesting Future<String?> Function({bool forceRefresh})? tokenProvider,
+    @visibleForTesting
+    Future<http.Response> Function(Uri url, {Map<String, String>? headers})? httpDelete,
+  }) async {
+    final baseUrl = baseUrlOverride ?? _baseUrl;
+    if (baseUrl.isEmpty) return true;
+    final validation = BackendUrlValidator.validate(baseUrl);
+    if (!validation.isValid || validation.normalizedUrl == null) {
+      debugPrint(
+        '[ApiClient] deleteSession($sessionId) blocked: ${validation.errorMessage}',
+      );
+      return false;
+    }
     try {
-      final url = Uri.parse('$_baseUrl/api/sessions/$sessionId');
+      final url = BackendUrlValidator.buildEndpointUri(
+        validation.normalizedUrl!,
+        '/api/sessions/$sessionId',
+      );
+      final deleteFn = httpDelete ??
+          (Uri u, {Map<String, String>? headers}) =>
+              http.delete(u, headers: headers).timeout(const Duration(seconds: 15));
       final resp = await _sendWithAuthRetry(
         'deleteSession($sessionId)',
-        (headers) => http.delete(url, headers: headers).timeout(const Duration(seconds: 15)),
+        (headers) => deleteFn(url, headers: headers),
+        tokenProvider: tokenProvider,
       );
       if (resp.statusCode == 200 || resp.statusCode == 404) {
         return true;
