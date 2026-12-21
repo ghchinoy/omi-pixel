@@ -28,6 +28,7 @@ const (
 	orphanFirestoreSaveTimeout  = 15 * time.Second
 	defaultMaxSessionGenEntries = 4096
 	defaultMaxLiveSessions      = 6
+	liveReconnectSlotWait       = 500 * time.Millisecond
 	defaultLiveAudioMimeType    = "audio/pcm;rate=16000"
 )
 
@@ -111,6 +112,55 @@ func (lp *LiveProxy) releaseLiveSlot() {
 		return
 	}
 	<-lp.liveSem
+}
+
+// cancelPendingOrphanForReconnect cancels any pending orphan-recovery wait for
+// sessionID (or invalidates a prior disconnecting generation whose activeConns
+// already dropped to 0) so the old handler releases its liveSem slot and PCM
+// buffer immediately during same-session reconnect / 9-minute rotation.
+func (lp *LiveProxy) cancelPendingOrphanForReconnect(sessionID string) bool {
+	if sessionID == "" {
+		return false
+	}
+	lp.sessionMu.Lock()
+	defer lp.sessionMu.Unlock()
+
+	cancelled := false
+	if ch, ok := lp.orphanCancel[sessionID]; ok {
+		close(ch)
+		delete(lp.orphanCancel, sessionID)
+		cancelled = true
+	}
+	if lp.activeConns[sessionID] == 0 {
+		if _, hasGen := lp.sessionGen[sessionID]; hasGen {
+			delete(lp.sessionGen, sessionID)
+			cancelled = true
+		}
+	}
+	return cancelled
+}
+
+// acquireLiveSlot tries to acquire a liveSem slot immediately. If the semaphore
+// is full and sessionID has a pending orphan waiter (or disconnecting prior
+// handler), it cancels that waiter and waits briefly for the freed slot while
+// respecting ctx.Done().
+func (lp *LiveProxy) acquireLiveSlot(ctx context.Context, sessionID string) bool {
+	if lp.tryAcquireLiveSlot() {
+		return true
+	}
+	if !lp.cancelPendingOrphanForReconnect(sessionID) {
+		return false
+	}
+	timer := time.NewTimer(liveReconnectSlotWait)
+	defer timer.Stop()
+	select {
+	case lp.liveSem <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return false
+	}
 }
 
 func (lp *LiveProxy) registerLiveSession(sessionID string) uint64 {
@@ -410,7 +460,7 @@ func (lp *LiveProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !lp.tryAcquireLiveSlot() {
+	if !lp.acquireLiveSlot(r.Context(), clientSessionID) {
 		w.Header().Set("Retry-After", "5")
 		http.Error(w, "too many concurrent live sessions; please retry shortly", http.StatusTooManyRequests)
 		return

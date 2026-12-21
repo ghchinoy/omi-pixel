@@ -439,6 +439,183 @@ func TestLiveProxySemaphoreRejectsExcessConnections(t *testing.T) {
 	}
 }
 
+func TestLiveProxySameSessionReconnectAvoidsSelfLockout(t *testing.T) {
+	ctx := t.Context()
+	mockUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close(websocket.StatusNormalClosure, "done") }()
+
+		if _, _, err := conn.Read(r.Context()); err != nil {
+			return
+		}
+		if err := conn.Write(r.Context(), websocket.MessageText, []byte(`{"setupComplete":{"sessionId":"vertex-rotate-test"}}`)); err != nil {
+			return
+		}
+		for {
+			if _, _, err := conn.Read(r.Context()); err != nil {
+				return
+			}
+		}
+	}))
+	defer mockUpstream.Close()
+
+	store := NewMemoryStore()
+	if err := store.SaveSession(ctx, &Session{
+		ID:        "sess-rotate",
+		OwnerUID:  "dev-user-uid",
+		Status:    StatusRecording,
+		StartedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("SaveSession(sess-rotate) failed: %v", err)
+	}
+
+	vertexAuth := &VertexAuth{
+		tokenSource: oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "test-vertex-token"}),
+	}
+	liveProxy := NewLiveProxy(vertexAuth, "test-proj", "us", "gemini-transcribe-live-1")
+	liveProxy.upstreamURL = "ws" + strings.TrimPrefix(mockUpstream.URL, "http")
+	liveProxy.SetPersistence(store, &NoopAudioStore{})
+	liveProxy.orphanGracePeriod = 5 * time.Second
+	liveProxy.SetMaxLiveSessions(1)
+
+	auth, err := NewAuthenticator(ctx, "test-proj", store, true)
+	if err != nil {
+		t.Fatalf("NewAuthenticator failed: %v", err)
+	}
+	server := NewServer(store, &NoopAudioStore{}, nil, liveProxy, auth, nil, web.DefaultWebConfig)
+	handlerDone := make(chan struct{}, 8)
+	baseHandler := server.Routes()
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if r.URL.Path == "/api/live" {
+				handlerDone <- struct{}{}
+			}
+		}()
+		baseHandler.ServeHTTP(w, r)
+	}))
+	defer proxySrv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(proxySrv.URL, "http") + "/api/live?session=sess-rotate"
+	otherWSURL := "ws" + strings.TrimPrefix(proxySrv.URL, "http") + "/api/live?session=sess-other"
+
+	dialAndExpectReady := func(t *testing.T, url string) *websocket.Conn {
+		t.Helper()
+		conn, resp, err := websocket.Dial(ctx, url, nil)
+		if err != nil {
+			var status int
+			if resp != nil {
+				status = resp.StatusCode
+			}
+			t.Fatalf("websocket.Dial(%s) failed (status=%d): %v", url, status, err)
+		}
+		_, readyData, err := conn.Read(ctx)
+		if err != nil {
+			_ = conn.Close(websocket.StatusNormalClosure, "read failed")
+			t.Fatalf("conn.Read(ready) failed: %v", err)
+		}
+		if !bytes.Contains(readyData, []byte(`"ready"`)) {
+			_ = conn.Close(websocket.StatusNormalClosure, "unexpected event")
+			t.Fatalf("unexpected ready event: %s", string(readyData))
+		}
+		return conn
+	}
+
+	// 1. Connect conn1 for sess-rotate, send a PCM audio frame, then disconnect and
+	// immediately reconnect conn2 with the same session (9-minute rotation path).
+	conn1 := dialAndExpectReady(t, wsURL)
+	if err := conn1.Write(ctx, websocket.MessageText, []byte(`{"audio":"AAAA","mimeType":"audio/pcm;rate=16000"}`)); err != nil {
+		t.Fatalf("conn1.Write audio failed: %v", err)
+	}
+	_ = conn1.Close(websocket.StatusNormalClosure, "rotate")
+
+	reconnectStart := time.Now()
+	conn2 := dialAndExpectReady(t, wsURL)
+	if elapsed := time.Since(reconnectStart); elapsed >= 500*time.Millisecond {
+		t.Fatalf("immediate same-session reconnect took %s, want < 500ms", elapsed)
+	}
+
+	// Ensure conn1's handler exited cleanly (cancelled orphan recovery, did not sleep 5s).
+	select {
+	case <-handlerDone:
+	case <-time.After(1 * time.Second):
+		t.Fatal("timed out waiting for conn1 handler to exit after same-session reconnect")
+	}
+
+	// Verify sess-rotate was NOT falsely marked StatusFailed.
+	sess, err := store.GetSession(ctx, "sess-rotate")
+	if err != nil {
+		t.Fatalf("GetSession(sess-rotate) failed: %v", err)
+	}
+	if sess.Status != StatusRecording {
+		t.Fatalf("sess-rotate status = %q, want %q", sess.Status, StatusRecording)
+	}
+
+	// 2. While conn2 is active, a different session is still rejected with 429 immediately.
+	_, respOther, err := websocket.Dial(ctx, otherWSURL, nil)
+	if err == nil || respOther == nil || respOther.StatusCode != http.StatusTooManyRequests {
+		var status int
+		if respOther != nil {
+			status = respOther.StatusCode
+		}
+		t.Fatalf("other session dial status = %d (err=%v), want %d", status, err, http.StatusTooManyRequests)
+	}
+	<-handlerDone
+
+	// 3. Disconnect conn2, wait until conn2 is explicitly sleeping in orphanGracePeriod
+	// (orphanCancel populated), then reconnect conn3 and verify it still succeeds < 500ms.
+	_ = conn2.Close(websocket.StatusNormalClosure, "drop")
+	deadline := time.Now().Add(1 * time.Second)
+	for {
+		liveProxy.sessionMu.Lock()
+		_, hasWaiter := liveProxy.orphanCancel["sess-rotate"]
+		liveProxy.sessionMu.Unlock()
+		if hasWaiter {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for conn2 to enter orphanGracePeriod")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	reconnectStart2 := time.Now()
+	conn3 := dialAndExpectReady(t, wsURL)
+	if elapsed := time.Since(reconnectStart2); elapsed >= 500*time.Millisecond {
+		t.Fatalf("orphan-wait same-session reconnect took %s, want < 500ms", elapsed)
+	}
+	select {
+	case <-handlerDone:
+	case <-time.After(1 * time.Second):
+		t.Fatal("timed out waiting for conn2 handler to exit after orphan cancellation")
+	}
+
+	sess, err = store.GetSession(ctx, "sess-rotate")
+	if err != nil {
+		t.Fatalf("GetSession(sess-rotate) failed: %v", err)
+	}
+	if sess.Status != StatusRecording {
+		t.Fatalf("sess-rotate status after orphan-wait reconnect = %q, want %q", sess.Status, StatusRecording)
+	}
+
+	// Clean up conn3 without waiting for the full 5s orphan grace period.
+	_ = conn3.Close(websocket.StatusNormalClosure, "done")
+	cleanupDeadline := time.Now().Add(2 * time.Second)
+	for {
+		liveProxy.CancelPendingOrphanRecovery("sess-rotate")
+		select {
+		case <-handlerDone:
+			return
+		case <-time.After(5 * time.Millisecond):
+		}
+		if time.Now().After(cleanupDeadline) {
+			t.Fatal("timed out waiting for conn3 handler to finish")
+		}
+	}
+}
+
 func TestParsePositiveIntEnv(t *testing.T) {
 	t.Setenv("TEST_CAP_ENV_VALID", "12")
 	if got := parsePositiveIntEnv("TEST_CAP_ENV_VALID", 4); got != 12 {
