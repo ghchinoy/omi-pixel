@@ -8,6 +8,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.4] - 2026-12-21
+
+### Security
+- **Web SPA Security Headers, Per-Request CSP Nonce, SRI & Vendored Lustrous Bundle (`service/web/`)**: Added `withSecurityHeaders` (`X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`), per-request `RawURLEncoding` CSP nonce + `Content-Security-Policy` header (keeping Firebase `signInWithPopup` and Lit Shadow DOM working), live-verified SHA-384 Subresource Integrity (`integrity` + `crossorigin="anonymous"`) on all external CDN `<link>`/`<script>` tags, and a `go:embed`-vendored `@ghchinoy/lustrous-lit@0.3.1` ES module bundle served from `/static/` with `fs.Stat`-gated immutable caching and reproducible `service/web/vendor-lustrous.sh` / `make vendor-lustrous` tooling (#32).
+- **Centralized Session Access Checks & Error Sanitization (`service/`)**: Introduced `checkReadableSession`, `loadReadableSession`, `checkModifiableSession`, and `loadModifiableSession` with uniform `404 "session not found"` anti-enumeration, closed 3 fail-open `GetSession` auth paths in HTTP handlers plus the `LiveProxy.HandleWebSocket` `GetSession` path, and sanitized all internal Firestore, GCS, Gemini, and Vertex Live error details from HTTP & WebSocket error responses while retaining full server-side logs (#37, #40).
+- **HTTPS/WSS Transport Enforcement with Debug-Only Loopback Fallback (`app/`)**: Added `BackendUrlValidator` enforcing `https://` / `wss://` for all remote backend URLs across `SettingsService`, `ApiClient`, `AuthService`, `GeminiLiveService`, `SessionDetailScreen`, `SetupWizardScreen`, `SettingsScreen`, and `HomeScreen`, moved Android cleartext loopback rules (`localhost`, `127.0.0.1`, `::1`, `10.0.2.2`) into `app/android/app/src/debug/res/xml/network_security_config.xml`, and gated the Setup Wizard localhost hint on `kDebugMode` (#36).
+- **Least-Privilege CI & Enforced Tag Release Signing (`.github/workflows/`)**: Split tag release publishing into a dedicated `publish-release` job (`contents: write`), dropped write permissions from `flutter-android` PR/push CI, and enforced release keystore signing on `v*` tags across CI, Gradle (`-PrequireReleaseSigning=true`), and `apksigner` checks (#39).
+
+### Performance
+- **Parallel Indexed Firestore `ListSessions` with Zero-Downtime Fallback (`service/`, `infra/`)**: Replaced full-collection scans in `FirestoreStore.ListSessions` with bounded parallel indexed queries across `owner_uid` and `shared_with` (with graceful `codes.FailedPrecondition` fallback to a bounded `created_at DESC` scan while indexes build), added `(shared_with CONTAINS, created_at DESC)` index provisioning to `infra/setup.sh`, and added composite index readiness verification to `infra/preflight.sh` (#34).
+- **Bounded-Concurrency Duplicate Resolution (`service/`)**: Parallelized `handleResolveDuplicate` Phase 1 session reads and Phase 2 per-ID deletes (`DeleteSession` strictly before `DeleteWAV`) / keeps under an 8-worker pool with gRPC `codes.Canceled` handling and verified segment `BulkWriter` deletion before parent document deletion in `FirestoreStore.DeleteSession` (#38).
+
+### Added & Fixed
+- **Accessible `LustrousTheme` Tokens & Shared Feedback Helpers (`app/`)**: Added `subtleText`/`subtleIcon` tokens, `LustrousTheme.destructiveButtonStyle` (including disabled-state contrast), `showLustrousSnackBar` (with automatic semantic `SnackBarAction` contrast), and `LiveStatusDot` (honoring `disableAnimationsOf`), replacing all remaining hardcoded Material colors (#30).
+- **Web SPA Accessibility & Modal Error Fixes (`service/web/`)**: Restored Shadow DOM keyboard focus after saving speaker renames via `Enter` or **Save** (`updateComplete`-aware without stealing in-flight focus changes) (#29) and rendered duplicate resolution errors inside `#dup-dialog-error` above `.dup-actions` so errors are never hidden behind the top-layer `<dialog>` backdrop (#35).
+- **Infrastructure Teardown, Lifecycle Policies & Local FlutterFire Isolation (`infra/`, `Makefile`)**: Added dry-run-default `infra/teardown.sh` (`make teardown`), explicit `gcloud builds submit` + Artifact Registry image retention (`IMAGE_KEEP_COUNT=3`) and opt-in `AUDIO_RETENTION_DAYS=0` GCS lifecycle management in `infra/setup.sh` (#33), and updated `make configure-firebase` to write to gitignored `app/lib/firebase_options.local.dart` with `infra/test-sync-firebase-env.sh` (#31).
+
 ## [0.5.3] - 2026-12-20
 
 ### Added
@@ -190,7 +207,8 @@ _Initial release._
 - Audio playback cards with turn tap-to-seek synchronization on both mobile and web clients.
 - Infrastructure automation scripts (`infra/`) and top-level `Makefile`.
 
-[Unreleased]: https://github.com/ghchinoy/omi-pixel/compare/v0.5.3...HEAD
+[Unreleased]: https://github.com/ghchinoy/omi-pixel/compare/v0.5.4...HEAD
+[0.5.4]: https://github.com/ghchinoy/omi-pixel/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/ghchinoy/omi-pixel/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/ghchinoy/omi-pixel/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/ghchinoy/omi-pixel/compare/v0.5.0...v0.5.1
