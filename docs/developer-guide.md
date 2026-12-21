@@ -158,7 +158,7 @@ infra/
 └── setup.sh                       # GCP API enablement, SA/IAM binding, Firestore DB/indexes, and GCS bucket creation
 ```
 
-> **Pre-Rollout Migration (`infra/backfill-owner.sh`)**: `FirestoreStore.ListSessions` runs parallel bounded indexed queries on `owner_uid` and `shared_with` (plus `owner_uid == ""` for admins) instead of scanning the full `omi_sessions` collection. Because `Where("owner_uid", "==", "")` does not match legacy documents that omit `owner_uid` (`firestore:"owner_uid,omitempty"`), run `./infra/backfill-owner.sh --owner-uid <firebase-uid> [--owner-email <email>]` before deploying to environments with unmigrated legacy sessions, and ensure both composite indexes in `infra/firestore.indexes.json` are `READY` (`make setup && make preflight`).
+> **Pre-Rollout Migration (`infra/backfill-owner.sh`)**: `FirestoreStore.ListSessions` runs parallel bounded indexed queries on `owner_uid` and `shared_with` (plus `owner_uid == ""` for admins) instead of scanning the full `omi_sessions` collection, with a graceful `codes.FailedPrecondition` fallback to a bounded `created_at DESC` scan (logging a warning) so upgrades stay zero-downtime if indexes are still `CREATING`. Because `Where("owner_uid", "==", "")` does not match legacy documents that omit `owner_uid` (`firestore:"owner_uid,omitempty"`), run `./infra/backfill-owner.sh --owner-uid <firebase-uid> [--owner-email <email>]` before deploying to environments with unmigrated legacy sessions, and ensure both composite indexes in `infra/firestore.indexes.json` are `READY` (`make setup && make preflight`).
 
 ---
 

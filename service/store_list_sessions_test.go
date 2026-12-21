@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"slices"
 	"strings"
@@ -264,6 +266,7 @@ type fakeFirestoreServer struct {
 	queries        []*firestorepb.StructuredQuery
 	unfilteredScan bool
 	docsRead       int64
+	queryErr       func(*firestorepb.StructuredQuery) error
 }
 
 func newFakeFirestoreServer(docs []fakeStoredSession) *fakeFirestoreServer {
@@ -312,6 +315,12 @@ func (s *fakeFirestoreServer) stats() (queryCount int, docsRead int64, unfiltere
 	return len(s.queries), s.docsRead, s.unfilteredScan, cp
 }
 
+func (s *fakeFirestoreServer) setQueryErr(fn func(*firestorepb.StructuredQuery) error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.queryErr = fn
+}
+
 func (s *fakeFirestoreServer) RunQuery(req *firestorepb.RunQueryRequest, stream firestorepb.Firestore_RunQueryServer) error {
 	sq := req.GetStructuredQuery()
 
@@ -320,7 +329,14 @@ func (s *fakeFirestoreServer) RunQuery(req *firestorepb.RunQueryRequest, stream 
 	if sq.GetWhere() == nil {
 		s.unfilteredScan = true
 	}
+	errFn := s.queryErr
 	s.mu.Unlock()
+
+	if errFn != nil {
+		if err := errFn(sq); err != nil {
+			return err
+		}
+	}
 
 	var matched []fakeStoredSession
 	switch {
@@ -559,6 +575,151 @@ func TestFirestoreStoreListSessions_BoundedIndexedQueries(t *testing.T) {
 		qCount, docsRead, _, _ := fake.stats()
 		if qCount != 0 || docsRead != 0 {
 			t.Errorf("expected 0 queries and 0 docsRead for blank CallerUID, got queries=%d docsRead=%d", qCount, docsRead)
+		}
+	})
+}
+
+func TestFirestoreStoreListSessions_FailedPreconditionFallback(t *testing.T) {
+	baseTime := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	docs := []fakeStoredSession{
+		{session: Session{ID: "owned-1", OwnerUID: "uid-alice", CreatedAt: baseTime.Add(5 * time.Minute), AudioURL: "gs://b/1.wav"}},
+		{session: Session{ID: "shared-email", OwnerUID: "uid-bob", SharedWith: []string{"alice@example.com"}, CreatedAt: baseTime.Add(6 * time.Minute), SmartTranscript: "smart"}},
+		{session: Session{ID: "legacy-omitted", OwnerUID: "", CreatedAt: baseTime.Add(2 * time.Minute)}, explicitEmpty: false},
+		{session: Session{ID: "other-user", OwnerUID: "uid-charlie", CreatedAt: baseTime.Add(10 * time.Minute)}},
+	}
+
+	store, fake := newFakeFirestoreStore(t, docs)
+
+	failSharedIndex := func(sq *firestorepb.StructuredQuery) error {
+		if ff := sq.GetWhere().GetFieldFilter(); ff != nil && ff.GetField().GetFieldPath() == "shared_with" {
+			return status.Error(codes.FailedPrecondition, "The query requires an index (CREATING)")
+		}
+		return nil
+	}
+
+	t.Run("falls_back_with_warning_when_shared_with_index_missing", func(t *testing.T) {
+		fake.resetStats()
+		fake.setQueryErr(failSharedIndex)
+		t.Cleanup(func() { fake.setQueryErr(nil) })
+
+		var logBuf bytes.Buffer
+		prevOut := log.Writer()
+		log.SetOutput(&logBuf)
+		t.Cleanup(func() { log.SetOutput(prevOut) })
+
+		got, err := store.ListSessions(t.Context(), SessionFilter{
+			CallerUID:   "uid-alice",
+			CallerEmail: "alice@example.com",
+			IsAdmin:     false,
+		}, 10)
+		if err != nil {
+			t.Fatalf("ListSessions error = %v, want graceful fallback", err)
+		}
+
+		wantIDs := []string{"shared-email", "owned-1"}
+		if gotIDs := sessionIDs(got); !slices.Equal(gotIDs, wantIDs) {
+			t.Fatalf("fallback member sessions = %v, want %v", gotIDs, wantIDs)
+		}
+		if !got[0].HasSmartTranscript || !got[1].HasAudio {
+			t.Errorf("expected HasSmartTranscript on shared-email and HasAudio on owned-1")
+		}
+
+		logMsg := logBuf.String()
+		if !strings.Contains(logMsg, "WARNING") || !strings.Contains(logMsg, "FailedPrecondition") {
+			t.Errorf("expected loud warning log mentioning FailedPrecondition, got %q", logMsg)
+		}
+
+		_, _, unfiltered, queries := fake.stats()
+		if !unfiltered {
+			t.Fatalf("expected fallback scan query to be issued after FailedPrecondition")
+		}
+		var fallbackQuery *firestorepb.StructuredQuery
+		for _, q := range queries {
+			if q.GetWhere() == nil {
+				fallbackQuery = q
+			}
+		}
+		if fallbackQuery == nil {
+			t.Fatalf("fallback query not found in recorded queries")
+		}
+		wantScanLimit := int32(fallbackScanLimit(10))
+		if fallbackQuery.GetLimit() == nil || fallbackQuery.GetLimit().GetValue() != wantScanLimit {
+			t.Errorf("fallback query limit = %v, want %d", fallbackQuery.GetLimit(), wantScanLimit)
+		}
+		if len(fallbackQuery.GetOrderBy()) == 0 ||
+			fallbackQuery.GetOrderBy()[0].GetField().GetFieldPath() != "created_at" ||
+			fallbackQuery.GetOrderBy()[0].GetDirection() != firestorepb.StructuredQuery_DESCENDING {
+			t.Errorf("fallback query orderBy = %v, want created_at DESCENDING", fallbackQuery.GetOrderBy())
+		}
+	})
+
+	t.Run("admin_fallback_includes_omitted_owner_uid_legacy_docs", func(t *testing.T) {
+		fake.resetStats()
+		fake.setQueryErr(failSharedIndex)
+		t.Cleanup(func() { fake.setQueryErr(nil) })
+
+		var logBuf bytes.Buffer
+		prevOut := log.Writer()
+		log.SetOutput(&logBuf)
+		t.Cleanup(func() { log.SetOutput(prevOut) })
+
+		got, err := store.ListSessions(t.Context(), SessionFilter{
+			CallerUID:   "uid-alice",
+			CallerEmail: "alice@example.com",
+			IsAdmin:     true,
+		}, 10)
+		if err != nil {
+			t.Fatalf("ListSessions error = %v, want graceful fallback", err)
+		}
+
+		wantIDs := []string{"shared-email", "owned-1", "legacy-omitted"}
+		if gotIDs := sessionIDs(got); !slices.Equal(gotIDs, wantIDs) {
+			t.Fatalf("fallback admin sessions = %v, want %v", gotIDs, wantIDs)
+		}
+	})
+
+	t.Run("non_failed_precondition_error_does_not_fallback", func(t *testing.T) {
+		fake.resetStats()
+		fake.setQueryErr(func(sq *firestorepb.StructuredQuery) error {
+			if ff := sq.GetWhere().GetFieldFilter(); ff != nil && ff.GetField().GetFieldPath() == "shared_with" {
+				return status.Error(codes.PermissionDenied, "permission denied")
+			}
+			return nil
+		})
+		t.Cleanup(func() { fake.setQueryErr(nil) })
+
+		_, err := store.ListSessions(t.Context(), SessionFilter{
+			CallerUID:   "uid-alice",
+			CallerEmail: "alice@example.com",
+			IsAdmin:     false,
+		}, 10)
+		if err == nil {
+			t.Fatalf("expected error on PermissionDenied, got nil")
+		}
+		if code, ok := grpcStatusCode(err); !ok || code != codes.PermissionDenied {
+			t.Errorf("error code = (%v, %v), want (PermissionDenied, true); err=%v", code, ok, err)
+		}
+		_, _, unfiltered, _ := fake.stats()
+		if unfiltered {
+			t.Errorf("must not fall back to unfiltered scan on non-FailedPrecondition errors")
+		}
+	})
+
+	t.Run("fallback_scan_limit_bounds", func(t *testing.T) {
+		tests := []struct {
+			limit int
+			want  int
+		}{
+			{10, 500},
+			{50, 500},
+			{100, 1000},
+			{500, 2000},
+			{3000, 3000},
+		}
+		for _, tc := range tests {
+			if got := fallbackScanLimit(tc.limit); got != tc.want {
+				t.Errorf("fallbackScanLimit(%d) = %d, want %d", tc.limit, got, tc.want)
+			}
 		}
 	})
 }

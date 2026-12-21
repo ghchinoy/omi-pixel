@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"maps"
 	"slices"
 	"strconv"
@@ -28,6 +29,12 @@ const (
 	// maxSegmentsPerSession bounds per-session segment writes to protect Cloud Run memory,
 	// cap Firestore BulkWriter fan-out, and stay within 5-digit (%05d) segment document IDs.
 	maxSegmentsPerSession = 10000
+
+	// Bounded single-field created_at DESC scan limits used only as a zero-downtime
+	// fallback when composite indexes are missing or CREATING (codes.FailedPrecondition).
+	listSessionsFallbackScanMultiplier = 10
+	listSessionsFallbackScanMinDocs    = 500
+	listSessionsFallbackScanMaxDocs    = 2000
 )
 
 var ErrTooManySegments = errors.New("too many segments")
@@ -433,15 +440,39 @@ func buildSessionShareKeys(callerUID, callerEmail string) []string {
 	return keys
 }
 
+func grpcStatusCode(err error) (codes.Code, bool) {
+	var grpcStatus interface{ GRPCStatus() *status.Status }
+	if errors.As(err, &grpcStatus) {
+		return grpcStatus.GRPCStatus().Code(), true
+	}
+	return codes.OK, false
+}
+
 func isCanceledErr(err error) bool {
 	if errors.Is(err, context.Canceled) {
 		return true
 	}
-	var grpcStatus interface{ GRPCStatus() *status.Status }
-	if errors.As(err, &grpcStatus) {
-		return grpcStatus.GRPCStatus().Code() == codes.Canceled
+	code, ok := grpcStatusCode(err)
+	return ok && code == codes.Canceled
+}
+
+func isFailedPreconditionErr(err error) bool {
+	code, ok := grpcStatusCode(err)
+	return ok && code == codes.FailedPrecondition
+}
+
+func fallbackScanLimit(limit int) int {
+	scanLimit := limit * listSessionsFallbackScanMultiplier
+	if scanLimit < listSessionsFallbackScanMinDocs {
+		scanLimit = listSessionsFallbackScanMinDocs
 	}
-	return false
+	if scanLimit > listSessionsFallbackScanMaxDocs {
+		scanLimit = listSessionsFallbackScanMaxDocs
+	}
+	if scanLimit < limit {
+		scanLimit = limit
+	}
+	return scanLimit
 }
 
 type sessionBranchFetcher func(ctx context.Context) ([]*Session, error)
@@ -570,6 +601,47 @@ func (f *FirestoreStore) fetchSessionQuery(ctx context.Context, q firestore.Quer
 	return sessions, nil
 }
 
+// listSessionsFallbackScan performs a bounded single-field created_at DESC scan
+// (using Firestore's automatic single-field index) and filters in-process with
+// canReadSession. Used only as a zero-downtime fallback when composite indexes
+// are missing or CREATING (codes.FailedPrecondition).
+func (f *FirestoreStore) listSessionsFallbackScan(ctx context.Context, filter SessionFilter, limit int) ([]*Session, error) {
+	scanLimit := fallbackScanLimit(limit)
+	iter := f.client.Collection("omi_sessions").
+		OrderBy("created_at", firestore.Desc).
+		Limit(scanLimit).
+		Documents(ctx)
+	defer iter.Stop()
+
+	sessions := make([]*Session, 0, limit)
+	for {
+		doc, err := iter.Next()
+		if err == iterator.Done {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("error iterating sessions (fallback scan): %w", err)
+		}
+		var s Session
+		if err := doc.DataTo(&s); err != nil {
+			continue
+		}
+		if s.ID == "" && doc.Ref != nil {
+			s.ID = doc.Ref.ID
+		}
+		if !canReadSession(&s, filter.CallerUID, filter.CallerEmail, filter.IsAdmin) {
+			continue
+		}
+		s.HasAudio = s.AudioURL != ""
+		s.HasSmartTranscript = strings.TrimSpace(s.SmartTranscript) != ""
+		sessions = append(sessions, &s)
+		if len(sessions) >= limit {
+			break
+		}
+	}
+	return sessions, nil
+}
+
 func (f *FirestoreStore) ListSessions(ctx context.Context, filter SessionFilter, limit int) ([]*Session, error) {
 	normUID := strings.TrimSpace(filter.CallerUID)
 	if normUID == "" {
@@ -611,7 +683,12 @@ func (f *FirestoreStore) ListSessions(ctx context.Context, filter SessionFilter,
 		})
 	}
 
-	return listSessionsParallel(ctx, filter, limit, branches)
+	sessions, err := listSessionsParallel(ctx, filter, limit, branches)
+	if err != nil && isFailedPreconditionErr(err) {
+		log.Printf("[FirestoreStore] WARNING: ListSessions indexed query failed with FailedPrecondition (composite index missing or CREATING — run 'make setup' and verify 'make preflight'); falling back to bounded created_at DESC scan (limit=%d): %v", fallbackScanLimit(limit), err)
+		return f.listSessionsFallbackScan(ctx, filter, limit)
+	}
+	return sessions, err
 }
 
 func (f *FirestoreStore) SaveSegments(ctx context.Context, sessionID string, segs []Segment) error {

@@ -206,6 +206,9 @@ for label, spec in required:
       else
         fail "Composite index on 'omi_sessions' (shared_with CONTAINS, created_at DESC) not found. Run ./setup.sh to create it."
       fi
+
+      echo "       Note: Unmigrated legacy docs omitting owner_uid will not match Where(\"owner_uid\", \"==\", \"\")."
+      echo "             Run ./backfill-owner.sh --owner-uid <firebase-uid> [--owner-email <email>] before deploying to legacy environments."
     fi
   fi
 fi
