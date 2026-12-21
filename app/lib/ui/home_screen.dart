@@ -569,6 +569,7 @@ class _HomeScreenState extends State<HomeScreen> {
         if (cloudRunUrl.isNotEmpty || _setupBannerDismissed) {
           return const SizedBox.shrink();
         }
+        final hasLegacyInvalidUrl = SettingsService.instance.hasInvalidStoredCloudRunUrl;
         return Padding(
           padding: const EdgeInsets.only(bottom: 12.0),
           child: Card(
@@ -589,14 +590,18 @@ class _HomeScreenState extends State<HomeScreen> {
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         Text(
-                          'Backend not configured',
+                          hasLegacyInvalidUrl
+                              ? 'Backend URL requires HTTPS'
+                              : 'Backend not configured',
                           style: theme.textTheme.titleSmall?.copyWith(
                             fontWeight: FontWeight.bold,
                             color: theme.colorScheme.onPrimaryContainer,
                           ),
                         ),
                         Text(
-                          'Connect Cloud Run or local server to transcribe.',
+                          hasLegacyInvalidUrl
+                              ? 'Update your saved http:// URL to https:// to reconnect.'
+                              : 'Connect Cloud Run or local server to transcribe.',
                           style: theme.textTheme.bodySmall?.copyWith(
                             color: theme.colorScheme.onSurfaceVariant,
                           ),

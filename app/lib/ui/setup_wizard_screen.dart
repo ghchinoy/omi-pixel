@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../models/backend_access_status.dart';
 import '../services/auth_service.dart';
+import '../services/backend_url_validator.dart';
 import '../services/session_manager.dart';
 import '../services/settings_service.dart';
 import '../theme/lustrous_theme.dart';
@@ -96,13 +97,22 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
       return;
     }
 
+    final validation = BackendUrlValidator.validate(rawUrl);
+    if (!validation.isValid || validation.normalizedUrl == null) {
+      setState(() {
+        _step1Error = validation.errorMessage ?? 'Enter a valid https:// backend URL.';
+      });
+      return;
+    }
+    final normalizedUrl = validation.normalizedUrl!;
+
     setState(() {
       _connecting = true;
       _step1Error = null;
     });
 
     final result = await AuthService.instance.bootstrapFromBackend(
-      rawUrl,
+      normalizedUrl,
       httpGet: widget.httpGet,
       initializeFirebase: widget.initializeFirebase,
     );
@@ -127,7 +137,7 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
     }
 
     // Persist verified backend URL and mark onboarding complete
-    SettingsService.instance.cloudRunUrl = rawUrl;
+    SettingsService.instance.cloudRunUrl = normalizedUrl;
     SettingsService.instance.onboardingSkipped = true;
     if (result.authMode == BackendAuthMode.localNoAuth) {
       SessionManager.instance.refreshSessions();

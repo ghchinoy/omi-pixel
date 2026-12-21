@@ -10,6 +10,7 @@ import 'package:http/http.dart' as http;
 import '../models/device.dart';
 import '../services/audio_decoder.dart';
 import '../services/auth_service.dart';
+import '../services/backend_url_validator.dart';
 import '../services/ble_service.dart';
 import '../services/diagnostic_log_service.dart';
 import '../services/session_manager.dart';
@@ -71,6 +72,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
     });
     if (s.cloudRunUrl.isNotEmpty) {
       _fetchBackendVersion(s.cloudRunUrl);
+    } else if (s.hasInvalidStoredCloudRunUrl) {
+      _connectionStatusMessage =
+          'Your saved backend URL used insecure http:// and was disabled. Enter an https:// URL to reconnect.';
+      _connectionSuccess = false;
     }
     _checkBatteryOptimizationStatus();
   }
@@ -94,10 +99,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   Future<void> _fetchBackendVersion(String baseUrl) async {
     try {
-      final endpoint = AuthService.normalizeBaseUrl(baseUrl);
-      if (endpoint.isEmpty) return;
+      final validation = BackendUrlValidator.validate(baseUrl);
+      if (!validation.isValid || validation.normalizedUrl == null) return;
       final getter = widget.httpGet ?? (u) => http.get(u).timeout(const Duration(seconds: 5));
-      final resp = await getter(Uri.parse('$endpoint/api/health'));
+      final resp = await getter(
+        BackendUrlValidator.buildEndpointUri(validation.normalizedUrl!, '/api/health'),
+      );
       if (resp.statusCode == 200 && mounted) {
         final data = jsonDecode(resp.body) as Map<String, dynamic>;
         final ver = data['version'] as String?;
@@ -210,10 +217,32 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   Future<void> _saveSettings({bool popOnComplete = false}) async {
     if (_savingSettings) return;
+
+    final rawUrl = _cloudRunUrlController.text.trim();
+    String urlStr = '';
+    if (rawUrl.isNotEmpty) {
+      final validation = BackendUrlValidator.validate(rawUrl);
+      if (!validation.isValid || validation.normalizedUrl == null) {
+        final errMsg = validation.errorMessage ?? 'Enter a valid https:// backend URL.';
+        setState(() {
+          _connectionStatusMessage = errMsg;
+          _connectionSuccess = false;
+        });
+        final lustrous = LustrousColors.of(context);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(errMsg),
+            backgroundColor: lustrous.danger,
+          ),
+        );
+        return;
+      }
+      urlStr = validation.normalizedUrl!;
+    }
+
     setState(() => _savingSettings = true);
 
     final s = SettingsService.instance;
-    final urlStr = AuthService.normalizeBaseUrl(_cloudRunUrlController.text);
     s.cloudRunUrl = urlStr;
     s.preferredLanguage = _selectedLanguage;
     s.liveTranscriptionMode = _selectedLiveMode;
@@ -285,6 +314,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
       return;
     }
 
+    final validation = BackendUrlValidator.validate(urlStr);
+    if (!validation.isValid || validation.normalizedUrl == null) {
+      setState(() {
+        _connectionStatusMessage =
+            validation.errorMessage ?? 'Enter a valid https:// backend URL.';
+        _connectionSuccess = false;
+      });
+      return;
+    }
+    final normalizedUrl = validation.normalizedUrl!;
+
     setState(() {
       _testingConnection = true;
       _connectionStatusMessage = null;
@@ -292,7 +332,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
     try {
       final result = await AuthService.instance.bootstrapFromBackend(
-        urlStr,
+        normalizedUrl,
         httpGet: widget.httpGet,
         initializeFirebase: widget.initializeFirebase,
       );
