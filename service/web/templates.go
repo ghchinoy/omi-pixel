@@ -93,6 +93,9 @@ const spaTemplate = `<!doctype html>
       height: 40px;
       border-radius: var(--lustrous-radius-s, 6px);
     }
+    [hidden] {
+      display: none !important;
+    }
     .code-snippet {
       margin: 0;
       padding: var(--lustrous-space-m, 12px);
@@ -722,6 +725,16 @@ const spaTemplate = `<!doctype html>
     let currentSearchQuery = "";
     let lastSessionStatuses = new Map();
     let lastDetailSessionStatus = { id: null, status: null };
+    let activeSessionAudio = {
+      sessionId: null,
+      blobUrl: null,
+      sizeBytes: 0,
+      inFlightPromise: null,
+      abortController: null,
+    };
+    let activeDupBlobUrls = [];
+    const activeDupAbortControllers = new Set();
+    const activeDupAudioInFlight = new Map();
 
     function nextNavigationToken() {
       navigationToken += 1;
@@ -799,6 +812,8 @@ const spaTemplate = `<!doctype html>
 
     async function signOut() {
       clearPollTimer();
+      cleanupSessionAudio();
+      cleanupDupBlobUrls();
       if (auth) {
         await auth.signOut();
       }
@@ -806,6 +821,8 @@ const spaTemplate = `<!doctype html>
 
     function renderConfigMissing() {
       clearPollTimer();
+      cleanupSessionAudio();
+      cleanupDupBlobUrls();
       nextNavigationToken();
       const main = document.getElementById("app-view");
       main.innerHTML =
@@ -824,6 +841,8 @@ const spaTemplate = `<!doctype html>
 
     function renderAuthGate(errorMsg) {
       clearPollTimer();
+      cleanupSessionAudio();
+      cleanupDupBlobUrls();
       nextNavigationToken();
       const main = document.getElementById("app-view");
       const errorHtml = errorMsg
@@ -852,15 +871,24 @@ const spaTemplate = `<!doctype html>
         "Authorization": "Bearer " + tok,
       });
       let resp = await fetch(endpoint, Object.assign({}, options, { headers: makeHeaders(currentIdToken) }));
-      if (resp.status === 401 && currentUser && typeof currentUser.getIdToken === "function") {
+      if (
+        resp.status === 401 &&
+        !(options.signal && options.signal.aborted) &&
+        currentUser &&
+        typeof currentUser.getIdToken === "function"
+      ) {
         currentIdToken = await currentUser.getIdToken(true);
         resp = await fetch(endpoint, Object.assign({}, options, { headers: makeHeaders(currentIdToken) }));
       }
       if (resp.status === 403) {
-        throw new Error("ACCESS_DENIED");
+        const err = new Error("ACCESS_DENIED");
+        err.status = 403;
+        throw err;
       }
       if (!resp.ok) {
-        throw new Error("API error: HTTP " + resp.status);
+        const err = new Error("API error: HTTP " + resp.status);
+        err.status = resp.status;
+        throw err;
       }
       return resp;
     }
@@ -880,14 +908,21 @@ const spaTemplate = `<!doctype html>
 
     function navigate(path) {
       clearPollTimer();
+      cleanupSessionAudio();
       window.history.pushState({}, "", path);
       routeView({ moveFocus: true });
     }
 
     window.addEventListener("popstate", () => routeView({ moveFocus: true }));
+    window.addEventListener("pagehide", () => {
+      cleanupSessionAudio();
+      cleanupDupBlobUrls();
+    });
 
     function routeView(options = {}) {
       clearPollTimer();
+      cleanupSessionAudio();
+      cleanupDupBlobUrls();
       if (!currentUser) return;
       const token = nextNavigationToken();
       const moveFocus = Boolean(options.moveFocus);
@@ -1160,6 +1195,84 @@ const spaTemplate = `<!doctype html>
     let activeDetailSegments = [];
     let activeDetailSnapshot = "";
 
+    function cleanupSessionAudio() {
+      if (activeSessionAudio.abortController) {
+        try {
+          activeSessionAudio.abortController.abort();
+        } catch (_) {}
+        activeSessionAudio.abortController = null;
+      }
+      if (activeSessionAudio.blobUrl) {
+        URL.revokeObjectURL(activeSessionAudio.blobUrl);
+        activeSessionAudio.blobUrl = null;
+      }
+      activeSessionAudio.sessionId = null;
+      activeSessionAudio.sizeBytes = 0;
+      activeSessionAudio.inFlightPromise = null;
+    }
+
+    function formatLoadAudioLabel(session) {
+      let bytes = 0;
+      if (session && session.audio_bytes > 0) {
+        bytes = session.audio_bytes;
+      } else if (session && session.duration_seconds > 0) {
+        bytes = Math.round(session.duration_seconds * 32000 + 44);
+      }
+      if (bytes <= 0) return "Load audio";
+      if (bytes < 1024 * 1024) {
+        return "Load audio (" + Math.max(1, Math.round(bytes / 1024)) + " KB)";
+      }
+      return "Load audio (" + (bytes / (1024 * 1024)).toFixed(1) + " MB)";
+    }
+
+    function setButtonDisabled(btn, disabled) {
+      if (!btn) return;
+      btn.disabled = Boolean(disabled);
+      if (disabled) {
+        if (typeof btn.setAttribute === "function") btn.setAttribute("disabled", "");
+      } else if (typeof btn.removeAttribute === "function") {
+        btn.removeAttribute("disabled");
+      }
+    }
+
+    function playAudioSafely(player) {
+      if (!player || typeof player.play !== "function") return;
+      try {
+        const res = player.play();
+        if (res && typeof res.catch === "function") {
+          res.catch(() => {});
+        }
+      } catch (_) {}
+    }
+
+    function attachSessionAudioToDom(blobUrl, sizeBytes, options = {}) {
+      const player = document.getElementById("session-audio-player");
+      const loadRow = document.getElementById("session-audio-load-row");
+      const loadBtn = document.getElementById("load-audio-btn");
+      const statusText = document.getElementById("audio-status-text");
+      if (!player) return null;
+      const shouldMoveFocus = Boolean(
+        document.activeElement &&
+        ((loadBtn && document.activeElement === loadBtn) ||
+          (loadRow && typeof loadRow.contains === "function" && loadRow.contains(document.activeElement)))
+      );
+      player.src = blobUrl;
+      player.hidden = false;
+      if (loadRow) loadRow.hidden = true;
+      const readyMsg = "Audio loaded (" + (sizeBytes / 1024 / 1024).toFixed(1) + " MB)";
+      if (statusText) statusText.textContent = readyMsg;
+      if (typeof options.currentTime === "number" && options.currentTime > 0) {
+        player.currentTime = options.currentTime;
+      }
+      if (shouldMoveFocus) {
+        focusElementSafe(player, { preventScroll: true });
+      }
+      if (options.autoplay) {
+        playAudioSafely(player);
+      }
+      return readyMsg;
+    }
+
     function buildSpeakerRosterStats(session, segs) {
       const labels = (session && session.speaker_labels) ? session.speaker_labels : {};
       const userId = (session && typeof session.user_speaker_id === "number") ? session.user_speaker_id : null;
@@ -1361,6 +1474,9 @@ const spaTemplate = `<!doctype html>
       const moveFocus = !silent && Boolean(options.moveFocus);
       const main = document.getElementById("app-view");
       if (!silent) {
+        if (activeSessionAudio.sessionId === sessionId && activeSessionAudio.inFlightPromise) {
+          cleanupSessionAudio();
+        }
         liveRegionLastByDedupeKey.delete("session-detail-status:" + sessionId);
         liveRegionLastByDedupeKey.delete("audio-status:" + sessionId);
         main.innerHTML = renderLoadingState("Loading conversation…");
@@ -1395,6 +1511,23 @@ const spaTemplate = `<!doctype html>
         }
 
         const savedFocus = silent ? captureFocusDescriptor(main) : null;
+        let prevAudioTime = 0;
+        let prevAudioPlaying = false;
+        if (silent && activeSessionAudio.sessionId === sessionId && activeSessionAudio.blobUrl) {
+          const existingPlayer = document.getElementById("session-audio-player");
+          if (existingPlayer) {
+            if (typeof existingPlayer.currentTime === "number" && existingPlayer.currentTime > 0) {
+              prevAudioTime = existingPlayer.currentTime;
+            }
+            prevAudioPlaying = existingPlayer.paused === false;
+          }
+        }
+        if (activeSessionAudio.sessionId && activeSessionAudio.sessionId !== sessionId) {
+          cleanupSessionAudio();
+        }
+        if (!s.has_audio && activeSessionAudio.sessionId === sessionId) {
+          cleanupSessionAudio();
+        }
 
         activeDetailSession = s;
         activeDetailSegments = segs;
@@ -1490,6 +1623,39 @@ const spaTemplate = `<!doctype html>
             '</lustrous-box>'
           : "";
 
+        const hasLoadedSessionAudio = Boolean(
+          s.has_audio && activeSessionAudio.sessionId === sessionId && activeSessionAudio.blobUrl
+        );
+        const isLoadingSessionAudio = Boolean(
+          s.has_audio && activeSessionAudio.sessionId === sessionId && activeSessionAudio.inFlightPromise
+        );
+        const audioPlayerHtml = s.has_audio
+          ? '<lustrous-box id="audio-player-container" background="surface-container" border border-radius="l" padding="l">' +
+            '<lustrous-flex direction="column" gap="s">' +
+            '<lustrous-flex align="center" justify="space-between" gap="m" wrap="wrap">' +
+            '<lustrous-flex align="center" gap="s">' +
+            '<lustrous-icon name="volumeUp" tone="primary" size="s"></lustrous-icon>' +
+            '<lustrous-text variant="title-small">Session Recording (16kHz WAV)</lustrous-text>' +
+            '</lustrous-flex>' +
+            '<lustrous-text id="audio-status-text" variant="body-small" muted>' +
+            (isLoadingSessionAudio ? "Loading audio…" : "Click Load audio or select any turn to listen") +
+            '</lustrous-text>' +
+            '</lustrous-flex>' +
+            '<lustrous-flex id="session-audio-load-row" align="center" justify="space-between" gap="m" wrap="wrap"' +
+            (hasLoadedSessionAudio ? " hidden" : "") +
+            '>' +
+            '<lustrous-button id="load-audio-btn" variant="outline" size="s" icon="download"' +
+            (isLoadingSessionAudio ? " disabled" : "") +
+            '>' + escapeHtml(formatLoadAudioLabel(s)) + '</lustrous-button>' +
+            '<lustrous-text variant="body-small" muted>Audio is loaded on demand to save bandwidth</lustrous-text>' +
+            '</lustrous-flex>' +
+            '<audio id="session-audio-player" controls preload="metadata"' +
+            (hasLoadedSessionAudio ? "" : " hidden") +
+            '></audio>' +
+            '</lustrous-flex>' +
+            '</lustrous-box>'
+          : "";
+
         main.innerHTML =
           '<lustrous-flex direction="column" gap="l">' +
           '<lustrous-flex align="center" justify="space-between" gap="m" wrap="wrap">' +
@@ -1522,18 +1688,7 @@ const spaTemplate = `<!doctype html>
 
           statusBannerHtml +
 
-          '<lustrous-box id="audio-player-container" background="surface-container" border border-radius="l" padding="l">' +
-          '<lustrous-flex direction="column" gap="s">' +
-          '<lustrous-flex align="center" justify="space-between" gap="m">' +
-          '<lustrous-flex align="center" gap="s">' +
-          '<lustrous-icon name="volumeUp" tone="primary" size="s"></lustrous-icon>' +
-          '<lustrous-text variant="title-small">Session Recording (16kHz WAV)</lustrous-text>' +
-          '</lustrous-flex>' +
-          '<lustrous-text id="audio-status-text" variant="body-small" muted>Click play or select any turn to listen</lustrous-text>' +
-          '</lustrous-flex>' +
-          '<audio id="session-audio-player" controls preload="metadata"></audio>' +
-          '</lustrous-flex>' +
-          '</lustrous-box>' +
+          audioPlayerHtml +
 
           summaryHtml +
 
@@ -1602,7 +1757,17 @@ const spaTemplate = `<!doctype html>
           });
         });
 
-        loadAudioPlayer(sessionId, token, { silent });
+        if (s.has_audio) {
+          document.getElementById("load-audio-btn")?.addEventListener("click", () => {
+            loadAudioPlayer(sessionId, token, { autoplay: true });
+          });
+          if (hasLoadedSessionAudio) {
+            attachSessionAudioToDom(activeSessionAudio.blobUrl, activeSessionAudio.sizeBytes, {
+              currentTime: prevAudioTime,
+              autoplay: prevAudioPlaying,
+            });
+          }
+        }
 
         if (savedFocus) {
           requestAnimationFrame(() => {
@@ -1685,62 +1850,145 @@ const spaTemplate = `<!doctype html>
 
     async function loadAudioPlayer(sessionId, token, options = {}) {
       const player = document.getElementById("session-audio-player");
-      const statusText = document.getElementById("audio-status-text");
-      if (!player) return;
+      if (!player) return null;
       const silent = Boolean(options.silent);
+      const autoplay = Boolean(options.autoplay);
       const dedupeKey = "audio-status:" + sessionId;
 
-      try {
-        if (!silent) {
-          if (statusText) statusText.textContent = "Loading audio…";
-          announceStatus("Loading session audio…", { dedupeKey });
-        }
-        const resp = await fetch("/api/sessions/" + sessionId + "/audio", {
-          headers: { "Authorization": "Bearer " + currentIdToken },
-        });
-        if (token !== undefined && !isCurrentNavigation(token)) return;
-
-        if (resp.status === 404) {
-          const container = document.getElementById("audio-player-container");
-          if (container) container.style.display = "none";
-          return;
-        }
-
-        if (!resp.ok) {
-          const errMsg = "Audio unavailable (HTTP " + resp.status + ")";
-          if (statusText) statusText.textContent = errMsg;
-          announceStatus(errMsg, { dedupeKey });
-          return;
-        }
-
-        const blob = await resp.blob();
-        if (token !== undefined && !isCurrentNavigation(token)) return;
-        const blobUrl = URL.createObjectURL(blob);
-        player.src = blobUrl;
-        const readyMsg = "Audio loaded (" + (blob.size / 1024 / 1024).toFixed(1) + " MB)";
-        if (statusText) statusText.textContent = readyMsg;
-        announceStatus(readyMsg, { dedupeKey });
-      } catch (e) {
-        if (token !== undefined && !isCurrentNavigation(token)) return;
-        console.error("Failed to load audio stream", e);
-        const errMsg = "Audio stream error";
-        if (statusText) statusText.textContent = errMsg;
-        announceStatus(errMsg, { dedupeKey });
+      if (activeSessionAudio.sessionId && activeSessionAudio.sessionId !== sessionId) {
+        cleanupSessionAudio();
       }
+
+      if (activeSessionAudio.sessionId === sessionId && activeSessionAudio.blobUrl) {
+        attachSessionAudioToDom(activeSessionAudio.blobUrl, activeSessionAudio.sizeBytes, { autoplay });
+        return activeSessionAudio.blobUrl;
+      }
+
+      if (activeSessionAudio.sessionId === sessionId && activeSessionAudio.inFlightPromise) {
+        const existingUrl = await activeSessionAudio.inFlightPromise;
+        if (existingUrl && autoplay && (token === undefined || isCurrentNavigation(token))) {
+          attachSessionAudioToDom(existingUrl, activeSessionAudio.sizeBytes, { autoplay: true });
+        }
+        return existingUrl;
+      }
+
+      const loadBtn = document.getElementById("load-audio-btn");
+      const statusText = document.getElementById("audio-status-text");
+      const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+      activeSessionAudio.sessionId = sessionId;
+      activeSessionAudio.abortController = controller;
+
+      const fetchPromise = (async () => {
+        try {
+          setButtonDisabled(loadBtn, true);
+          if (!silent) {
+            if (statusText) statusText.textContent = "Loading audio…";
+            announceStatus("Loading session audio…", { dedupeKey });
+          }
+
+          const resp = await apiRequest(
+            "/api/sessions/" + sessionId + "/audio",
+            controller ? { signal: controller.signal } : {}
+          );
+          if (
+            (controller && controller.signal.aborted) ||
+            (token !== undefined && !isCurrentNavigation(token)) ||
+            activeSessionAudio.abortController !== controller
+          ) {
+            return null;
+          }
+
+          const blob = await resp.blob();
+          if (
+            (controller && controller.signal.aborted) ||
+            (token !== undefined && !isCurrentNavigation(token)) ||
+            activeSessionAudio.abortController !== controller
+          ) {
+            return null;
+          }
+
+          const blobUrl = URL.createObjectURL(blob);
+          if (
+            (controller && controller.signal.aborted) ||
+            (token !== undefined && !isCurrentNavigation(token)) ||
+            activeSessionAudio.abortController !== controller
+          ) {
+            URL.revokeObjectURL(blobUrl);
+            return null;
+          }
+
+          activeSessionAudio.blobUrl = blobUrl;
+          activeSessionAudio.sizeBytes = blob.size || 0;
+          const readyMsg = attachSessionAudioToDom(blobUrl, activeSessionAudio.sizeBytes, { autoplay });
+          if (readyMsg) {
+            announceStatus(readyMsg, { dedupeKey });
+          }
+          return blobUrl;
+        } catch (e) {
+          if (
+            (controller && controller.signal.aborted) ||
+            (e && e.name === "AbortError") ||
+            (token !== undefined && !isCurrentNavigation(token))
+          ) {
+            return null;
+          }
+          if (e && e.status === 404) {
+            const container = document.getElementById("audio-player-container");
+            if (container) container.hidden = true;
+            return null;
+          }
+          if (e && e.message === "ACCESS_DENIED") {
+            renderAccessDenied();
+            return null;
+          }
+          setButtonDisabled(document.getElementById("load-audio-btn"), false);
+          console.error("Failed to load audio stream", e);
+          const errMsg = e && e.status ? "Audio unavailable (HTTP " + e.status + ")" : "Audio stream error";
+          const currentStatusText = document.getElementById("audio-status-text");
+          if (currentStatusText) currentStatusText.textContent = errMsg;
+          announceStatus(errMsg, { dedupeKey });
+          return null;
+        } finally {
+          if (activeSessionAudio.abortController === controller) {
+            activeSessionAudio.abortController = null;
+          }
+          if (activeSessionAudio.inFlightPromise === fetchPromise) {
+            activeSessionAudio.inFlightPromise = null;
+          }
+        }
+      })();
+
+      activeSessionAudio.inFlightPromise = fetchPromise;
+      return fetchPromise;
     }
 
-    function seekAudio(startTimeSec) {
-      const player = document.getElementById("session-audio-player");
-      if (player) {
-        player.currentTime = startTimeSec;
-        player.play();
+    async function seekAudio(startTimeSec) {
+      if (!activeDetailSession || !activeDetailSession.has_audio) return;
+      const sessionId = activeDetailSession.id;
+      const token = navigationToken;
+      let blobUrl = activeSessionAudio.sessionId === sessionId ? activeSessionAudio.blobUrl : null;
+      if (!blobUrl) {
+        blobUrl = await loadAudioPlayer(sessionId, token, { autoplay: false });
       }
+      if (!blobUrl || !isCurrentNavigation(token)) return;
+      const player = document.getElementById("session-audio-player");
+      if (!player) return;
+      if (!player.src) {
+        attachSessionAudioToDom(blobUrl, activeSessionAudio.sizeBytes, { autoplay: false });
+      }
+      player.currentTime = startTimeSec;
+      playAudioSafely(player);
     }
 
     // 7. Duplicate Detection & Side-by-Side Resolution
-    let activeDupBlobUrls = [];
-
     function cleanupDupBlobUrls() {
+      for (const controller of activeDupAbortControllers) {
+        try {
+          controller.abort();
+        } catch (_) {}
+      }
+      activeDupAbortControllers.clear();
+      activeDupAudioInFlight.clear();
       for (const url of activeDupBlobUrls) {
         URL.revokeObjectURL(url);
       }
@@ -1894,40 +2142,96 @@ const spaTemplate = `<!doctype html>
       }
     }
 
-    async function loadModalAudioPlayer(playerId, statusId, sessionId, label) {
-      const player = document.getElementById(playerId);
-      const statusEl = document.getElementById(statusId);
-      if (!player) return;
-      const prefix = label ? label + ": " : "";
-      const dedupeKey = "modal-audio:" + playerId;
-      try {
-        const loadingMsg = "Loading audio…";
-        if (statusEl) statusEl.textContent = loadingMsg;
-        announceStatus(prefix + loadingMsg, { dedupeKey });
-        const headers = {};
-        if (currentIdToken) {
-          headers["Authorization"] = "Bearer " + currentIdToken;
-        }
-        const resp = await fetch("/api/sessions/" + sessionId + "/audio", { headers });
-        if (!resp.ok) {
-          const errMsg = "Audio unavailable (HTTP " + resp.status + ")";
-          if (statusEl) statusEl.textContent = errMsg;
-          announceStatus(prefix + errMsg, { dedupeKey });
-          return;
-        }
-        const blob = await resp.blob();
-        const url = URL.createObjectURL(blob);
-        activeDupBlobUrls.push(url);
-        player.src = url;
-        const readyMsg = "Audio ready (" + (blob.size / (1024 * 1024)).toFixed(2) + " MB)";
-        if (statusEl) statusEl.textContent = readyMsg;
-        announceStatus(prefix + readyMsg, { dedupeKey });
-      } catch (e) {
-        console.error("Failed to load duplicate modal audio", e);
-        const errMsg = "Audio load error";
-        if (statusEl) statusEl.textContent = errMsg;
-        announceStatus(prefix + errMsg, { dedupeKey });
+    async function loadModalAudioPlayer(playerId, statusId, sessionId, label, options = {}) {
+      const targets = Array.isArray(options.targets) && options.targets.length > 0
+        ? options.targets
+        : [{ playerId, statusId, loadBtnId: options.loadBtnId || null }];
+      const primaryPlayer = document.getElementById(playerId);
+      if (!primaryPlayer) return null;
+
+      const cacheKey = options.cacheKey || playerId;
+      if (activeDupAudioInFlight.has(cacheKey)) {
+        return activeDupAudioInFlight.get(cacheKey);
       }
+
+      const prefix = label ? label + ": " : "";
+      const dedupeKey = "modal-audio:" + cacheKey;
+      const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+      if (controller) activeDupAbortControllers.add(controller);
+
+      const promise = (async () => {
+        try {
+          const loadingMsg = "Loading audio…";
+          for (const t of targets) {
+            const st = document.getElementById(t.statusId);
+            if (st) st.textContent = loadingMsg;
+            if (t.loadBtnId) setButtonDisabled(document.getElementById(t.loadBtnId), true);
+          }
+          announceStatus(prefix + loadingMsg, { dedupeKey });
+
+          const resp = await apiRequest(
+            "/api/sessions/" + sessionId + "/audio",
+            controller ? { signal: controller.signal } : {}
+          );
+          if (controller && controller.signal.aborted) return null;
+
+          const blob = await resp.blob();
+          if (controller && controller.signal.aborted) return null;
+
+          const url = URL.createObjectURL(blob);
+          if (controller && controller.signal.aborted) {
+            URL.revokeObjectURL(url);
+            return null;
+          }
+
+          activeDupBlobUrls.push(url);
+          const readyMsg = "Audio ready (" + (blob.size / (1024 * 1024)).toFixed(2) + " MB)";
+          let focusPlayer = null;
+          for (const t of targets) {
+            const p = document.getElementById(t.playerId);
+            const btn = t.loadBtnId ? document.getElementById(t.loadBtnId) : null;
+            if (btn && document.activeElement === btn && p) {
+              focusPlayer = p;
+            }
+            if (p) {
+              p.src = url;
+              p.hidden = false;
+            }
+            if (btn) btn.hidden = true;
+            const st = document.getElementById(t.statusId);
+            if (st) st.textContent = readyMsg;
+          }
+          if (focusPlayer) {
+            focusElementSafe(focusPlayer, { preventScroll: true });
+          }
+          announceStatus(prefix + readyMsg, { dedupeKey });
+          if (options.autoplay !== false) {
+            playAudioSafely(document.getElementById(playerId));
+          }
+          return url;
+        } catch (e) {
+          if ((controller && controller.signal.aborted) || (e && e.name === "AbortError")) {
+            return null;
+          }
+          console.error("Failed to load duplicate modal audio", e);
+          const errMsg = e && e.status ? "Audio unavailable (HTTP " + e.status + ")" : "Audio load error";
+          for (const t of targets) {
+            const st = document.getElementById(t.statusId);
+            if (st) st.textContent = errMsg;
+            if (t.loadBtnId) setButtonDisabled(document.getElementById(t.loadBtnId), false);
+          }
+          announceStatus(prefix + errMsg, { dedupeKey });
+          return null;
+        } finally {
+          if (controller) activeDupAbortControllers.delete(controller);
+          if (activeDupAudioInFlight.get(cacheKey) === promise) {
+            activeDupAudioInFlight.delete(cacheKey);
+          }
+        }
+      })();
+
+      activeDupAudioInFlight.set(cacheKey, promise);
+      return promise;
     }
 
     function transcriptPreviewText(detail) {
@@ -1983,11 +2287,12 @@ const spaTemplate = `<!doctype html>
       const diffSec = Math.round(Math.abs(durA - durB));
       const sameHash = Boolean(a.audio_sha256 && b.audio_sha256 && a.audio_sha256 === b.audio_sha256);
 
-      function renderCol(item, otherDur, label, playerId, statusId) {
+      function renderCol(item, otherDur, label, playerId, statusId, loadBtnId) {
         const segCount = Array.isArray(item.segments) ? item.segments.length : 0;
         const isLonger = diffSec > 0 && (item.duration_seconds || 0) > otherDur;
         const ts = item.started_at || item.created_at;
         const timeStr = ts ? new Date(ts).toLocaleString("en-US", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "—";
+        const idleAudioHint = sameHash ? "Identical audio — loads both players" : "Click Load audio to listen";
         return (
           '<div class="dup-col">' +
           '<lustrous-flex align="center" justify="space-between" gap="xs" wrap="wrap">' +
@@ -2005,7 +2310,9 @@ const spaTemplate = `<!doctype html>
           '</div>' +
           '<lustrous-text variant="body-small" muted>Started: ' + escapeHtml(timeStr) + ' · Mode: ' + escapeHtml(item.transcription_mode || "verbatim") + '</lustrous-text>' +
           (item.has_audio
-            ? '<audio id="' + playerId + '" controls preload="metadata"></audio><lustrous-text id="' + statusId + '" variant="body-small" muted>Loading audio…</lustrous-text>'
+            ? '<lustrous-button id="' + loadBtnId + '" class="dup-load-audio-btn" variant="outline" size="s" icon="download">' + escapeHtml(formatLoadAudioLabel(item)) + '</lustrous-button>' +
+              '<audio id="' + playerId + '" controls preload="metadata" hidden></audio>' +
+              '<lustrous-text id="' + statusId + '" variant="body-small" muted>' + escapeHtml(idleAudioHint) + '</lustrous-text>'
             : '<lustrous-text variant="body-small" muted>No audio file</lustrous-text>') +
           '<pre class="dup-snippet">' + escapeHtml(transcriptPreviewText(item)) + '</pre>' +
           '</div>'
@@ -2029,8 +2336,8 @@ const spaTemplate = `<!doctype html>
         '<lustrous-button id="dup-close-btn" variant="ghost" size="s">Close</lustrous-button>' +
         '</lustrous-flex>' +
         '<div class="dup-grid">' +
-        renderCol(a, durB, "Recording A", "dup-audio-a", "dup-audio-status-a") +
-        renderCol(b, durA, "Recording B", "dup-audio-b", "dup-audio-status-b") +
+        renderCol(a, durB, "Recording A", "dup-audio-a", "dup-audio-status-a", "dup-load-audio-a") +
+        renderCol(b, durA, "Recording B", "dup-audio-b", "dup-audio-status-b", "dup-load-audio-b") +
         '</div>' +
         '<div id="dup-dialog-error"></div>' +
         '<div class="dup-actions">' +
@@ -2040,11 +2347,34 @@ const spaTemplate = `<!doctype html>
         '</div>' +
         '</div>';
 
-      if (a.has_audio) loadModalAudioPlayer("dup-audio-a", "dup-audio-status-a", a.id, "Recording A");
-      if (b.has_audio) loadModalAudioPlayer("dup-audio-b", "dup-audio-status-b", b.id, "Recording B");
-      if (!a.has_audio && !b.has_audio) {
-        announceStatus("Comparison details ready.", { dedupeKey: "modal-compare-ready" });
+      const sharedTargets = (sameHash && a.has_audio && b.has_audio)
+        ? [
+            { playerId: "dup-audio-a", statusId: "dup-audio-status-a", loadBtnId: "dup-load-audio-a" },
+            { playerId: "dup-audio-b", statusId: "dup-audio-status-b", loadBtnId: "dup-load-audio-b" },
+          ]
+        : null;
+
+      if (a.has_audio) {
+        document.getElementById("dup-load-audio-a")?.addEventListener("click", () => {
+          loadModalAudioPlayer("dup-audio-a", "dup-audio-status-a", a.id, "Recording A", {
+            loadBtnId: "dup-load-audio-a",
+            targets: sharedTargets,
+            cacheKey: sharedTargets ? "shared" : "dup-audio-a",
+            autoplay: true,
+          });
+        });
       }
+      if (b.has_audio) {
+        document.getElementById("dup-load-audio-b")?.addEventListener("click", () => {
+          loadModalAudioPlayer("dup-audio-b", "dup-audio-status-b", b.id, "Recording B", {
+            loadBtnId: "dup-load-audio-b",
+            targets: sharedTargets,
+            cacheKey: sharedTargets ? "shared" : "dup-audio-b",
+            autoplay: true,
+          });
+        });
+      }
+      announceStatus("Comparison details ready.", { dedupeKey: "modal-compare-ready" });
 
       document.getElementById("dup-close-btn")?.addEventListener("click", () => dialog.close());
       document.getElementById("dup-keep-a-btn")?.addEventListener("click", () =>
@@ -2084,6 +2414,8 @@ const spaTemplate = `<!doctype html>
 
     function renderAccessDenied() {
       clearPollTimer();
+      cleanupSessionAudio();
+      cleanupDupBlobUrls();
       nextNavigationToken();
       const main = document.getElementById("app-view");
       const email = currentUser ? currentUser.email : "";
