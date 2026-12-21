@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:flutter/rendering.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/session.dart';
@@ -16,10 +17,14 @@ class LiveScreen extends StatefulWidget {
   @visibleForTesting
   final VoidCallback? onAudioHealthBuild;
 
+  @visibleForTesting
+  final ValueChanged<int>? onTranscriptItemBuild;
+
   const LiveScreen({
     super.key,
     this.onTimerBuild,
     this.onAudioHealthBuild,
+    this.onTranscriptItemBuild,
   });
 
   @override
@@ -27,11 +32,19 @@ class LiveScreen extends StatefulWidget {
 }
 
 class _LiveScreenState extends State<LiveScreen> with SingleTickerProviderStateMixin {
+  static const double _autoScrollBottomThreshold = 80.0;
+
   final ScrollController _scrollController = ScrollController();
   late AnimationController _pulseController;
-  StreamSubscription? _transcriptSub;
+  StreamSubscription<LiveTranscriptSnapshot>? _transcriptSub;
   StreamSubscription? _warningSub;
   StreamSubscription<RecordingAudioHealth>? _audioHealthSub;
+  bool _scrollScheduled = false;
+  bool _forceScroll = false;
+  bool _autoScrollEnabled = true;
+  bool _userDragging = false;
+  bool _isProgrammaticScroll = false;
+  int _programmaticScrollToken = 0;
   bool _stopping = false;
   bool _confirmDialogOpen = false;
   String? _foregroundWarning;
@@ -70,19 +83,106 @@ class _LiveScreenState extends State<LiveScreen> with SingleTickerProviderStateM
       }
     });
 
-    _transcriptSub = SessionManager.instance.transcriptStream.listen((_) {
-      _scrollToBottom();
+    _transcriptSub = SessionManager.instance.liveTranscriptStream.listen((snapshot) {
+      if (snapshot.isNotEmpty) {
+        _scrollToBottom();
+      }
     });
+    if (SessionManager.instance.currentLiveTranscript.isNotEmpty) {
+      _scrollToBottom(force: true);
+    }
   }
 
-  void _scrollToBottom() {
+  bool _handleScrollNotification(ScrollNotification notification) {
+    if (notification.depth != 0) return false;
+
+    if (notification is ScrollStartNotification) {
+      if (notification.dragDetails != null) {
+        _userDragging = true;
+        _isProgrammaticScroll = false;
+        _programmaticScrollToken++;
+      }
+    } else if (notification is UserScrollNotification) {
+      if (notification.direction == ScrollDirection.forward) {
+        _autoScrollEnabled = false;
+      } else if (notification.direction == ScrollDirection.reverse &&
+          notification.metrics.extentAfter < _autoScrollBottomThreshold) {
+        _autoScrollEnabled = true;
+      }
+    } else if (notification is ScrollUpdateNotification) {
+      if (notification.dragDetails != null) {
+        final delta = notification.scrollDelta ?? 0.0;
+        if (delta < 0) {
+          _autoScrollEnabled = false;
+        } else if (notification.metrics.extentAfter < _autoScrollBottomThreshold) {
+          _autoScrollEnabled = true;
+        }
+      } else if (!_isProgrammaticScroll &&
+          notification.metrics.extentAfter >= _autoScrollBottomThreshold) {
+        _autoScrollEnabled = false;
+      }
+    } else if (notification is ScrollEndNotification) {
+      _userDragging = false;
+      if (!_isProgrammaticScroll) {
+        _autoScrollEnabled =
+            notification.metrics.extentAfter < _autoScrollBottomThreshold;
+      }
+    }
+    return false;
+  }
+
+  void _scrollToBottom({bool force = false}) {
+    if (force) {
+      _forceScroll = true;
+    }
+    if (_scrollScheduled) return;
+    _scrollScheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (_scrollController.hasClients) {
-        _scrollController.animateTo(
-          _scrollController.position.maxScrollExtent,
-          duration: const Duration(milliseconds: 250),
-          curve: Curves.easeOut,
-        );
+      _scrollScheduled = false;
+      final shouldForce = _forceScroll;
+      _forceScroll = false;
+      if (!mounted || !_scrollController.hasClients) return;
+      final position = _scrollController.position;
+      if (!shouldForce) {
+        if (_userDragging ||
+            !_autoScrollEnabled ||
+            position.userScrollDirection == ScrollDirection.forward) {
+          return;
+        }
+      }
+      final target = position.maxScrollExtent;
+      if ((target - position.pixels).abs() < 1.0) return;
+      if (_isProgrammaticScroll) {
+        final token = ++_programmaticScrollToken;
+        _isProgrammaticScroll = true;
+        try {
+          _scrollController.jumpTo(target);
+        } finally {
+          if (_programmaticScrollToken == token) {
+            _isProgrammaticScroll = false;
+          }
+        }
+      } else {
+        final token = ++_programmaticScrollToken;
+        _isProgrammaticScroll = true;
+        _scrollController
+            .animateTo(
+              target,
+              duration: const Duration(milliseconds: 250),
+              curve: Curves.easeOut,
+            )
+            .whenComplete(() {
+              if (_programmaticScrollToken == token) {
+                _isProgrammaticScroll = false;
+                if (shouldForce &&
+                    mounted &&
+                    _scrollController.hasClients &&
+                    !_userDragging &&
+                    _autoScrollEnabled) {
+                  _scrollToBottom(force: true);
+                }
+              }
+            });
       }
     });
   }
@@ -444,11 +544,11 @@ class _LiveScreenState extends State<LiveScreen> with SingleTickerProviderStateM
                 child: Container(
                   padding: const EdgeInsets.all(20.0),
                   width: double.infinity,
-                  child: StreamBuilder<String>(
-                    stream: SessionManager.instance.transcriptStream,
-                    initialData: SessionManager.instance.liveTranscript,
+                  child: StreamBuilder<LiveTranscriptSnapshot>(
+                    stream: SessionManager.instance.liveTranscriptStream,
+                    initialData: SessionManager.instance.currentLiveTranscript,
                     builder: (context, snapshot) {
-                      final transcript = snapshot.data ?? '';
+                      final transcript = snapshot.data ?? LiveTranscriptSnapshot.empty;
 
                       if (transcript.isEmpty) {
                         return Center(
@@ -481,15 +581,37 @@ class _LiveScreenState extends State<LiveScreen> with SingleTickerProviderStateM
                         );
                       }
 
-                      return SingleChildScrollView(
-                        controller: _scrollController,
-                        child: Text(
-                          transcript,
-                          style: theme.textTheme.bodyLarge?.copyWith(
-                            fontSize: 18,
-                            height: 1.6,
-                            fontWeight: FontWeight.w400,
-                          ),
+                      final finalizedTurns = transcript.finalizedTurns;
+                      final hasInterim = transcript.interimText.isNotEmpty;
+                      final itemCount = transcript.itemCount;
+                      final textStyle = theme.textTheme.bodyLarge?.copyWith(
+                        fontSize: 18,
+                        height: 1.6,
+                        fontWeight: FontWeight.w400,
+                      );
+
+                      return NotificationListener<ScrollNotification>(
+                        onNotification: _handleScrollNotification,
+                        child: ListView.builder(
+                          key: const ValueKey('live_transcript_list'),
+                          controller: _scrollController,
+                          itemCount: itemCount,
+                          itemBuilder: (context, index) {
+                            widget.onTranscriptItemBuild?.call(index);
+                            final isInterim = hasInterim && index == finalizedTurns.length;
+                            final text = isInterim
+                                ? transcript.interimText
+                                : finalizedTurns[index];
+                            return Padding(
+                              padding: EdgeInsets.only(
+                                bottom: index == itemCount - 1 ? 0 : 8,
+                              ),
+                              child: Text(
+                                text,
+                                style: textStyle,
+                              ),
+                            );
+                          },
                         ),
                       );
                     },
