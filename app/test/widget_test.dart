@@ -1913,6 +1913,130 @@ void main() {
       await tester.pump();
       expect(tester.takeException(), isNull);
     });
+
+    testWidgets('LiveScreen preserves manual upward scroll when new interim tokens arrive and resumes near bottom', (WidgetTester tester) async {
+      final sm = SessionManager.instance;
+      final t0 = DateTime.utc(2026, 12, 20, 12, 30, 0);
+      sm.setRecordingStateForTesting(true, elapsedSeconds: 90);
+      sm.resetAudioHealthForTesting(now: t0);
+      sm.resetLiveTranscriptForTesting();
+      addTearDown(() {
+        sm.setRecordingStateForTesting(false);
+        sm.resetAudioHealthForTesting();
+        sm.resetLiveTranscriptForTesting();
+      });
+
+      // Seed enough finalized turns to make the transcript list scrollable
+      for (int i = 0; i < 40; i++) {
+        sm.ingestTranscriptEventForTesting(
+          LiveTranscriptEvent(
+            text: 'Earlier conversation turn #$i with several words to fill the transcript viewport.',
+            isTurnComplete: true,
+            timestamp: i.toDouble(),
+          ),
+        );
+      }
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: LustrousTheme.light(),
+          home: const LiveScreen(),
+        ),
+      );
+      // Let initial reopen scroll settle at the bottom (ListView.builder refines maxScrollExtent as items lay out)
+      for (int i = 0; i < 3; i++) {
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+      }
+
+      final listFinder = find.byKey(const ValueKey('live_transcript_list'));
+      expect(listFinder, findsOneWidget);
+      final scrollableState = tester.state<ScrollableState>(
+        find.descendant(of: listFinder, matching: find.byType(Scrollable)),
+      );
+      final position = scrollableState.position;
+      expect(position.maxScrollExtent, greaterThan(300.0));
+      expect(position.extentAfter, lessThan(80.0));
+
+      // 1. Mid-drag upward: interim tokens arriving while finger is held down must not snap back to bottom
+      final gesture = await tester.startGesture(tester.getCenter(listFinder));
+      await gesture.moveBy(const Offset(0, 180));
+      await tester.pump();
+      final offsetDuringDrag = position.pixels;
+      expect(position.extentAfter, greaterThanOrEqualTo(80.0));
+
+      sm.ingestTranscriptEventForTesting(
+        LiveTranscriptEvent(
+          text: 'Interim token while user is actively dragging upward',
+          isTurnComplete: false,
+          timestamp: 41.0,
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(position.pixels, closeTo(offsetDuringDrag, 1.0));
+
+      // Finish dragging further upward and release
+      await gesture.moveBy(const Offset(0, 160));
+      await tester.pump();
+      await gesture.up();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+
+      final scrolledUpOffset = position.pixels;
+      expect(position.extentAfter, greaterThanOrEqualTo(80.0));
+
+      // 2. Settled away from bottom: burst of interim tokens + finalized turn must preserve upward scroll position
+      for (int i = 0; i < 10; i++) {
+        sm.ingestTranscriptEventForTesting(
+          LiveTranscriptEvent(
+            text: 'Interim token burst #$i while reading earlier turns',
+            isTurnComplete: false,
+            timestamp: 42.0 + (i * 0.1),
+          ),
+        );
+        await tester.pump();
+      }
+      sm.ingestTranscriptEventForTesting(
+        LiveTranscriptEvent(
+          text: 'Finalized turn while user is reading earlier turns.',
+          isTurnComplete: true,
+          timestamp: 44.0,
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+
+      expect(position.pixels, closeTo(scrolledUpOffset, 1.0));
+      expect(position.extentAfter, greaterThanOrEqualTo(80.0));
+
+      // 3. Scroll back down to the bottom: auto-scroll should resume for subsequent interim tokens
+      await tester.drag(listFinder, Offset(0, -(position.extentAfter + 200)));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(position.extentAfter, lessThan(80.0));
+
+      sm.ingestTranscriptEventForTesting(
+        LiveTranscriptEvent(
+          text: 'New turn after returning to bottom should auto-scroll cleanly.',
+          isTurnComplete: true,
+          timestamp: 45.0,
+        ),
+      );
+      sm.ingestTranscriptEventForTesting(
+        LiveTranscriptEvent(
+          text: 'Follow-up interim token at bottom',
+          isTurnComplete: false,
+          timestamp: 46.0,
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+
+      expect(position.extentAfter, lessThan(1.0));
+      expect(tester.takeException(), isNull);
+    });
   });
 }
 
