@@ -16,12 +16,18 @@ import '../theme/lustrous_theme.dart';
 
 class SessionDetailScreen extends StatefulWidget {
   final Session session;
+
+  @visibleForTesting
   final Future<void> Function(String audioUrl, {Map<String, String>? headers})? audioLoader;
+
+  @visibleForTesting
+  final Future<String?> Function({bool forceRefresh})? tokenProvider;
 
   const SessionDetailScreen({
     super.key,
     required this.session,
     this.audioLoader,
+    this.tokenProvider,
   });
 
   @override
@@ -162,7 +168,7 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
     return 'Unable to load audio: $detail';
   }
 
-  Future<void> _initAudio() async {
+  Future<void> _initAudio({bool forceRefreshToken = false}) async {
     if (_audioLoading) return;
     final baseUrl = SettingsService.instance.cloudRunUrl;
     if (baseUrl.isEmpty || (!_session.hasAudio && _session.audioUrl.isEmpty)) {
@@ -176,7 +182,9 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
 
     final audioUrl = '$baseUrl/api/sessions/${_session.id}/audio';
     try {
-      final token = await AuthService.instance.getIdToken();
+      final token = widget.tokenProvider != null
+          ? await widget.tokenProvider!(forceRefresh: forceRefreshToken)
+          : await AuthService.instance.getIdToken(forceRefresh: forceRefreshToken);
       final headers = (token != null && token.isNotEmpty)
           ? {'Authorization': 'Bearer $token'}
           : <String, String>{};
@@ -629,7 +637,9 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
                           ),
                           const SizedBox(width: 12),
                           FilledButton.tonalIcon(
-                            onPressed: _audioLoading ? null : _initAudio,
+                            onPressed: _audioLoading
+                                ? null
+                                : () => _initAudio(forceRefreshToken: true),
                             icon: const Icon(Icons.refresh, size: 16),
                             label: const Text('Retry'),
                           ),

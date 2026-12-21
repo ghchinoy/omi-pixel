@@ -487,15 +487,22 @@ void main() {
 
       int attempts = 0;
       String? requestedUrl;
+      final forceRefreshCalls = <bool>[];
+      final receivedHeaders = <Map<String, String>?>[];
 
       await tester.pumpWidget(
         MaterialApp(
           theme: LustrousTheme.light(),
           home: SessionDetailScreen(
             session: session,
+            tokenProvider: ({bool forceRefresh = false}) async {
+              forceRefreshCalls.add(forceRefresh);
+              return forceRefresh ? 'fresh-jwt-token' : 'stale-jwt-token';
+            },
             audioLoader: (url, {headers}) async {
               attempts++;
               requestedUrl = url;
+              receivedHeaders.add(headers);
               if (attempts == 1) {
                 throw Exception('Cleartext HTTP traffic to localhost not permitted');
               }
@@ -506,6 +513,8 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(attempts, 1);
+      expect(forceRefreshCalls, [false]);
+      expect(receivedHeaders.first?['Authorization'], 'Bearer stale-jwt-token');
       expect(requestedUrl, 'http://localhost:8080/api/sessions/sess_audio_err/audio');
       expect(
         DiagnosticLogService.instance.entries.any(
@@ -525,11 +534,13 @@ void main() {
       expect(find.text('Retry'), findsOneWidget);
       expect(find.byIcon(Icons.play_circle_fill), findsNothing);
 
-      // Tap Retry to recover playback
+      // Tap Retry to recover playback (should force-refresh the auth token)
       await tester.tap(find.text('Retry'));
       await tester.pumpAndSettle();
 
       expect(attempts, 2);
+      expect(forceRefreshCalls, [false, true]);
+      expect(receivedHeaders.last?['Authorization'], 'Bearer fresh-jwt-token');
       expect(find.text('Retry'), findsNothing);
       expect(
         find.textContaining('Cleartext HTTP traffic to localhost not permitted'),
