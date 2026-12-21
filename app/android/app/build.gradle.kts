@@ -1,5 +1,6 @@
 import java.io.FileInputStream
 import java.util.Properties
+import org.gradle.api.GradleException
 
 plugins {
     id("com.android.application")
@@ -17,6 +18,10 @@ if (file("google-services.json").exists()) {
 val keystoreProperties = Properties()
 val keystorePropertiesFile = rootProject.file("key.properties")
 val hasReleaseKeystore = keystorePropertiesFile.exists()
+val requireReleaseSigning = project.findProperty("requireReleaseSigning")
+    ?.toString()
+    ?.trim()
+    ?.equals("true", ignoreCase = true) == true
 if (hasReleaseKeystore) {
     keystoreProperties.load(FileInputStream(keystorePropertiesFile))
 }
@@ -60,11 +65,18 @@ android {
     buildTypes {
         release {
             // Uses android/key.properties release keystore when present; falls back to
-            // debug signing for frictionless personal Pixel sideloading (`make install-apk`).
-            signingConfig = if (hasReleaseKeystore) {
-                signingConfigs.getByName("release")
-            } else {
-                signingConfigs.getByName("debug")
+            // debug signing for frictionless personal Pixel sideloading (`make install-apk`)
+            // unless `-PrequireReleaseSigning=true` is passed.
+            signingConfig = when {
+                hasReleaseKeystore -> signingConfigs.getByName("release")
+                requireReleaseSigning -> throw GradleException(
+                    "Release signing is required (-PrequireReleaseSigning=true), but " +
+                        "${keystorePropertiesFile.path} was not found. Configure " +
+                        "app/android/key.properties (or ANDROID_KEYSTORE_B64 and " +
+                        "ANDROID_KEY_PROPERTIES in CI) or omit -PrequireReleaseSigning=true " +
+                        "for local debug-signed builds."
+                )
+                else -> signingConfigs.getByName("debug")
             }
         }
     }

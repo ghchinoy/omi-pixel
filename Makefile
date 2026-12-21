@@ -47,7 +47,7 @@ help:
 	@echo "  make run-app             Run Flutter app on connected Android Pixel device"
 	@echo "  make adb-reverse         Reverse proxy port $(PORT) from Pixel to local Mac"
 	@echo "  make configure-firebase  Generate Firebase app configs via flutterfire CLI & sync to infra/.env"
-	@echo "  make sync-firebase-env   Copy Firebase Web & Android keys from firebase_options.dart into infra/.env"
+	@echo "  make sync-firebase-env   Copy Firebase Web & Android keys from firebase_options.local.dart into infra/.env"
 	@echo ""
 	@echo "User Authorization:"
 	@echo "  make authorize EMAIL=user@domain.com [ADMIN=true]  Authorize user in Firestore"
@@ -106,10 +106,10 @@ configure-firebase:
 		exit 1; \
 	fi
 	@echo "==> Configuring Firebase for project $(GOOGLE_CLOUD_PROJECT)..."
-	cd app && flutterfire configure --project=$(GOOGLE_CLOUD_PROJECT) --platforms=android,web
+	cd app && flutterfire configure --project=$(GOOGLE_CLOUD_PROJECT) --platforms=android,web --out=lib/firebase_options.local.dart
 	@./infra/sync-firebase-env.sh
 
-## sync-firebase-env: Sync Firebase Web & Android keys from app/lib/firebase_options.dart into infra/.env
+## sync-firebase-env: Sync Firebase Web & Android keys from app/lib/firebase_options.local.dart into infra/.env
 sync-firebase-env:
 	@./infra/sync-firebase-env.sh
 
