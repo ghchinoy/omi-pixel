@@ -14,6 +14,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -146,7 +147,7 @@ func TestServerHealthAndSessions(t *testing.T) {
 		`data-theme="system"`,
 		`https://cdn.jsdelivr.net/npm/@ghchinoy/lustrous-lit@0.3.1/fonts/lustrous-fonts.css`,
 		`https://cdn.jsdelivr.net/npm/@ghchinoy/lustrous-lit@0.3.1/dist/lustrous-theme.css`,
-		`from "https://esm.sh/@ghchinoy/lustrous-lit@0.3.1"`,
+		`from "/static/lustrous-lit-0.3.1.bundle.js"`,
 		`<lustrous-segmented-control`,
 		`<lustrous-live-region`,
 	} {
@@ -3920,3 +3921,155 @@ func BenchmarkLiveProxyDisconnect(b *testing.B) {
 		b.ReportMetric(float64(store.getSessionCalls.Load())/float64(b.N), "get_session/op")
 	})
 }
+
+func TestWebSPASecurityHeadersAndSRI(t *testing.T) {
+	ctx := t.Context()
+	store := NewMemoryStore()
+	auth, err := NewAuthenticator(ctx, "test-proj", store, true)
+	if err != nil {
+		t.Fatalf("NewAuthenticator failed: %v", err)
+	}
+	spaTmpl, err := web.ParseTemplates()
+	if err != nil {
+		t.Fatalf("ParseTemplates failed: %v", err)
+	}
+
+	cfg := web.WebConfig{
+		AuthDisabled: false,
+		APIKey:       "test-api-key",
+		ProjectID:    "test-proj",
+		AuthDomain:   "auth.example.com",
+	}
+	server := NewServer(store, &NoopAudioStore{}, nil, nil, auth, spaTmpl, cfg)
+	handler := server.Routes()
+
+	externalTagRe := regexp.MustCompile(`(?i)<(?:script|link)\b[^>]*\b(?:src|href)="https://[^"]+"[^>]*>`)
+	cspNonceRe := regexp.MustCompile(`'nonce-([A-Za-z0-9+/=]+)'`)
+
+	var seenNonces []string
+	for _, path := range []string{"/", "/sessions/test"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want %d", path, rec.Code, http.StatusOK)
+		}
+
+		if got := rec.Header().Get("X-Frame-Options"); got != "DENY" {
+			t.Errorf("GET %s X-Frame-Options = %q, want %q", path, got, "DENY")
+		}
+		if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Errorf("GET %s X-Content-Type-Options = %q, want %q", path, got, "nosniff")
+		}
+		if got := rec.Header().Get("Referrer-Policy"); got != "strict-origin-when-cross-origin" {
+			t.Errorf("GET %s Referrer-Policy = %q, want %q", path, got, "strict-origin-when-cross-origin")
+		}
+
+		csp := rec.Header().Get("Content-Security-Policy")
+		if csp == "" {
+			t.Fatalf("GET %s missing Content-Security-Policy header", path)
+		}
+		for _, wantDirective := range []string{
+			"frame-ancestors 'none'",
+			"object-src 'none'",
+			"base-uri 'self'",
+			"media-src 'self' blob:",
+			"https://www.gstatic.com",
+			"https://cdn.jsdelivr.net",
+			"https://*.googleapis.com",
+			"https://auth.example.com",
+		} {
+			if !strings.Contains(csp, wantDirective) {
+				t.Errorf("GET %s CSP missing %q; got %q", path, wantDirective, csp)
+			}
+		}
+		if strings.Contains(csp, "esm.sh") {
+			t.Errorf("GET %s CSP unexpectedly allows esm.sh: %q", path, csp)
+		}
+
+		nonceMatch := cspNonceRe.FindStringSubmatch(csp)
+		if len(nonceMatch) < 2 {
+			t.Fatalf("GET %s CSP missing script nonce: %q", path, csp)
+		}
+		nonce := nonceMatch[1]
+		seenNonces = append(seenNonces, nonce)
+
+		body := rec.Body.String()
+		wantModuleTag := fmt.Sprintf(`<script type="module" nonce="%s">`, nonce)
+		if !strings.Contains(body, wantModuleTag) {
+			t.Errorf("GET %s body missing nonce-bound module script tag %q", path, wantModuleTag)
+		}
+		if strings.Contains(body, "esm.sh") {
+			t.Errorf("GET %s body still references esm.sh", path)
+		}
+
+		externalTags := externalTagRe.FindAllString(body, -1)
+		if len(externalTags) != 4 {
+			t.Errorf("GET %s external https:// <script>/<link> tag count = %d, want 4 (%v)", path, len(externalTags), externalTags)
+		}
+		for _, tag := range externalTags {
+			if !strings.Contains(tag, `integrity="sha384-`) {
+				t.Errorf("GET %s external tag missing sha384 integrity attribute: %s", path, tag)
+			}
+			if !strings.Contains(tag, `crossorigin="anonymous"`) {
+				t.Errorf("GET %s external tag missing crossorigin=\"anonymous\": %s", path, tag)
+			}
+		}
+	}
+
+	if len(seenNonces) == 2 && seenNonces[0] == seenNonces[1] {
+		t.Errorf("expected distinct per-request CSP nonces, got identical %q", seenNonces[0])
+	}
+
+	// Verify vendored static bundle is served with JS MIME type and security headers.
+	req := httptest.NewRequest(http.MethodGet, "/static/lustrous-lit-0.3.1.bundle.js", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /static/lustrous-lit-0.3.1.bundle.js status = %d, want %d", rec.Code, http.StatusOK)
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "javascript") {
+		t.Errorf("GET /static/lustrous-lit-0.3.1.bundle.js Content-Type = %q, want javascript", ct)
+	}
+	if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Errorf("static asset X-Content-Type-Options = %q, want nosniff", got)
+	}
+	if rec.Body.Len() == 0 {
+		t.Errorf("GET /static/lustrous-lit-0.3.1.bundle.js returned empty body")
+	}
+
+	// Verify /static/ directory listing is disabled.
+	req = httptest.NewRequest(http.MethodGet, "/static/", nil)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("GET /static/ status = %d, want %d", rec.Code, http.StatusNotFound)
+	}
+
+	// Verify API endpoints also receive base security headers.
+	for _, apiPath := range []string{"/api/health", "/api/client-config"} {
+		req := httptest.NewRequest(http.MethodGet, apiPath, nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want %d", apiPath, rec.Code, http.StatusOK)
+		}
+		if got := rec.Header().Get("X-Frame-Options"); got != "DENY" {
+			t.Errorf("GET %s X-Frame-Options = %q, want DENY", apiPath, got)
+		}
+		if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Errorf("GET %s X-Content-Type-Options = %q, want nosniff", apiPath, got)
+		}
+		if got := rec.Header().Get("Referrer-Policy"); got != "strict-origin-when-cross-origin" {
+			t.Errorf("GET %s Referrer-Policy = %q, want strict-origin-when-cross-origin", apiPath, got)
+		}
+	}
+
+	// Verify malformed AuthDomain cannot inject CSP directives.
+	maliciousCSP := buildSPACSP("testnonce", "evil.example.com; script-src 'unsafe-inline'")
+	if strings.Contains(maliciousCSP, "evil.example.com") {
+		t.Errorf("buildSPACSP interpolated malformed AuthDomain: %q", maliciousCSP)
+	}
+}
+
