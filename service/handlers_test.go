@@ -4221,3 +4221,111 @@ func TestHTTPErrorsSanitizedAndLoggedServerSide(t *testing.T) {
 		}
 	})
 }
+
+func TestLiveProxyGetSessionFailClosedAndErrorSanitization(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	var logBuf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(origOut)
+
+	t.Run("non_not_found_get_session_fails_closed_with_500", func(t *testing.T) {
+		logBuf.Reset()
+		store := newDelayedStore(0, 0, 0)
+		store.getSessionErr = errors.New("rpc error: code = Unavailable desc = projects/prod-secret-proj/databases/(default)/documents/omi_sessions")
+
+		lp := NewLiveProxy(nil, "test-proj", "us", "gemini-transcribe-live-1")
+		lp.SetPersistence(store, &NoopAudioStore{})
+
+		req := httptest.NewRequest(http.MethodGet, "/api/live?session=sess_live_err", nil)
+		req = req.WithContext(ContextWithCaller(req.Context(), "uid-alice", "alice@example.com", "member"))
+		rec := httptest.NewRecorder()
+		lp.HandleWebSocket(rec, req)
+
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("HandleWebSocket status = %d, want %d (body=%q)", rec.Code, http.StatusInternalServerError, rec.Body.String())
+		}
+		if strings.TrimSpace(rec.Body.String()) != "internal server error" {
+			t.Errorf("HandleWebSocket body = %q, want %q", strings.TrimSpace(rec.Body.String()), "internal server error")
+		}
+		if strings.Contains(rec.Body.String(), "prod-secret-proj") {
+			t.Errorf("HandleWebSocket leaked internal error: %q", rec.Body.String())
+		}
+		if !strings.Contains(logBuf.String(), "prod-secret-proj") {
+			t.Errorf("expected server logs to record backend error, got: %s", logBuf.String())
+		}
+	})
+
+	t.Run("not_found_session_proceeds_and_sanitizes_unconfigured_vertex_error", func(t *testing.T) {
+		logBuf.Reset()
+		store := NewMemoryStore()
+		lp := NewLiveProxy(nil, "", "us", "gemini-transcribe-live-1")
+		lp.SetPersistence(store, &NoopAudioStore{})
+
+		req := httptest.NewRequest(http.MethodGet, "/api/live?session=sess_new_not_yet_saved", nil)
+		req = req.WithContext(ContextWithCaller(req.Context(), "uid-alice", "alice@example.com", "member"))
+		rec := httptest.NewRecorder()
+		lp.HandleWebSocket(rec, req)
+
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("HandleWebSocket status = %d, want %d (body=%q)", rec.Code, http.StatusServiceUnavailable, rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), "GOOGLE_CLOUD_PROJECT") {
+			t.Errorf("HandleWebSocket leaked internal env var name: %q", rec.Body.String())
+		}
+		if strings.TrimSpace(rec.Body.String()) != "live transcription service unavailable" {
+			t.Errorf("HandleWebSocket body = %q, want %q", strings.TrimSpace(rec.Body.String()), "live transcription service unavailable")
+		}
+	})
+
+	t.Run("upstream_dial_failure_sanitizes_ws_error_and_logs_details", func(t *testing.T) {
+		logBuf.Reset()
+		store := NewMemoryStore()
+		vertexAuth := &VertexAuth{
+			tokenSource: oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "test-vertex-token"}),
+		}
+		lp := NewLiveProxy(vertexAuth, "test-proj", "us", "gemini-transcribe-live-1")
+		// Point upstream at a closed local port to trigger deterministic dial failure.
+		deadSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		deadURL := "ws" + strings.TrimPrefix(deadSrv.URL, "http") + "/secret-internal-upstream"
+		deadSrv.Close()
+		lp.upstreamURL = deadURL
+		lp.SetPersistence(store, &NoopAudioStore{})
+
+		proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			r = r.WithContext(ContextWithCaller(r.Context(), "uid-alice", "alice@example.com", "member"))
+			lp.HandleWebSocket(w, r)
+		}))
+		defer proxySrv.Close()
+
+		wsURL := "ws" + strings.TrimPrefix(proxySrv.URL, "http") + "/api/live?session=sess_dial_fail"
+		clientConn, _, err := websocket.Dial(ctx, wsURL, nil)
+		if err != nil {
+			t.Fatalf("websocket.Dial failed: %v", err)
+		}
+		defer func() { _ = clientConn.Close(websocket.StatusNormalClosure, "done") }()
+
+		_, data, err := clientConn.Read(ctx)
+		if err != nil {
+			t.Fatalf("clientConn.Read failed: %v", err)
+		}
+		_ = clientConn.Close(websocket.StatusNormalClosure, "done")
+		proxySrv.Close()
+
+		var ev ClientTranscriptEvent
+		if err := json.Unmarshal(data, &ev); err != nil {
+			t.Fatalf("json.Unmarshal failed: %v", err)
+		}
+		if ev.Type != "error" || ev.Error != "Failed to connect to Vertex Live API" {
+			t.Errorf("client error event = %+v, want sanitized dial error", ev)
+		}
+		if strings.Contains(ev.Error, "secret-internal-upstream") || strings.Contains(ev.Error, "connection refused") {
+			t.Errorf("client error event leaked upstream dial details: %q", ev.Error)
+		}
+		if !strings.Contains(logBuf.String(), "secret-internal-upstream") {
+			t.Errorf("expected server logs to contain upstream URL/error, got: %s", logBuf.String())
+		}
+	})
+}

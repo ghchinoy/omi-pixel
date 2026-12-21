@@ -366,11 +366,16 @@ func (lp *LiveProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "forbidden", http.StatusForbidden)
 				return
 			}
+		} else if !isSessionNotFoundError(err) {
+			log.Printf("[LiveProxy] Failed to check existing session %s: %v", clientSessionID, err)
+			http.Error(w, "internal server error", http.StatusInternalServerError)
+			return
 		}
 	}
 
 	if lp.vertexAuth == nil || lp.projectID == "" {
-		http.Error(w, "Vertex AI credentials or GOOGLE_CLOUD_PROJECT not configured", http.StatusServiceUnavailable)
+		log.Printf("[LiveProxy] Vertex AI credentials or GOOGLE_CLOUD_PROJECT not configured")
+		http.Error(w, "live transcription service unavailable", http.StatusServiceUnavailable)
 		return
 	}
 
@@ -434,7 +439,7 @@ func (lp *LiveProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 		log.Printf("[LiveProxy] Failed to dial Vertex AI live endpoint (%s): %v", vertexURL, err)
 		_ = writeClientJSON(ctx, clientConn, ClientTranscriptEvent{
 			Type:  "error",
-			Error: fmt.Sprintf("Failed to connect to Vertex Live API: %v", err),
+			Error: "Failed to connect to Vertex Live API",
 		})
 		return
 	}
@@ -475,7 +480,7 @@ func (lp *LiveProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 		log.Printf("[LiveProxy] Vertex returned setup error: %s", setupResp.Error.Message)
 		_ = writeClientJSON(ctx, clientConn, ClientTranscriptEvent{
 			Type:  "error",
-			Error: setupResp.Error.Message,
+			Error: "Vertex Live setup failed",
 		})
 		return
 	}
@@ -534,7 +539,7 @@ func (lp *LiveProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 				log.Printf("[LiveProxy] Upstream error: %s", vMsg.Error.Message)
 				_ = writeClientJSON(ctx, clientConn, ClientTranscriptEvent{
 					Type:  "error",
-					Error: vMsg.Error.Message,
+					Error: "Upstream live transcription error",
 				})
 				continue
 			}
@@ -585,7 +590,7 @@ func (lp *LiveProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 			log.Printf("[LiveProxy] Rejecting invalid client frame (session=%q): %v", clientSessionID, valErr)
 			if writeErr := writeClientJSON(ctx, clientConn, ClientTranscriptEvent{
 				Type:  "error",
-				Error: fmt.Sprintf("Invalid audio frame: %v", valErr),
+				Error: "Invalid audio frame",
 			}); writeErr != nil {
 				break
 			}
