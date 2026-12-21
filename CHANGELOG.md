@@ -8,6 +8,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-20
+
+### Added
+- **Typed Auth Errors & Allowlist Banners (`app/`)**: Added `BackendAccessStatus` (`ok`, `unauthenticated`, `forbidden`, `networkError`, `serverError`) with single-retry HTTP 401 token refresh in `ApiClient`, surfaced actionable allowlist / sign-in banners on `HomeScreen`, `LiveScreen`, and `SetupWizardScreen`, decoupled `AuthService` → `SessionManager` cache invalidation via a listener registry, wired the AppBar Settings button to refresh sessions on return, and made the empty-state builder reactive to backend URL and auth-mode changes (#26).
+- **Audio Playback Error Surface & Localhost Cleartext Config (`app/`)**: Added Android `network_security_config.xml` permitting cleartext strictly for `localhost` / `127.0.0.1` (`base-config cleartextTrafficPermitted="false"`), logged `SessionDetailScreen` audio load failures to `DiagnosticLogService`, and added an inline error banner with a **Retry** button that forces a Firebase token refresh (`forceRefresh: true`) (#16).
+- **Reusable Semantic Flutter Widgets & Accessible Tooltips (`app/`)**: Extracted `AccessibleAudioScrubber`, `SelectableOptionCard`, `StepProgressPill`, and `TranscriptSegmentTile` under `app/lib/ui/widgets` with TalkBack-friendly semantics (#21), added explicit tooltips across all `IconButton` controls (`Refresh conversations`, `Play/Pause/Replay audio`, `Save/Saving settings`), and added a Dart-aware `accessibility_guard_test.dart` ensuring every `IconButton` in `lib/ui/` provides a non-empty `tooltip:` (#25).
+
+### Performance
+- **Virtualized Chunked Live Transcripts (`app/`)**: Replaced O(N²) full-string live transcript concatenation with immutable `LiveTranscriptSnapshot` lists in `SessionManager` and a virtualized `ListView.builder` on `LiveScreen` with `<80px` bottom-proximity and active-drag auto-scroll gating (#18).
+- **Streaming Multipart Uploads & Event-Driven Orphan Recovery (`service/`)**: Replaced `ParseMultipartForm` buffering with streaming `MultipartReader` and eliminated duplicate base64/memory copies when GCS URIs are available (#24); upgraded `LiveProxy` orphan recovery to event-driven cancellation (waking immediately on reconnect, 9-minute rotation, upload, or delete), single-buffer in-place 44-byte WAV header assembly, and monotonic `nextGen++` session generation guards (#27).
+- **Web SPA Focus Preservation & Snapshot Diffing (`service/web/`)**: Upgraded to `@ghchinoy/lustrous-lit@0.3.1` with `<h1 class="brand-heading">` semantics (#15), added DOM snapshot diffing and Shadow DOM / speaker roster focus preservation across 5-second silent polls, and skipped redundant snapshot serialization on search keystrokes (#22, #28).
+
+### Security
+- **Backend Input & Offline Hardening (`service/`)**: Enforced a `10,000`-segment cap across `POST /api/sessions/{id}/segments`, `Store.SaveSegments`, and `runDiarizationAndPersist` (#19); strictly validated client JSON audio frames and `audio/pcm` MIME types in `LiveProxy` before forwarding to Vertex AI (#20); and isolated `AUTH_DISABLED=true` offline runs from `FIREBASE_*` env leakage and placeholder GCP project/bucket IDs (#23).
+- **Release Log Privacy (`app/`)**: Suppressed `debugPrint` output in release builds (`kReleaseMode`) and removed sensitive transcript text, email addresses, and token snippets from Flutter logs (#17).
+
 ## [0.5.2] - 2026-12-17
 
 ### Added
@@ -174,7 +190,11 @@ _Initial release._
 - Audio playback cards with turn tap-to-seek synchronization on both mobile and web clients.
 - Infrastructure automation scripts (`infra/`) and top-level `Makefile`.
 
-[Unreleased]: https://github.com/ghchinoy/omi-pixel/compare/v0.4.4...HEAD
+[Unreleased]: https://github.com/ghchinoy/omi-pixel/compare/v0.5.3...HEAD
+[0.5.3]: https://github.com/ghchinoy/omi-pixel/compare/v0.5.2...v0.5.3
+[0.5.2]: https://github.com/ghchinoy/omi-pixel/compare/v0.5.1...v0.5.2
+[0.5.1]: https://github.com/ghchinoy/omi-pixel/compare/v0.5.0...v0.5.1
+[0.5.0]: https://github.com/ghchinoy/omi-pixel/compare/v0.4.4...v0.5.0
 [0.4.4]: https://github.com/ghchinoy/omi-pixel/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/ghchinoy/omi-pixel/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/ghchinoy/omi-pixel/compare/v0.4.1...v0.4.2
