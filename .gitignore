@@ -58,3 +58,6 @@ app/macos/Runner/GoogleService-Info.plist
 .beads-credential-key
 .beads/proxieddb/
 *.gate.lock*
+
+# Local Stitch workspace pinning (run `stitch config set workspace <id>`)
+.stitch.json
