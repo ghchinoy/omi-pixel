@@ -93,6 +93,9 @@ const spaTemplate = `<!doctype html>
       height: 40px;
       border-radius: var(--lustrous-radius-s, 6px);
     }
+    [hidden] {
+      display: none !important;
+    }
     .code-snippet {
       margin: 0;
       padding: var(--lustrous-space-m, 12px);
@@ -919,6 +922,7 @@ const spaTemplate = `<!doctype html>
     function routeView(options = {}) {
       clearPollTimer();
       cleanupSessionAudio();
+      cleanupDupBlobUrls();
       if (!currentUser) return;
       const token = nextNavigationToken();
       const moveFocus = Boolean(options.moveFocus);
@@ -1244,15 +1248,24 @@ const spaTemplate = `<!doctype html>
     function attachSessionAudioToDom(blobUrl, sizeBytes, options = {}) {
       const player = document.getElementById("session-audio-player");
       const loadRow = document.getElementById("session-audio-load-row");
+      const loadBtn = document.getElementById("load-audio-btn");
       const statusText = document.getElementById("audio-status-text");
       if (!player) return null;
+      const shouldMoveFocus = Boolean(
+        document.activeElement &&
+        ((loadBtn && document.activeElement === loadBtn) ||
+          (loadRow && typeof loadRow.contains === "function" && loadRow.contains(document.activeElement)))
+      );
       player.src = blobUrl;
-      player.style.display = "";
-      if (loadRow) loadRow.style.display = "none";
+      player.hidden = false;
+      if (loadRow) loadRow.hidden = true;
       const readyMsg = "Audio loaded (" + (sizeBytes / 1024 / 1024).toFixed(1) + " MB)";
       if (statusText) statusText.textContent = readyMsg;
       if (typeof options.currentTime === "number" && options.currentTime > 0) {
         player.currentTime = options.currentTime;
+      }
+      if (shouldMoveFocus) {
+        focusElementSafe(player, { preventScroll: true });
       }
       if (options.autoplay) {
         playAudioSafely(player);
@@ -1461,6 +1474,9 @@ const spaTemplate = `<!doctype html>
       const moveFocus = !silent && Boolean(options.moveFocus);
       const main = document.getElementById("app-view");
       if (!silent) {
+        if (activeSessionAudio.sessionId === sessionId && activeSessionAudio.inFlightPromise) {
+          cleanupSessionAudio();
+        }
         liveRegionLastByDedupeKey.delete("session-detail-status:" + sessionId);
         liveRegionLastByDedupeKey.delete("audio-status:" + sessionId);
         main.innerHTML = renderLoadingState("Loading conversation…");
@@ -1626,7 +1642,7 @@ const spaTemplate = `<!doctype html>
             '</lustrous-text>' +
             '</lustrous-flex>' +
             '<lustrous-flex id="session-audio-load-row" align="center" justify="space-between" gap="m" wrap="wrap"' +
-            (hasLoadedSessionAudio ? ' style="display:none;"' : "") +
+            (hasLoadedSessionAudio ? " hidden" : "") +
             '>' +
             '<lustrous-button id="load-audio-btn" variant="outline" size="s" icon="download"' +
             (isLoadingSessionAudio ? " disabled" : "") +
@@ -1634,7 +1650,7 @@ const spaTemplate = `<!doctype html>
             '<lustrous-text variant="body-small" muted>Audio is loaded on demand to save bandwidth</lustrous-text>' +
             '</lustrous-flex>' +
             '<audio id="session-audio-player" controls preload="metadata"' +
-            (hasLoadedSessionAudio ? "" : ' style="display:none;"') +
+            (hasLoadedSessionAudio ? "" : " hidden") +
             '></audio>' +
             '</lustrous-flex>' +
             '</lustrous-box>'
@@ -1918,7 +1934,7 @@ const spaTemplate = `<!doctype html>
           }
           if (e && e.status === 404) {
             const container = document.getElementById("audio-player-container");
-            if (container) container.style.display = "none";
+            if (container) container.hidden = true;
             return null;
           }
           if (e && e.message === "ACCESS_DENIED") {
@@ -2170,16 +2186,23 @@ const spaTemplate = `<!doctype html>
 
           activeDupBlobUrls.push(url);
           const readyMsg = "Audio ready (" + (blob.size / (1024 * 1024)).toFixed(2) + " MB)";
+          let focusPlayer = null;
           for (const t of targets) {
             const p = document.getElementById(t.playerId);
+            const btn = t.loadBtnId ? document.getElementById(t.loadBtnId) : null;
+            if (btn && document.activeElement === btn && p) {
+              focusPlayer = p;
+            }
             if (p) {
               p.src = url;
-              p.style.display = "";
+              p.hidden = false;
             }
-            const btn = t.loadBtnId ? document.getElementById(t.loadBtnId) : null;
-            if (btn) btn.style.display = "none";
+            if (btn) btn.hidden = true;
             const st = document.getElementById(t.statusId);
             if (st) st.textContent = readyMsg;
+          }
+          if (focusPlayer) {
+            focusElementSafe(focusPlayer, { preventScroll: true });
           }
           announceStatus(prefix + readyMsg, { dedupeKey });
           if (options.autoplay !== false) {
@@ -2288,7 +2311,7 @@ const spaTemplate = `<!doctype html>
           '<lustrous-text variant="body-small" muted>Started: ' + escapeHtml(timeStr) + ' · Mode: ' + escapeHtml(item.transcription_mode || "verbatim") + '</lustrous-text>' +
           (item.has_audio
             ? '<lustrous-button id="' + loadBtnId + '" class="dup-load-audio-btn" variant="outline" size="s" icon="download">' + escapeHtml(formatLoadAudioLabel(item)) + '</lustrous-button>' +
-              '<audio id="' + playerId + '" controls preload="metadata" style="display:none;"></audio>' +
+              '<audio id="' + playerId + '" controls preload="metadata" hidden></audio>' +
               '<lustrous-text id="' + statusId + '" variant="body-small" muted>' + escapeHtml(idleAudioHint) + '</lustrous-text>'
             : '<lustrous-text variant="body-small" muted>No audio file</lustrous-text>') +
           '<pre class="dup-snippet">' + escapeHtml(transcriptPreviewText(item)) + '</pre>' +

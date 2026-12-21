@@ -656,6 +656,17 @@ function createDomSpaContext(options = {}) {
       textContent: "",
       value: attrsMap.get("value") || "",
       open: attrsMap.has("open"),
+      disabled: attrsMap.has("disabled"),
+      get hidden() {
+        return node.attributes.has("hidden");
+      },
+      set hidden(val) {
+        if (val) {
+          node.attributes.set("hidden", "");
+        } else {
+          node.attributes.delete("hidden");
+        }
+      },
       selectionStart: 0,
       selectionEnd: 0,
       innerHTMLWrites: 0,
@@ -1868,7 +1879,10 @@ func TestSessionDetailLazyAudioAndBlobLifecycle(t *testing.T) {
   assert.ok(loadBtn, "expected compact #load-audio-btn");
   assert.equal(audioRequests.length, 0, "opening session detail must make zero /audio fetches");
 
-  // 3. Clicking #load-audio-btn routes through apiRequest (refreshes token on 401), hydrates player, and plays.
+  // 3. Clicking #load-audio-btn routes through apiRequest (refreshes token on 401), hydrates player, moves focus, and plays.
+  assert.equal(ctx.document.getElementById("session-audio-player").hidden, true, "unloaded player must use hidden attribute");
+  assert.equal(ctx.document.getElementById("session-audio-load-row").hidden, false);
+  loadBtn.focus();
   loadBtn.dispatchEvent("click", {});
   await flush();
   await flush();
@@ -1881,8 +1895,10 @@ func TestSessionDetailLazyAudioAndBlobLifecycle(t *testing.T) {
   const firstBlobUrl = ctx.getCreatedBlobUrls()[0];
   const player1 = ctx.document.getElementById("session-audio-player");
   assert.equal(player1.src, firstBlobUrl);
+  assert.equal(player1.hidden, false, "hydrated player must clear hidden attribute");
   assert.equal(player1.playCalls, 1, "clicking Load audio must start playback");
-  assert.equal(ctx.document.getElementById("session-audio-load-row").style.display, "none");
+  assert.equal(ctx.document.getElementById("session-audio-load-row").hidden, true, "load row must be hidden via hidden attribute");
+  assert.equal(ctx.document.activeElement, player1, "hiding focused #load-audio-btn must move focus to revealed <audio>");
 
   // 4. Silent poll re-render of same session reuses existing Blob URL with 0 new audio fetches and 0 revocations.
   player1.currentTime = 9.5;
@@ -1943,6 +1959,36 @@ func TestSessionDetailLazyAudioAndBlobLifecycle(t *testing.T) {
     assert.equal(pendingAudioSignal.aborted, true, trigger + " must abort in-flight session audio fetch");
     pendingAudioResolve = null;
   }
+
+  // 9. Non-silent same-session re-render (e.g. reprocessSession) while WAV fetch is in flight
+  //    aborts the stale fetch and leaves the re-rendered #load-audio-btn enabled and clickable.
+  await ctx.spa.renderSessionDetail("s-audio-2", false);
+  pendingAudioResolve = "DEFER";
+  pendingAudioSignal = null;
+  ctx.document.getElementById("load-audio-btn").dispatchEvent("click", {});
+  await flush();
+  assert.ok(pendingAudioSignal, "expected in-flight AbortSignal before reprocessSession");
+  assert.equal(pendingAudioSignal.aborted, false);
+  const staleSignal = pendingAudioSignal;
+
+  // Trigger non-silent re-render for the same sessionId (as reprocessSession does)
+  pendingAudioResolve = null;
+  await ctx.spa.reprocessSession("s-audio-2");
+  await flush();
+  assert.equal(staleSignal.aborted, true, "non-silent same-session re-render must abort stale in-flight audio fetch");
+  const reRenderedBtn = ctx.document.getElementById("load-audio-btn");
+  assert.ok(reRenderedBtn, "expected re-rendered #load-audio-btn");
+  assert.equal(reRenderedBtn.disabled, false, "re-rendered #load-audio-btn must not be stuck disabled");
+  assert.equal(reRenderedBtn.getAttribute("disabled"), null, "re-rendered #load-audio-btn must not have disabled attribute");
+
+  // Clicking the re-rendered #load-audio-btn must succeed normally.
+  const audioCountBeforeRetry = audioRequests.length;
+  reRenderedBtn.dispatchEvent("click", {});
+  await flush();
+  await flush();
+  assert.equal(audioRequests.length, audioCountBeforeRetry + 1, "clicking re-rendered #load-audio-btn must issue a fresh audio fetch");
+  assert.equal(ctx.document.getElementById("session-audio-player").hidden, false);
+  assert.equal(ctx.document.getElementById("session-audio-load-row").hidden, true);
 })().catch((err) => {
   console.error(err);
   process.exit(1);
@@ -2019,7 +2065,10 @@ func TestDuplicateCompareModalLazySharedAudioAndAbortCleanup(t *testing.T) {
   const loadBtnB = ctx.document.getElementById("dup-load-audio-b");
   assert.ok(loadBtnA && loadBtnB, "expected per-column Load audio buttons");
 
-  // 2. Clicking Load audio on a sameHash pair issues 1 fetch and hydrates both players with the same Blob URL.
+  // 2. Clicking Load audio on a sameHash pair issues 1 fetch, hydrates both players, uses hidden attribute, and moves focus.
+  assert.equal(ctx.document.getElementById("dup-audio-a").hidden, true);
+  assert.equal(ctx.document.getElementById("dup-audio-b").hidden, true);
+  loadBtnA.focus();
   loadBtnA.dispatchEvent("click", {});
   await flush();
   await flush();
@@ -2031,8 +2080,11 @@ func TestDuplicateCompareModalLazySharedAudioAndAbortCleanup(t *testing.T) {
   const playerB = ctx.document.getElementById("dup-audio-b");
   assert.equal(playerA.src, sharedUrl, "#dup-audio-a must receive shared Blob URL");
   assert.equal(playerB.src, sharedUrl, "#dup-audio-b must receive the exact same shared Blob URL");
-  assert.equal(loadBtnA.style.display, "none");
-  assert.equal(loadBtnB.style.display, "none");
+  assert.equal(playerA.hidden, false);
+  assert.equal(playerB.hidden, false);
+  assert.equal(loadBtnA.hidden, true);
+  assert.equal(loadBtnB.hidden, true);
+  assert.equal(ctx.document.activeElement, playerA, "hiding focused #dup-load-audio-a must move focus to #dup-audio-a");
 
   // 3. Closing modal revokes activeDupBlobUrls.
   const dialog = ctx.document.getElementById("dup-compare-dialog");
@@ -2057,6 +2109,20 @@ func TestDuplicateCompareModalLazySharedAudioAndAbortCleanup(t *testing.T) {
   await flush();
   assert.equal(capturedSignals[0].aborted, true, "closing modal must abort in-flight Recording A fetch");
   assert.equal(capturedSignals[1].aborted, true, "closing modal must abort in-flight Recording B fetch");
+
+  // 5. Browser popstate (routeView) cleans up activeDupBlobUrls and aborts in-flight modal fetches.
+  deferAudio = false;
+  await ctx.spa.openDuplicateCompareModal("dup-a", "dup-b", "Exact duplicate audio");
+  ctx.document.getElementById("dup-load-audio-a").dispatchEvent("click", {});
+  await flush();
+  await flush();
+  assert.equal(ctx.spa.getActiveDupBlobUrls().length, 1);
+  const popstateUrl = ctx.spa.getActiveDupBlobUrls()[0];
+
+  ctx.window.dispatchEvent("popstate", {});
+  await flush();
+  assert.equal(ctx.spa.getActiveDupBlobUrls().length, 0, "popstate routeView must clear activeDupBlobUrls");
+  assert.ok(ctx.getRevokedBlobUrls().includes(popstateUrl), "popstate routeView must revoke modal Blob URL");
 })().catch((err) => {
   console.error(err);
   process.exit(1);
