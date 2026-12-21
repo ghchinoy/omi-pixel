@@ -769,21 +769,44 @@ func (s *Server) handleReprocessSession(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	reader, _, err := s.audioStore.DownloadWAV(ctx, id)
-	if err != nil {
-		log.Printf("[handleReprocessSession] Failed to download audio for session %s: %v", id, err)
-		if isAudioNotFoundError(err) {
-			http.Error(w, "audio not found", http.StatusNotFound)
+	var gcsURI string
+	if strings.HasPrefix(session.AudioURL, "gs://") {
+		gcsURI = session.AudioURL
+	}
+
+	var audioBytes []byte
+	if gcsURI != "" {
+		size, err := s.audioStore.StatWAV(ctx, id)
+		if err != nil {
+			log.Printf("[handleReprocessSession] Failed to stat audio for session %s: %v", id, err)
+			if isAudioNotFoundError(err) {
+				http.Error(w, "audio not found", http.StatusNotFound)
+				return
+			}
+			http.Error(w, "internal server error", http.StatusInternalServerError)
 			return
 		}
-		http.Error(w, "internal server error", http.StatusInternalServerError)
-		return
-	}
-	audioBytes, err := io.ReadAll(io.LimitReader(reader, maxAudioBodyBytes))
-	_ = reader.Close()
-	if err != nil || len(audioBytes) < 44 {
-		http.Error(w, "stored audio is invalid or unreadable", http.StatusInternalServerError)
-		return
+		if size < 44 {
+			http.Error(w, "stored audio is invalid or unreadable", http.StatusInternalServerError)
+			return
+		}
+	} else {
+		reader, _, err := s.audioStore.DownloadWAV(ctx, id)
+		if err != nil {
+			log.Printf("[handleReprocessSession] Failed to download audio for session %s: %v", id, err)
+			if isAudioNotFoundError(err) {
+				http.Error(w, "audio not found", http.StatusNotFound)
+				return
+			}
+			http.Error(w, "internal server error", http.StatusInternalServerError)
+			return
+		}
+		audioBytes, err = io.ReadAll(io.LimitReader(reader, maxAudioBodyBytes))
+		_ = reader.Close()
+		if err != nil || len(audioBytes) < 44 {
+			http.Error(w, "stored audio is invalid or unreadable", http.StatusInternalServerError)
+			return
+		}
 	}
 
 	generateSummary := true
@@ -793,11 +816,6 @@ func (s *Server) handleReprocessSession(w http.ResponseWriter, r *http.Request) 
 	summaryModelOverride := ResolveSummaryModel(r.URL.Query().Get("summary_model"), "")
 	if modeParam := r.URL.Query().Get("mode"); modeParam != "" {
 		session.TranscriptionMode = NormalizeTranscriptionMode(modeParam)
-	}
-
-	var gcsURI string
-	if strings.HasPrefix(session.AudioURL, "gs://") {
-		gcsURI = session.AudioURL
 	}
 
 	session.Status = StatusProcessing

@@ -118,7 +118,6 @@ echo "==> Granting IAM roles to '${SA_EMAIL}'..."
 ROLES=(
   roles/aiplatform.user
   roles/datastore.user
-  roles/storage.objectAdmin
   roles/firebaseauth.viewer
 )
 
@@ -168,6 +167,25 @@ if ! gcloud storage buckets describe "gs://${BUCKET}" --project="${GOOGLE_CLOUD_
     --uniform-bucket-level-access || true
 else
   echo "==> Cloud Storage bucket 'gs://${BUCKET}' already exists."
+fi
+
+echo "==> Granting bucket-scoped IAM role 'roles/storage.objectUser' on 'gs://${BUCKET}' to '${SA_EMAIL}'..."
+gcloud storage buckets add-iam-policy-binding "gs://${BUCKET}" \
+  --project="${GOOGLE_CLOUD_PROJECT}" \
+  --member="serviceAccount:${SA_EMAIL}" \
+  --role="roles/storage.objectUser" >/dev/null
+
+# Revoke legacy project-level roles/storage.objectAdmin if present from older setup.sh runs
+if gcloud projects get-iam-policy "${GOOGLE_CLOUD_PROJECT}" \
+  --flatten="bindings[].members" \
+  --filter="bindings.members:serviceAccount:${SA_EMAIL}" \
+  --format="value(bindings.role)" 2>/dev/null | grep -Fxq "roles/storage.objectAdmin"; then
+  echo "==> Revoking legacy project-level 'roles/storage.objectAdmin' from '${SA_EMAIL}'..."
+  gcloud projects remove-iam-policy-binding "${GOOGLE_CLOUD_PROJECT}" \
+    --member="serviceAccount:${SA_EMAIL}" \
+    --role="roles/storage.objectAdmin" \
+    --condition=None \
+    --quiet >/dev/null 2>&1 || true
 fi
 
 if [[ "${RETENTION_DAYS}" -gt 0 ]]; then

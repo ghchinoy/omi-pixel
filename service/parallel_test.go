@@ -315,6 +315,10 @@ func (a *stubAudioStore) UploadWAV(_ context.Context, sessionID string, _ []byte
 	return fmt.Sprintf("gs://test-bucket/sessions/%s/audio.wav", sessionID), nil
 }
 
+func (a *stubAudioStore) StatWAV(_ context.Context, _ string) (int64, error) {
+	return 0, errors.New("not implemented")
+}
+
 func (a *stubAudioStore) DownloadWAV(_ context.Context, _ string) (io.ReadCloser, int64, error) {
 	return nil, 0, errors.New("not implemented")
 }
