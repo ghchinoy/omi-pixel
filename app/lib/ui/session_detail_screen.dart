@@ -13,6 +13,8 @@ import '../services/recording_file_store.dart';
 import '../services/session_manager.dart';
 import '../services/settings_service.dart';
 import '../theme/lustrous_theme.dart';
+import 'widgets/accessible_audio_scrubber.dart';
+import 'widgets/transcript_segment_tile.dart';
 
 class SessionDetailScreen extends StatefulWidget {
   final Session session;
@@ -695,10 +697,9 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
                                     ? totalDur.inMilliseconds / 1000.0
                                     : session.durationSeconds;
 
-                                return Slider(
-                                  value: _currentPositionSec.clamp(0.0, maxSec > 0 ? maxSec : 1.0),
-                                  min: 0.0,
-                                  max: maxSec > 0 ? maxSec : 1.0,
+                                return AccessibleAudioScrubber(
+                                  value: _currentPositionSec,
+                                  max: maxSec,
                                   activeColor: theme.colorScheme.primary,
                                   onChanged: (val) {
                                     _audioPlayer.seek(Duration(milliseconds: (val * 1000).toInt()));
@@ -877,78 +878,17 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
   }
 
   Widget _buildSegmentBubble(BuildContext context, Segment seg) {
-    final theme = Theme.of(context);
     final speakerPalette = _getSpeakerCategory(context, seg.speakerId);
     final isPlayingThisSegment = _audioAvailable &&
         _currentPositionSec >= seg.start &&
         _currentPositionSec <= seg.end;
 
-    return InkWell(
-      onTap: () => _seekTo(seg.start),
-      borderRadius: BorderRadius.circular(12.0),
-      child: Container(
-        margin: const EdgeInsets.only(bottom: 12.0),
-        padding: const EdgeInsets.all(14.0),
-        decoration: BoxDecoration(
-          color: isPlayingThisSegment
-              ? speakerPalette.container.withValues(alpha: 0.55)
-              : theme.colorScheme.surfaceContainer,
-          borderRadius: BorderRadius.circular(12.0),
-          border: Border.all(
-            color: isPlayingThisSegment
-                ? speakerPalette.onContainer
-                : theme.colorScheme.outlineVariant,
-            width: isPlayingThisSegment ? 1.5 : 1.0,
-          ),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
-                  decoration: BoxDecoration(
-                    color: speakerPalette.container,
-                    borderRadius: BorderRadius.circular(999),
-                  ),
-                  child: Text(
-                    seg.speaker,
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.bold,
-                      color: speakerPalette.onContainer,
-                    ),
-                  ),
-                ),
-                Row(
-                  children: [
-                    if (_audioAvailable) ...[
-                      Icon(Icons.play_arrow, size: 14, color: theme.colorScheme.onSurfaceVariant),
-                      const SizedBox(width: 2),
-                    ],
-                    Text(
-                      '${_formatDuration(seg.start)} - ${_formatDuration(seg.end)}',
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: theme.colorScheme.onSurfaceVariant,
-                      ),
-                    ),
-                  ],
-                ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            Text(
-              seg.text,
-              style: theme.textTheme.bodyMedium?.copyWith(
-                height: 1.5,
-                fontSize: 15,
-              ),
-            ),
-          ],
-        ),
-      ),
+    return TranscriptSegmentTile(
+      segment: seg,
+      speakerPalette: speakerPalette,
+      audioAvailable: _audioAvailable,
+      isPlaying: isPlayingThisSegment,
+      onTap: _audioAvailable ? () => _seekTo(seg.start) : null,
     );
   }
 }

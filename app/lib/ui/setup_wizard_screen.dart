@@ -8,6 +8,7 @@ import '../services/session_manager.dart';
 import '../services/settings_service.dart';
 import '../theme/lustrous_theme.dart';
 import 'home_screen.dart';
+import 'widgets/step_progress_pill.dart';
 
 /// Guided two-step first-launch setup wizard.
 ///
@@ -216,73 +217,32 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
   Widget _buildStepHeader(ThemeData theme, LustrousColors lustrous) {
     return Row(
       children: [
-        _buildStepPill(
-          theme: theme,
-          lustrous: lustrous,
+        StepProgressPill(
           stepNumber: 1,
+          totalSteps: 2,
           label: 'Backend',
           active: _currentStep == 0,
           completed: _currentStep > 0,
         ),
         Expanded(
-          child: Container(
-            height: 2,
-            margin: const EdgeInsets.symmetric(horizontal: 10),
-            color: _currentStep > 0
-                ? lustrous.positive
-                : theme.colorScheme.outlineVariant,
+          child: ExcludeSemantics(
+            child: Container(
+              height: 2,
+              margin: const EdgeInsets.symmetric(horizontal: 10),
+              color: _currentStep > 0
+                  ? lustrous.positive
+                  : theme.colorScheme.outlineVariant,
+            ),
           ),
         ),
-        _buildStepPill(
-          theme: theme,
-          lustrous: lustrous,
+        StepProgressPill(
           stepNumber: 2,
+          totalSteps: 2,
           label: 'Sign In',
           active: _currentStep == 1,
           completed: false,
         ),
       ],
-    );
-  }
-
-  Widget _buildStepPill({
-    required ThemeData theme,
-    required LustrousColors lustrous,
-    required int stepNumber,
-    required String label,
-    required bool active,
-    required bool completed,
-  }) {
-    final bg = completed
-        ? lustrous.positiveContainer
-        : (active ? theme.colorScheme.primaryContainer : theme.colorScheme.surfaceContainerHigh);
-    final fg = completed
-        ? lustrous.onPositiveContainer
-        : (active ? theme.colorScheme.onPrimaryContainer : theme.colorScheme.onSurfaceVariant);
-
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-      decoration: BoxDecoration(
-        color: bg,
-        borderRadius: BorderRadius.circular(999),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          if (completed)
-            Icon(Icons.check_circle, size: 16, color: fg)
-          else
-            Text(
-              '$stepNumber',
-              style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: fg),
-            ),
-          const SizedBox(width: 6),
-          Text(
-            label,
-            style: TextStyle(fontWeight: FontWeight.w600, fontSize: 13, color: fg),
-          ),
-        ],
-      ),
     );
   }
 
