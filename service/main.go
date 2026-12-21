@@ -243,10 +243,16 @@ func main() {
 		log.Printf("Vertex AI ADC initialized (Project: %s, Location: %s)", projectID, location)
 	}
 
+	allowedOrigins := parseAllowedOrigins(os.Getenv("ALLOWED_ORIGINS"))
+	if len(allowedOrigins) > 0 {
+		log.Printf("Configured allowed CORS/WebSocket origins: %v", allowedOrigins)
+	}
+
 	geminiClient := NewGeminiClient(vertexAuth, projectID, location, geminiModel, titleModel, summaryModel)
 	geminiClient.SetTranscribeLocation(transcribeLocation)
 	liveProxy := NewLiveProxy(vertexAuth, projectID, transcribeLocation, liveModel)
 	liveProxy.SetPersistence(store, audioStore)
+	liveProxy.SetAllowedOrigins(allowedOrigins)
 
 	log.Printf("Gemini Transcribe configured: Batch=%s, Live=%s (TranscribeLoc=%s), Title=%s, Summary=%s (VertexLoc=%s)",
 		geminiModel, liveModel, transcribeLocation, titleModel, summaryModel, location)
@@ -259,6 +265,7 @@ func main() {
 	webConfig := buildWebConfig(projectID, authDisabled, os.Getenv)
 
 	server := NewServer(store, audioStore, geminiClient, liveProxy, authenticator, spaTmpl, webConfig)
+	server.SetAllowedOrigins(allowedOrigins)
 	httpServer := &http.Server{
 		Addr:         ":" + port,
 		Handler:      server.Routes(),

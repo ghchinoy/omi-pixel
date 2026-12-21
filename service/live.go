@@ -45,6 +45,7 @@ type LiveProxy struct {
 	upstreamURL       string // Optional override for testing with a local mock upstream server.
 	store             Store
 	audioStore        AudioStore
+	allowedOrigins    []string
 	orphanGracePeriod time.Duration
 	bgWg              sync.WaitGroup
 
@@ -246,6 +247,13 @@ func (lp *LiveProxy) SetPersistence(store Store, audioStore AudioStore) {
 	lp.audioStore = audioStore
 }
 
+// SetAllowedOrigins configures explicit cross-origin browser origins permitted on /api/live.
+// Wildcard or malformed entries are ignored; requests without an Origin header (native apps)
+// and same-origin requests remain permitted by websocket.Accept.
+func (lp *LiveProxy) SetAllowedOrigins(origins []string) {
+	lp.allowedOrigins = sanitizeAllowedOrigins(origins)
+}
+
 // WaitForFallbackJobs waits for any pending orphan-session recovery goroutines to finish.
 func (lp *LiveProxy) WaitForFallbackJobs() {
 	lp.bgWg.Wait()
@@ -373,17 +381,31 @@ func (lp *LiveProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		if !isSameOriginRequest(r, origin) {
+			if _, ok := isAllowedOrigin(origin, lp.allowedOrigins); !ok {
+				log.Printf("[LiveProxy] Rejected WebSocket connection from disallowed origin %q", origin)
+				http.Error(w, "origin not allowed", http.StatusForbidden)
+				return
+			}
+		}
+	}
+
 	if lp.vertexAuth == nil || lp.projectID == "" {
 		log.Printf("[LiveProxy] Vertex AI credentials or GOOGLE_CLOUD_PROJECT not configured")
 		http.Error(w, "live transcription service unavailable", http.StatusServiceUnavailable)
 		return
 	}
 
-	// 1. Upgrade client connection
-	clientConn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		InsecureSkipVerify: true,
-		OriginPatterns:     []string{"*"},
-	})
+	// 1. Upgrade client connection with strict origin verification (same-origin + explicit allowlist;
+	// requests without an Origin header from native mobile clients are permitted by coder/websocket).
+	var acceptOpts *websocket.AcceptOptions
+	if patterns := websocketOriginPatterns(lp.allowedOrigins); len(patterns) > 0 {
+		acceptOpts = &websocket.AcceptOptions{
+			OriginPatterns: patterns,
+		}
+	}
+	clientConn, err := websocket.Accept(w, r, acceptOpts)
 	if err != nil {
 		log.Printf("[LiveProxy] Failed to accept client websocket: %v", err)
 		return

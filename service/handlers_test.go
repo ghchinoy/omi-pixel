@@ -5056,3 +5056,314 @@ func TestHandleReprocessSession_SkipsGCSDownload(t *testing.T) {
 		}
 	})
 }
+
+func TestParseAllowedOrigins(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want []string
+	}{
+		{
+			name: "empty",
+			raw:  "",
+			want: nil,
+		},
+		{
+			name: "whitespace_and_commas_only",
+			raw:  " ,  , ",
+			want: nil,
+		},
+		{
+			name: "wildcard_rejected",
+			raw:  "*",
+			want: nil,
+		},
+		{
+			name: "glob_and_invalid_entries_ignored",
+			raw:  "*, https://*.example.com, ftp://files.example.com, https://example.com/path, https://user:pass@example.com, https://valid.example:8443/",
+			want: []string{"https://valid.example:8443"},
+		},
+		{
+			name: "normalizes_case_trailing_slash_and_deduplicates",
+			raw:  " HTTPS://App.Example.COM/ , http://localhost:3000, https://app.example.com, http://[::1]:5173 ",
+			want: []string{"https://app.example.com", "http://localhost:3000", "http://[::1]:5173"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := parseAllowedOrigins(tc.raw)
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("parseAllowedOrigins(%q) = %v, want %v", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestHTTPOriginAllowlist(t *testing.T) {
+	newTestHandler := func(t *testing.T, allowedRaw string) http.Handler {
+		t.Helper()
+		store := NewMemoryStore()
+		auth, err := NewAuthenticator(t.Context(), "test-proj", store, true)
+		if err != nil {
+			t.Fatalf("NewAuthenticator failed: %v", err)
+		}
+		server := NewServer(store, &NoopAudioStore{}, nil, nil, auth, nil, web.DefaultWebConfig)
+		server.SetAllowedOrigins(parseAllowedOrigins(allowedRaw))
+		return server.Routes()
+	}
+
+	t.Run("default_deny_omits_acao_on_get_and_rejects_untrusted_options", func(t *testing.T) {
+		handler := newTestHandler(t, "")
+
+		getReq := httptest.NewRequest(http.MethodGet, "/api/sessions", nil)
+		getReq.Header.Set("Origin", "https://untrusted.example")
+		getRec := httptest.NewRecorder()
+		handler.ServeHTTP(getRec, getReq)
+
+		if getRec.Code != http.StatusOK {
+			t.Fatalf("GET /api/sessions status = %d, want 200", getRec.Code)
+		}
+		if got := getRec.Header().Get("Access-Control-Allow-Origin"); got != "" {
+			t.Errorf("GET /api/sessions Access-Control-Allow-Origin = %q, want empty", got)
+		}
+		if got := getRec.Header().Get("Vary"); strings.Contains(got, "Origin") {
+			t.Errorf("GET /api/sessions Vary = %q, want no Origin when disallowed", got)
+		}
+
+		optReq := httptest.NewRequest(http.MethodOptions, "/api/sessions", nil)
+		optReq.Header.Set("Origin", "https://untrusted.example")
+		optRec := httptest.NewRecorder()
+		handler.ServeHTTP(optRec, optReq)
+
+		if optRec.Code != http.StatusForbidden {
+			t.Fatalf("OPTIONS /api/sessions status = %d, want %d", optRec.Code, http.StatusForbidden)
+		}
+		if got := optRec.Header().Get("Access-Control-Allow-Origin"); got != "" {
+			t.Errorf("OPTIONS /api/sessions Access-Control-Allow-Origin = %q, want empty", got)
+		}
+	})
+
+	t.Run("wildcard_env_does_not_allow_untrusted_origin", func(t *testing.T) {
+		handler := newTestHandler(t, "*")
+
+		req := httptest.NewRequest(http.MethodGet, "/api/sessions", nil)
+		req.Header.Set("Origin", "https://untrusted.example")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" {
+			t.Errorf("Access-Control-Allow-Origin with ALLOWED_ORIGINS=* = %q, want empty", got)
+		}
+
+		optReq := httptest.NewRequest(http.MethodOptions, "/api/sessions", nil)
+		optReq.Header.Set("Origin", "https://untrusted.example")
+		optRec := httptest.NewRecorder()
+		handler.ServeHTTP(optRec, optReq)
+
+		if optRec.Code != http.StatusForbidden {
+			t.Fatalf("OPTIONS with ALLOWED_ORIGINS=* status = %d, want %d", optRec.Code, http.StatusForbidden)
+		}
+	})
+
+	t.Run("configured_allowed_origin_receives_exact_acao_and_vary_origin", func(t *testing.T) {
+		handler := newTestHandler(t, "https://trusted.example, http://localhost:3000")
+
+		getReq := httptest.NewRequest(http.MethodGet, "/api/sessions", nil)
+		getReq.Header.Set("Origin", "https://trusted.example")
+		getRec := httptest.NewRecorder()
+		handler.ServeHTTP(getRec, getReq)
+
+		if getRec.Code != http.StatusOK {
+			t.Fatalf("GET /api/sessions status = %d, want 200", getRec.Code)
+		}
+		if got := getRec.Header().Get("Access-Control-Allow-Origin"); got != "https://trusted.example" {
+			t.Errorf("Access-Control-Allow-Origin = %q, want %q", got, "https://trusted.example")
+		}
+		if got := getRec.Header().Get("Vary"); !strings.Contains(got, "Origin") {
+			t.Errorf("Vary = %q, want to contain Origin", got)
+		}
+
+		optReq := httptest.NewRequest(http.MethodOptions, "/api/sessions", nil)
+		optReq.Header.Set("Origin", "http://localhost:3000")
+		optRec := httptest.NewRecorder()
+		handler.ServeHTTP(optRec, optReq)
+
+		if optRec.Code != http.StatusOK {
+			t.Fatalf("OPTIONS /api/sessions status = %d, want 200", optRec.Code)
+		}
+		if got := optRec.Header().Get("Access-Control-Allow-Origin"); got != "http://localhost:3000" {
+			t.Errorf("OPTIONS Access-Control-Allow-Origin = %q, want %q", got, "http://localhost:3000")
+		}
+		if got := optRec.Header().Get("Vary"); !strings.Contains(got, "Origin") {
+			t.Errorf("OPTIONS Vary = %q, want to contain Origin", got)
+		}
+
+		// Untrusted origin is still denied even when other origins are allowlisted.
+		badReq := httptest.NewRequest(http.MethodGet, "/api/sessions", nil)
+		badReq.Header.Set("Origin", "https://untrusted.example")
+		badRec := httptest.NewRecorder()
+		handler.ServeHTTP(badRec, badReq)
+		if got := badRec.Header().Get("Access-Control-Allow-Origin"); got != "" {
+			t.Errorf("untrusted origin Access-Control-Allow-Origin = %q, want empty", got)
+		}
+	})
+
+	t.Run("same_origin_and_originless_requests_succeed", func(t *testing.T) {
+		handler := newTestHandler(t, "")
+
+		// Native Flutter request without Origin header.
+		nativeReq := httptest.NewRequest(http.MethodGet, "/api/sessions", nil)
+		nativeRec := httptest.NewRecorder()
+		handler.ServeHTTP(nativeRec, nativeReq)
+		if nativeRec.Code != http.StatusOK {
+			t.Fatalf("Origin-less GET /api/sessions status = %d, want 200", nativeRec.Code)
+		}
+		if got := nativeRec.Header().Get("Access-Control-Allow-Origin"); got != "" {
+			t.Errorf("Origin-less Access-Control-Allow-Origin = %q, want empty", got)
+		}
+
+		// Same-origin Web SPA request.
+		sameOriginReq := httptest.NewRequest(http.MethodGet, "https://omi.example.com/api/sessions", nil)
+		sameOriginReq.Header.Set("Origin", "https://omi.example.com")
+		sameOriginRec := httptest.NewRecorder()
+		handler.ServeHTTP(sameOriginRec, sameOriginReq)
+		if sameOriginRec.Code != http.StatusOK {
+			t.Fatalf("Same-origin GET /api/sessions status = %d, want 200", sameOriginRec.Code)
+		}
+		if got := sameOriginRec.Header().Get("Access-Control-Allow-Origin"); got != "" {
+			t.Errorf("Same-origin Access-Control-Allow-Origin = %q, want empty without ALLOWED_ORIGINS", got)
+		}
+	})
+}
+
+func TestLiveWebSocketOriginAllowlist(t *testing.T) {
+	ctx := t.Context()
+
+	mockUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close(websocket.StatusNormalClosure, "done") }()
+		_, _, err = conn.Read(r.Context())
+		if err != nil {
+			return
+		}
+		_ = conn.Write(r.Context(), websocket.MessageText, []byte(`{"setupComplete":{"sessionId":"vertex-origin-test"}}`))
+		_, _, _ = conn.Read(r.Context())
+	}))
+	defer mockUpstream.Close()
+
+	newProxyServer := func(t *testing.T, allowedRaw string) *httptest.Server {
+		t.Helper()
+		store := NewMemoryStore()
+		audioStore := &NoopAudioStore{}
+		vertexAuth := &VertexAuth{
+			tokenSource: oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "test-vertex-token"}),
+		}
+		liveProxy := NewLiveProxy(vertexAuth, "test-proj", "us", "gemini-transcribe-live-1")
+		liveProxy.upstreamURL = "ws" + strings.TrimPrefix(mockUpstream.URL, "http")
+		liveProxy.SetPersistence(store, audioStore)
+		allowed := parseAllowedOrigins(allowedRaw)
+		liveProxy.SetAllowedOrigins(allowed)
+
+		auth, err := NewAuthenticator(ctx, "test-proj", store, true)
+		if err != nil {
+			t.Fatalf("NewAuthenticator failed: %v", err)
+		}
+		server := NewServer(store, audioStore, nil, liveProxy, auth, nil, web.DefaultWebConfig)
+		server.SetAllowedOrigins(allowed)
+		srv := httptest.NewServer(server.Routes())
+		t.Cleanup(srv.Close)
+		return srv
+	}
+
+	dialWS := func(srv *httptest.Server, origin string) (*websocket.Conn, *http.Response, error) {
+		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/live"
+		var opts *websocket.DialOptions
+		if origin != "" {
+			opts = &websocket.DialOptions{
+				HTTPHeader: http.Header{"Origin": []string{origin}},
+			}
+		}
+		dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		return websocket.Dial(dialCtx, wsURL, opts)
+	}
+
+	t.Run("untrusted_origin_rejected_with_403", func(t *testing.T) {
+		srv := newProxyServer(t, "")
+		conn, resp, err := dialWS(srv, "https://untrusted.example")
+		if err == nil {
+			_ = conn.Close(websocket.StatusNormalClosure, "unexpected")
+			t.Fatalf("expected WebSocket dial from untrusted origin to fail, but succeeded")
+		}
+		if resp == nil || resp.StatusCode != http.StatusForbidden {
+			status := 0
+			if resp != nil {
+				status = resp.StatusCode
+			}
+			t.Fatalf("untrusted origin WebSocket status = %d, want %d (err=%v)", status, http.StatusForbidden, err)
+		}
+	})
+
+	t.Run("wildcard_env_still_rejects_untrusted_origin_with_403", func(t *testing.T) {
+		srv := newProxyServer(t, "*")
+		conn, resp, err := dialWS(srv, "https://untrusted.example")
+		if err == nil {
+			_ = conn.Close(websocket.StatusNormalClosure, "unexpected")
+			t.Fatalf("expected WebSocket dial with ALLOWED_ORIGINS=* to fail, but succeeded")
+		}
+		if resp == nil || resp.StatusCode != http.StatusForbidden {
+			status := 0
+			if resp != nil {
+				status = resp.StatusCode
+			}
+			t.Fatalf("ALLOWED_ORIGINS=* WebSocket status = %d, want %d (err=%v)", status, http.StatusForbidden, err)
+		}
+	})
+
+	t.Run("allowed_origin_succeeds_and_scheme_mismatch_rejected", func(t *testing.T) {
+		srv := newProxyServer(t, "https://trusted.example")
+
+		conn, _, err := dialWS(srv, "https://trusted.example")
+		if err != nil {
+			t.Fatalf("expected allowed origin WebSocket dial to succeed, got err: %v", err)
+		}
+		_ = conn.Close(websocket.StatusNormalClosure, "ok")
+
+		// Scheme mismatch must fail with 403.
+		badConn, resp, err := dialWS(srv, "http://trusted.example")
+		if err == nil {
+			_ = badConn.Close(websocket.StatusNormalClosure, "unexpected")
+			t.Fatalf("expected scheme-mismatched origin to fail, but succeeded")
+		}
+		if resp == nil || resp.StatusCode != http.StatusForbidden {
+			status := 0
+			if resp != nil {
+				status = resp.StatusCode
+			}
+			t.Fatalf("scheme-mismatched origin status = %d, want %d (err=%v)", status, http.StatusForbidden, err)
+		}
+	})
+
+	t.Run("same_origin_succeeds_without_allowed_origins", func(t *testing.T) {
+		srv := newProxyServer(t, "")
+		conn, _, err := dialWS(srv, srv.URL)
+		if err != nil {
+			t.Fatalf("expected same-origin WebSocket dial (%s) to succeed, got err: %v", srv.URL, err)
+		}
+		_ = conn.Close(websocket.StatusNormalClosure, "ok")
+	})
+
+	t.Run("originless_native_client_succeeds_without_allowed_origins", func(t *testing.T) {
+		srv := newProxyServer(t, "")
+		conn, _, err := dialWS(srv, "")
+		if err != nil {
+			t.Fatalf("expected Origin-less native WebSocket dial to succeed, got err: %v", err)
+		}
+		_ = conn.Close(websocket.StatusNormalClosure, "ok")
+	})
+}
+

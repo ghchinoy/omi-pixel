@@ -68,14 +68,21 @@ func isValidSessionID(id string) bool {
 }
 
 type Server struct {
-	store      Store
-	audioStore AudioStore
-	gemini     *GeminiClient
-	liveProxy  *LiveProxy
-	auth       *Authenticator
-	spaTmpl    *template.Template
-	webConfig  web.WebConfig
-	bgWg       sync.WaitGroup
+	store          Store
+	audioStore     AudioStore
+	gemini         *GeminiClient
+	liveProxy      *LiveProxy
+	auth           *Authenticator
+	spaTmpl        *template.Template
+	webConfig      web.WebConfig
+	allowedOrigins []string
+	bgWg           sync.WaitGroup
+}
+
+// SetAllowedOrigins configures explicit cross-origin browser origins permitted by CORS.
+// Empty or wildcard entries are ignored; when unset, cross-origin CORS headers are omitted.
+func (s *Server) SetAllowedOrigins(origins []string) {
+	s.allowedOrigins = sanitizeAllowedOrigins(origins)
 }
 
 // WaitForBackgroundJobs blocks until any in-flight async diarization jobs finish.
@@ -144,7 +151,7 @@ func (s *Server) Routes() http.Handler {
 	mux.Handle("/api/sessions/", protectedAPI)
 	mux.Handle("/api/live", protectedAPI)
 
-	return withSecurityHeaders(withCORS(mux))
+	return withSecurityHeaders(s.withCORS(mux))
 }
 
 func (s *Server) handleLiveWS(w http.ResponseWriter, r *http.Request) {
@@ -164,16 +171,32 @@ func withSecurityHeaders(next http.Handler) http.Handler {
 	})
 }
 
-func withCORS(next http.Handler) http.Handler {
+func (s *Server) withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, Range, If-None-Match")
-		w.Header().Set("Access-Control-Expose-Headers", "Accept-Ranges, Content-Range, Content-Length, ETag")
+		origin := strings.TrimSpace(r.Header.Get("Origin"))
+		matchedOrigin, allowed := isAllowedOrigin(origin, s.allowedOrigins)
+
+		if allowed {
+			w.Header().Set("Access-Control-Allow-Origin", matchedOrigin)
+			w.Header().Add("Vary", "Origin")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, Range, If-None-Match")
+			w.Header().Set("Access-Control-Expose-Headers", "Accept-Ranges, Content-Range, Content-Length, ETag")
+		}
+
 		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusOK)
+			if allowed {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			if origin != "" {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
+
 		next.ServeHTTP(w, r)
 	})
 }

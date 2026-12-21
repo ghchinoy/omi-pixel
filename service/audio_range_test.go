@@ -627,7 +627,13 @@ func TestNoopAudioStoreDownloadWAVRange(t *testing.T) {
 
 func TestCORS_AudioRangeAndETagHeaders(t *testing.T) {
 	store := NewMemoryStore()
-	handler := newAudioTestHandler(t, store, &NoopAudioStore{})
+	auth, err := NewAuthenticator(context.Background(), "test-proj", store, true)
+	if err != nil {
+		t.Fatalf("NewAuthenticator failed: %v", err)
+	}
+	srv := NewServer(store, &NoopAudioStore{}, nil, nil, auth, nil, web.DefaultWebConfig)
+	srv.SetAllowedOrigins([]string{"https://example.com"})
+	handler := srv.Routes()
 
 	req := httptest.NewRequest(http.MethodOptions, "/api/sessions/sess_cors/audio", nil)
 	req.Header.Set("Origin", "https://example.com")
@@ -638,6 +644,12 @@ func TestCORS_AudioRangeAndETagHeaders(t *testing.T) {
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("OPTIONS status = %d, want 200", rec.Code)
+	}
+	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "https://example.com" {
+		t.Errorf("Access-Control-Allow-Origin = %q, want %q", got, "https://example.com")
+	}
+	if got := rec.Header().Get("Vary"); !strings.Contains(got, "Origin") {
+		t.Errorf("Vary = %q, want to contain Origin", got)
 	}
 
 	allowHeaders := rec.Header().Get("Access-Control-Allow-Headers")
