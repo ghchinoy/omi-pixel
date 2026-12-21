@@ -81,8 +81,8 @@ Run `make help` at any time for a summary. All targets automatically load variab
 #### Cloud Infrastructure & Deployment
 | Target | Parameters / Env Vars | Description |
 |---|---|---|
-| `make setup` | `infra/.env` (`GOOGLE_CLOUD_PROJECT`, `GCP_REGION`, `FIRESTORE_DATABASE`, `GCS_BUCKET`, `AUDIO_RETENTION_DAYS=0`, `IMAGE_KEEP_COUNT=3`) | Enables GCP & Firebase APIs, provisions Firebase Web App keys into `infra/.env`, creates `sa-omi-pixel` SA + IAM bindings, Firestore DB, GCS bucket (with opt-in WAV lifecycle rule when `AUDIO_RETENTION_DAYS>0`), Artifact Registry `omi-pixel` repo with image cleanup policy, and seeds active user |
-| `make preflight` | `infra/.env` | Read-only pre-deploy check: `gcloud`, GCP project, APIs (`firebase`, `cloudbuild`, `aiplatform`, etc.), Firestore, GCS, Artifact Registry (`omi-pixel`), Firebase Web keys, allowlist, SA (local `go` is optional) |
+| `make setup` | `infra/.env` (`GOOGLE_CLOUD_PROJECT`, `GCP_REGION`, `FIRESTORE_DATABASE`, `GCS_BUCKET`, `AUDIO_RETENTION_DAYS=0`, `IMAGE_KEEP_COUNT=3`) | Enables GCP & Firebase APIs, provisions Firebase Web App keys into `infra/.env`, creates `sa-omi-pixel` SA + IAM bindings, Firestore DB & composite indexes (`owner_uid + created_at`, `shared_with + created_at`), GCS bucket (with opt-in WAV lifecycle rule when `AUDIO_RETENTION_DAYS>0`), Artifact Registry `omi-pixel` repo with image cleanup policy, and seeds active user |
+| `make preflight` | `infra/.env` | Read-only pre-deploy check: `gcloud`, GCP project, APIs (`firebase`, `cloudbuild`, `aiplatform`, etc.), Firestore & composite index readiness (`READY`), GCS, Artifact Registry (`omi-pixel`), Firebase Web keys, allowlist, SA (local `go` is optional) |
 | `make deploy` | `infra/.env` (`SUMMARY_MODEL`, `FIREBASE_*`, `IMAGE_TAG`, etc.) | Builds `service/Dockerfile` via Cloud Build into the `omi-pixel` Artifact Registry repository, deploys that `--image` to Cloud Run (`--min-instances=0`), and registers the Cloud Run hostname in Firebase Authorized Domains |
 | `make postflight` | `infra/.env` (or `./infra/postflight.sh --url https://...`) | Verifies live `/api/health`, `/`, `401` auth enforcement, Firestore, and GCS bindings |
 | `make release` | `infra/.env` | Runs the full deployment pipeline in sequence: `preflight` → `deploy` → `postflight` |
@@ -97,6 +97,7 @@ Run `make help` at any time for a summary. All targets automatically load variab
 | `make build-apk` | `FIREBASE_ANDROID_*` (optional) | Builds standalone release Android APK (`app/build/app/outputs/flutter-apk/app-release.apk`) |
 | `make install-apk` | `FIREBASE_ANDROID_*` (optional) | Runs `build-apk` and installs the release APK onto a connected Pixel via `adb install -r` |
 | `make icons` | — | Regenerates Android/iOS/Web/macOS app launcher icons from `app/assets/icon/icon.png` |
+| `make vendor-lustrous` | `LUSTROUS_VERSION=0.3.1` | Rebuilds the vendored `@ghchinoy/lustrous-lit` ES module bundle under `service/web/static/` via `service/web/vendor-lustrous.sh` |
 | `make clean` | — | Runs `flutter clean` (clearing Gradle/Kotlin caches) and removes local Go binaries |
 
 ---
@@ -185,7 +186,7 @@ make teardown EXECUTE=true DELETE_DATA=true
      - `SHA-256`: `CD:8D:13:2B:C2:2A:8E:80:07:DE:FF:CB:7C:B7:FC:60:86:84:EB:09:D1:C3:DC:53:D7:67:2C:3F:ED:4E:CC:88`
      - `SHA-1`: `0B:BA:7B:83:FC:E4:DC:E8:5E:DE:70:ED:8F:B9:A2:D0:71:C1:8B:FA`
    - *(Note: If upgrading from an earlier debug-signed APK such as `v0.4.4`, a `workflow_dispatch` unsigned fork artifact, or a local `make install-apk` build, uninstall the previous build once before installing a release-signed APK; subsequent GitHub Release APKs will upgrade in-place via `adb install -r`.)*
-3. Open **Settings**, paste your deployed Cloud Run Service URL, and tap **Test Connection** — the app automatically fetches your project's public Firebase configuration from `GET /api/client-config`, initializes Firebase at runtime, and signs in with Google via Chrome Custom Tabs (zero Android SHA-1 setup required).
+3. On first launch, follow the two-step **Setup Wizard** (or open **Settings** ⚙️ later): paste your deployed Cloud Run `https://` Service URL in Step 1 to verify `/api/health` and auto-bootstrap your project's public Firebase configuration from `GET /api/client-config`, then sign in with Google in Step 2 via Chrome Custom Tabs (zero Android SHA-1 setup required; Step 2 is automatically skipped when connecting to a `Local No-Auth Mode` server).
 
 ### Option B: Build & Sideload Locally (`make install-apk`)
 To install the standalone release build onto your Pixel over USB:
@@ -212,9 +213,8 @@ make install-apk
 ## 6. App Usage & Workflow
 
 1. **First Launch & Settings**:
-   - Open **Omi Pixel** and tap the **Settings** gear icon.
-   - Sign in with your authorized Google account.
-   - Enter your deployed Cloud Run Service URL (or `http://localhost:8080` via `make adb-reverse`) and tap **Test Connection** (displays both App and Backend versions at the bottom of Settings).
+   - On first launch, the **Setup Wizard** guides you through **Step 1 (Cloud Run Backend Service)** and **Step 2 (Google Sign-In)**, or lets you tap **Skip for offline BLE use** (which keeps a dismissible setup banner on `HomeScreen`).
+   - In **Settings** ⚙️, **Cloud Run Backend Service** sits above **Google Account & Authentication**: enter your deployed Cloud Run `https://` URL first and tap **Save** / **Test Connection** to bootstrap Firebase (displays both App and Backend versions at the bottom of Settings). Release APKs enforce `https://` / `wss://`; cleartext `http://localhost:8080` via `make adb-reverse` is supported in debug builds (`make run-app`).
    - Configure **Summary Generation Model** (`Gemini 4 Hydrogen (Default)` or `Gemini 3.8 Flash (Faster)`), **Appearance** (`Light` / `Auto` / `Dark`), **Live Transcription Mode** (`Verbatim` or `Smart`), and **Spoken Language**.
    - Under **Background Recording Reliability**, if battery optimization is restricted, tap **Allow** to grant unrestricted background execution on Pixel.
    - Under **Omi Hardware Button Control**, keep **Start & Finish via Omi Button** enabled (default on) for hands-free control and tap **Test Haptic** when connected to feel the wearable buzz.
@@ -226,13 +226,14 @@ make install-apk
      - **Single tap** the Omi button while idle (and Pixel unlocked) to **start recording** — Omi confirms with **1× medium haptic buzz (50ms)**.
      - **Double tap** the Omi button while recording to **finish & diarize in the background** — Omi confirms with **2× short haptic buzzes (20ms × 2)** (works even while your Pixel is locked or in another app).
      - *(Note: holding the Omi button for 3+ seconds triggers Omi's firmware power-off; per Android background best practices, starting a new recording via the hardware button requires your Pixel to be unlocked and Omi-Pixel set to Unrestricted battery.)*
-   - **Live Screen & Minimize**: Tap **Start Conversation** (or single-tap Omi while in the app) to open **Live Recording**. A green **Audio active** pill confirms live decoded PCM bytes/packets. An ongoing `"Omi Recording Active"` Android notification keeps BLE & WebSocket streaming alive across app switches and lock screen. Tap the top-left `⌄` button (or press Back → **Minimize**) to return to `HomeScreen` while recording continues; tap the active **"Recording in Progress"** banner or the notification to return.
+   - **Live Screen & Minimize**: Tap **Start Conversation** (or single-tap Omi while in the app) to open **Live Recording**. A green **Audio active** pill confirms live decoded PCM bytes/packets, transitioning calmly to **Listening (quiet)** during Omi CV1 hardware VAD silence pauses (while live WebSocket connections auto-reconnect and proactively rotate every 9 minutes). An ongoing `"Omi Recording Active"` Android notification keeps BLE & WebSocket streaming alive across app switches and lock screen. Tap the top-left `⌄` button (or press Back → **Minimize**) to return to `HomeScreen` while recording continues; tap the active **"Recording in Progress"** banner or the notification to return.
 4. **Non-Blocking Finish & Background Diarization**:
    - Tap **Finish Recording & Diarize**. The WAV is saved immediately to on-device storage and you return to `HomeScreen` right away while diarization runs in the background (`DIARIZING` badge).
    - If the phone is offline or an upload fails, the WAV stays safely queued on device and appears in an amber **Retry Upload** banner until uploaded successfully (expired Firebase tokens are refreshed automatically on HTTP `401`).
-5. **Review, Seek, Copy & Delete (Mobile & Web)**:
+5. **Review, Seek, Label, Share & Delete (Mobile & Web)**:
    - Open any completed conversation on Pixel or in the **Lustrous Web Review Dashboard** (your Cloud Run URL).
    - Sessions recorded in Smart mode display a **`SMART`** badge and a switcher between **Smart Transcript** (self-corrected prose) and **Diarized Turns** (tap any turn to seek the 16kHz WAV player).
+   - In the Web Review Dashboard, use the collapsible **Speakers** roster to rename speakers or toggle **Me**, open **Compare & Resolve** when duplicate recordings are detected (with inline audio playback and **Keep A / Keep B / Keep Both**), and use **Share** to grant read-only transcript access to other allowlisted users.
    - Use **Copy** to export the summary + transcript(s) or **Delete** (with confirmation dialog) to permanently remove a session and its GCS WAV.
 
 ---

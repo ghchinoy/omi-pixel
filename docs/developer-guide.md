@@ -20,7 +20,7 @@ The architecture contains three core tiers:
    - **Pass 1 (Streaming)**: `gemini-transcribe-live-1` via Vertex AI Enterprise Live WebSocket proxy (`wss://aiplatform.us.rep.googleapis.com/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent`, `Verbatim` or `Smart` inline self-correction mode).
    - **Pass 2 (Batch Diarization & Parallel Smart Pass)**: `gemini-transcribe-1` via the Vertex AI Enterprise Interactions API (`https://aiplatform.us.rep.googleapis.com/v1beta1/projects/{project}/locations/us/interactions`, `store: false`, `VerbatimTranscriptionMode` with `diarization_mode: "speaker"` and `timestamp_granularities: ["word"]`). When `transcription_mode == "smart"`, a parallel standalone Interactions call with `SmartTranscriptionMode` runs concurrently because Smart mode is mutually exclusive with diarization and word timestamps. (Legacy `gemini-3.5-transcribe` `:generateContent` remains supported via `GEMINI_MODEL` override.)
    - **Pass 3 (Title & Summary)**: `gemini-3.5-flash-lite` for concise 3–6 word titles and `gemini-4-hydrogen` (default, or `gemini-3.8-flash` via allowlisted `summary_model`; `thinkingLevel: "LOW"`) for plain-text summaries.
-3. **Backend Tier (Go `1.26.10` / Alpine `3.24` on Cloud Run)**: Authenticates every protected endpoint via Firebase Admin SDK (`Authorization: Bearer` header strictly) + Firestore `authorized_users` allowlist, relays `/api/live` WebSocket frames with a 32 MB bounded fallback PCM buffer for orphan recovery, orchestrates diarization/Smart/summary passes, persists WAVs in GCS and documents/segments in Firestore (`omi-pixel`, via `BulkWriter`), and serves the Lustrous Web Review SPA (`@ghchinoy/lustrous-lit@0.3.1`).
+3. **Backend Tier (Go `1.26.12` / Alpine `3.24` on Cloud Run)**: Authenticates every protected endpoint via Firebase Admin SDK (`VerifyIDTokenAndCheckRevoked` with `email_verified` enforcement on `Authorization: Bearer` headers strictly) + Firestore `authorized_users` allowlist and per-session `owner_uid` / `shared_with` ACLs, relays `/api/live` WebSocket frames with strict PCM schema validation and event-driven single-buffer 32 MB fallback WAV orphan recovery, orchestrates diarization/Smart/summary passes, persists WAVs in GCS and documents/segments in Firestore (`omi-pixel`, via `BulkWriter` and bounded parallel indexed queries), and serves the Lustrous Web Review SPA (`@ghchinoy/lustrous-lit@0.3.1` vendored under `/static/` with per-request CSP nonces and SHA-384 SRI).
 
 ---
 
@@ -103,27 +103,33 @@ app/lib/
 ├── firebase_options.dart          # --dart-define template (keys synced from gitignored firebase_options.local.dart)
 ├── main.dart                      # Bootstrap, LustrousTheme Light/Dark/System, /live route & notification tap handler
 ├── models/
+│   ├── backend_access_status.dart # Typed auth/connectivity status (ok, unauthenticated, forbidden, networkError, serverError)
 │   ├── device.dart                # OmiDeviceInfo and DeviceCodec definitions
 │   ├── segment.dart               # Speaker turn segment model
-│   └── session.dart               # Session model (status, transcriptionMode, smartTranscript, segments)
+│   └── session.dart               # Session model (status, transcriptionMode, hasSmartTranscript, smartTranscript, segments)
 ├── services/
-│   ├── api_client.dart            # Authenticated HTTP client (401 token refresh, upload, reprocess, delete)
+│   ├── api_client.dart            # Authenticated HTTP client (401 single-retry token refresh, typed results, upload, reprocess, delete)
 │   ├── audio_decoder.dart         # Native libopus wrapper & 44-byte RIFF WAV header/encoder
-│   ├── auth_service.dart          # Firebase Auth & Google Sign-In with forceRefresh token support
+│   ├── auth_service.dart          # Firebase Auth, BackendAuthMode state, runtime /api/client-config bootstrap & Google Sign-In
+│   ├── backend_url_validator.dart # Strict HTTPS/WSS URL validation with kDebugMode-only loopback fallback
 │   ├── ble_service.dart           # BLE scan, auto-reconnect, battery & connectionState disconnect monitor
-│   ├── gemini_live_service.dart   # Authenticated WebSocket client (/api/live via Authorization header)
+│   ├── diagnostic_log_service.dart # Disk-backed diagnostic ring buffer & Settings log viewer/export
+│   ├── gemini_live_service.dart   # Authenticated WebSocket client (auto-reconnect, 9m rotation, 20s VAD silence keepalive)
 │   ├── omi_ble_protocol.dart      # Self-contained Omi GATT UUIDs, 3-byte header strip & FBP transport
-│   ├── recording_file_store.dart  # Disk PCM streaming, WAV finalization, crash recovery & pending upload queue
-│   ├── session_manager.dart       # Recording coordinator, ForegroundService, audio health & background upload
+│   ├── recording_file_store.dart  # Buffered async disk PCM writes, WAV finalization, crash recovery & pending upload queue
+│   ├── session_manager.dart       # Recording coordinator, ForegroundService, chunked LiveTranscriptSnapshot & background upload
 │   └── settings_service.dart      # SharedPreferences (URL, theme, live mode, summary model, language)
 ├── theme/
-│   └── lustrous_theme.dart        # Lustrous Light/Dark ThemeData & LustrousColors ThemeExtension (WCAG-AA)
+│   ├── lustrous_feedback.dart     # WCAG-AA showLustrousSnackBar helper (semantic containers + action textColor)
+│   └── lustrous_theme.dart        # Lustrous Light/Dark ThemeData, LustrousColors (subtleText/subtleIcon), destructiveButtonStyle
 └── ui/
-    ├── home_screen.dart           # BLE status, active-recording banner, long-press mode picker, pending uploads, sessions
-    ├── live_screen.dart           # PopScope guard, minimize flow, audio health pill, live transcript
+    ├── home_screen.dart           # BLE status, setup/allowlist banners, active-recording banner, long-press mode picker, sessions
+    ├── live_screen.dart           # PopScope guard, minimize flow, audio health pill, virtualized ListView.builder transcript
     ├── login_screen.dart          # Google Sign-In screen
-    ├── session_detail_screen.dart # Smart/Diarized switcher, WAV seek player, AI Summary, retry & delete
-    └── settings_screen.dart       # Account, Cloud Run URL, summary model, Light/Auto/Dark, battery exemption
+    ├── session_detail_screen.dart # Smart/Diarized switcher, WAV seek player (with error retry), AI Summary & delete
+    ├── settings_screen.dart       # Cloud Run URL, Account, summary model, Light/Auto/Dark, battery exemption & diagnostics
+    ├── setup_wizard_screen.dart   # Two-step first-launch wizard (Step 1 backend URL bootstrap, Step 2 Google Sign-In)
+    └── widgets/                   # Reusable semantic widgets (AccessibleAudioScrubber, SelectableOptionCard, StepProgressPill, TranscriptSegmentTile)
 ```
 
 ### Go Backend (`service/`)
@@ -132,17 +138,23 @@ service/
 ├── .dockerignore / .gcloudignore  # Build & Cloud Build upload exclusions
 ├── Dockerfile                     # Multi-stage Alpine 3.24 container build (Go 1.26, apk upgrade in both stages)
 ├── auth.go                        # Firebase Admin SDK Bearer-header verification & allowlist cache
-├── gemini.go                      # Vertex AI 3.5 Transcribe (diarized + parallel SMART), Flash-Lite, 4 Hydrogen / 3.8 Flash
-├── go.mod / go.sum                # Go 1.26.10 module floor (firestore, storage, firebase, coder/websocket, oauth2)
-├── handlers.go                    # REST routes (/sessions, /audio, /reprocess, DELETE, /segments, /health)
-├── handlers_test.go               # Go unit tests (routing, auth header, async 202, summary allowlist, delete/orphan)
-├── live.go                        # Bidirectional /api/live proxy + 32 MB orphan PCM recovery
-├── main.go                        # HTTP server config & graceful SIGTERM drain (HTTP + background jobs)
+├── gemini.go                      # Gemini Transcribe 1 (Interactions API diarized + parallel SMART), Flash-Lite, 4 Hydrogen / 3.8 Flash
+├── go.mod / go.sum                # Go 1.26.12 module floor (firestore, storage, firebase, coder/websocket, oauth2)
+├── handlers.go                    # REST routes (/sessions, /audio, /reprocess, /speakers, /sharing, /resolve-duplicate, /segments, /health)
+├── handlers_test.go               # Go unit tests (routing, auth, ACLs, CSP/SRI, upload streaming, LiveProxy, orphan recovery)
+├── live.go                        # Bidirectional /api/live proxy, PCM validation & event-driven 32 MB orphan WAV recovery
+├── main.go                        # HTTP server config, offline no-auth isolation & graceful SIGTERM drain
+├── resolve_duplicate_parallel_test.go # Bounded-concurrency duplicate resolution & BulkWriter delete tests
 ├── storage.go                     # GCS AudioStore & bounded NoopAudioStore (UploadWAV, DownloadWAV, DeleteWAV)
-├── store.go                       # Store interface, FirestoreStore (BulkWriter) & MemoryStore
+├── store.go                       # Store interface, FirestoreStore (parallel indexed ListSessions, BulkWriter) & MemoryStore
+├── store_list_sessions_test.go    # Fake-gRPC indexed ListSessions & FailedPrecondition fallback tests
 ├── version.go                     # Build-time semantic Version string
 └── web/
-    └── templates.go               # @ghchinoy/lustrous-lit@0.3.1 Web Review SPA (Light/Auto/Dark, search, Smart toggle)
+    ├── assets.go                  # Embedded /static/ file handler (fs.Stat-gated immutable caching)
+    ├── static/                    # Vendored @ghchinoy/lustrous-lit@0.3.1 ES module bundle
+    ├── templates.go               # Web Review SPA (Lustrous 0.3.1, CSP nonces, SRI, speaker roster, sharing, dup modal)
+    ├── templates_test.go          # node:vm SPA regression suite (focus preservation, live regions, search, modals)
+    └── vendor-lustrous.sh         # Reproducible bundle builder for `make vendor-lustrous`
 ```
 
 ### Infrastructure Automation (`infra/`)
@@ -151,11 +163,14 @@ infra/
 ├── .env.template                  # Environment configuration template
 ├── authorize-user.sh              # Adds/removes emails in Firestore authorized_users allowlist
 ├── backfill-owner.sh              # Backfills owner_uid onto legacy omi_sessions docs before rollout
-├── deploy.sh                      # Cloud Run deployment script (dedicated SA, min-instances=0, 3600s timeout)
+├── deploy.sh                      # Cloud Build (`gcloud builds submit` -> `omi-pixel` AR) + Cloud Run deploy + Firebase Authorized Domains
 ├── firestore.indexes.json         # Composite indexes for (owner_uid ASC, created_at DESC) & (shared_with CONTAINS, created_at DESC)
 ├── postflight.sh                  # Post-deployment health, auth, Firestore, and GCS verification
-├── preflight.sh                   # Pre-deployment validation checks (including composite index readiness)
-└── setup.sh                       # GCP API enablement, SA/IAM binding, Firestore DB/indexes, and GCS bucket creation
+├── preflight.sh                   # Pre-deployment validation checks (APIs, composite indexes READY, AR repo, allowlist)
+├── setup.sh                       # GCP/Firebase APIs, SA/IAM, Firestore DB/indexes, GCS lifecycle (opt-in), AR repo & cleanup policy
+├── sync-firebase-env.sh           # Syncs Web & Android keys from firebase_options.local.dart into infra/.env
+├── teardown.sh                    # Dry-run-default safe cleanup of Omi-Pixel GCP resources (`make teardown`)
+└── test-sync-firebase-env.sh      # Shell test suite for sync-firebase-env.sh
 ```
 
 > **Pre-Rollout Migration (`infra/backfill-owner.sh`)**: `FirestoreStore.ListSessions` runs parallel bounded indexed queries on `owner_uid` and `shared_with` (plus `owner_uid == ""` for admins) instead of scanning the full `omi_sessions` collection, with a graceful `codes.FailedPrecondition` fallback to a bounded `created_at DESC` scan (logging a warning) so upgrades stay zero-downtime if indexes are still `CREATING`. Because `Where("owner_uid", "==", "")` does not match legacy documents that omit `owner_uid` (`firestore:"owner_uid,omitempty"`), run `./infra/backfill-owner.sh --owner-uid <firebase-uid> [--owner-email <email>]` before deploying to environments with unmigrated legacy sessions, and ensure both composite indexes in `infra/firestore.indexes.json` are `READY` (`make setup && make preflight`).
@@ -185,14 +200,15 @@ To keep the Pixel companion featherweight and dependency-minimal, `app/` avoids 
   - The session list subscribes to `sessionsStream` (with `SMART` + `DIARIZING` / `COMPLETED` / `FAILED` badges) and listens to `diarizationCompletedStream` to display an auto-dismissing completion SnackBar (`persist: false`).
 - **`LiveScreen` (`app/lib/ui/live_screen.dart`)**:
   - Wrapped in `PopScope(canPop: false)` so Android back gestures open a 3-way dialog (**Stay** / **Minimize** / **Finish & Diarize**) instead of abandoning an active session; the AppBar `⌄` button minimizes directly to `HomeScreen` while recording continues.
-  - Renders `warningStream` alerts, live `durationStream` timer, `audioHealthStream` pill (bytes, packet count, 5s stall & BLE disconnect detection), and auto-scrolling `transcriptStream`.
+  - Renders `warningStream` alerts, live `durationStream` timer, `audioHealthStream` pill (throttled to 2 Hz steady-state with calm **Listening (quiet)** state for Omi CV1 VAD silence pauses and 5s stall / BLE disconnect detection), and a virtualized `ListView.builder` subscribed to immutable `LiveTranscriptSnapshot` chunks with `<80px` bottom-proximity and active-drag auto-scroll gating.
   - Tapping **Finish Recording & Diarize** runs a non-blocking stop (`<100ms`), pops back to `HomeScreen`, and leaves the WAV uploading in the background.
 - **`SessionDetailScreen` (`app/lib/ui/session_detail_screen.dart`)**:
-  - Subscribes to `SessionManager.sessionsStream` and runs a 4-second polling `Timer` while `status == processing`, automatically updating title, summary, turns, and audio availability when background diarization finishes.
-  - Integrates `just_audio`'s `AudioPlayer` (`playerStateStream`, `durationStream`, `positionStream`) with tap-to-seek speaker turns colored by `LustrousColors.speakerColorFor(speakerId)`.
+  - Subscribes to `SessionManager.sessionsStream` (preserving loaded `smartTranscript` across lightweight list updates) and runs a 4-second polling `Timer` while `status == processing`, automatically updating title, summary, turns, and audio availability when background diarization finishes.
+  - Integrates `just_audio`'s `AudioPlayer` (`playerStateStream`, `durationStream`, `positionStream`) with `AccessibleAudioScrubber`, inline playback error banner + **Retry** (force-refreshing the Firebase token), and `TranscriptSegmentTile` tap-to-seek speaker turns colored by `LustrousColors.speakerColorFor(speakerId)`.
   - When `smartTranscript` is present, displays a Material 3 `SegmentedButton` toggling between **Smart Transcript** (`SelectableText`) and **Diarized (N)** turns.
-- **`SettingsScreen` & `LoginScreen` (`settings_screen.dart`, `login_screen.dart`)**:
-  - Manages Google Sign-In (`LoginScreen`), Cloud Run URL + `/api/health` version probe, **Summary Generation Model** dropdown (`gemini-4-hydrogen` default / `gemini-3.8-flash`), Lustrous **Light / Auto / Dark** `SegmentedButton`, Android battery-optimization exemption card, and **Omi Hardware Button Control** toggle + **Test Haptic** (subscribing to `BleService.deviceStream` for live connection state).
+- **`SetupWizardScreen`, `SettingsScreen` & `LoginScreen` (`setup_wizard_screen.dart`, `settings_screen.dart`, `login_screen.dart`)**:
+  - `SetupWizardScreen` guides first-launch configuration (Step 1: validate Cloud Run URL via `BackendUrlValidator` & auto-bootstrap `GET /api/client-config`; Step 2: Google Sign-In, auto-skipped in `Local No-Auth Mode`).
+  - `SettingsScreen` places **Cloud Run Backend Service** above **Google Account & Authentication**, surfaces reactive `BackendAuthMode` updates, **Summary Generation Model** dropdown (`gemini-4-hydrogen` default / `gemini-3.8-flash`), Lustrous **Light / Auto / Dark** `SegmentedButton`, Android battery-optimization exemption, **Omi Hardware Button Control** + **Test Haptic**, and on-device **Diagnostics & Logs**.
 
 ---
 
@@ -203,7 +219,7 @@ To keep the Pixel companion featherweight and dependency-minimal, `app/` avoids 
 - **Auth**: Public
 - **Response**: `200 OK`
   ```json
-  { "service": "omi-pixel", "status": "ok", "version": "0.4.4" }
+  { "service": "omi-pixel", "status": "ok", "version": "0.5.4" }
   ```
 
 ### Public Client Config (Universal APK Runtime Bootstrap)
@@ -214,7 +230,7 @@ To keep the Pixel companion featherweight and dependency-minimal, `app/` avoids 
 ### Live Transcription WebSocket
 - **Endpoint**: `GET /api/live?lang=en&mode=verbatim|smart&session=sess_12345678`
 - **Auth**: Required via HTTP upgrade header **`Authorization: Bearer <FIREBASE_ID_TOKEN>`** (query-string `access_token` is rejected so JWTs never appear in request logs).
-- **Protocol**: Client sends `{"audio":"<b64>","mimeType":"audio/pcm;rate=16000"}`; server streams `{"type":"ready"|"transcript"|"activity"|"error",...}`. If the client disconnects without uploading audio, `LiveProxy` waits 15s and recovers up to 32 MB of buffered PCM to GCS WAV while transitioning the session out of `recording`.
+- **Protocol**: Client sends strictly validated JSON `{"audio":"<b64>","mimeType":"audio/pcm;rate=16000"}` frames; server streams sanitized `{"type":"ready"|"transcript"|"activity"|"error",...}` events. On disconnect without a client upload, `LiveProxy` runs event-driven orphan recovery synchronously inside `HandleWebSocket` (waking immediately on reconnect, 9-minute rotation, upload, or delete) and assembles up to 32 MB of buffered PCM in-place into a single-buffer GCS WAV.
 
 ### Create Session Metadata
 - **Endpoint**: `POST /api/sessions`
@@ -251,12 +267,17 @@ To keep the Pixel companion featherweight and dependency-minimal, `app/` avoids 
 - **Response**: `200 OK` streaming `audio/wav` with `Accept-Ranges: bytes` and `Content-Length`.
 
 ### List / Get / Delete Sessions
-- **`GET /api/sessions`**: `200 OK` — JSON array of the 50 most recent sessions.
-- **`GET /api/sessions/{id}`**: `200 OK` — full `SessionDetail` JSON (`Session` + `segments`).
-- **`DELETE /api/sessions/{id}`**: `200 OK` — deletes GCS WAV, Firestore `segments` subcollection (`BulkWriter`), and the session document.
+- **`GET /api/sessions`**: `200 OK` — JSON array of the 50 most recent sessions readable by the caller (`owner_uid` or `shared_with` via bounded parallel indexed Firestore queries), omitting full `smart_transcript` text in favor of computed `has_smart_transcript`.
+- **`GET /api/sessions/{id}`**: `200 OK` — full `SessionDetail` JSON (`Session` + resolved `segments`). Missing or unauthorized sessions return uniform `404 "session not found"` (shared read-only viewers receive `403 "forbidden"` on write endpoints); internal errors are sanitized and logged server-side.
+- **`DELETE /api/sessions/{id}`**: `200 OK` — cancels any pending orphan recovery, deletes Firestore `segments` subcollection (`BulkWriter`, verified before deleting the parent doc), and removes the GCS WAV.
+
+### Speaker Labeling, Read-Only Sharing & Duplicate Resolution
+- **`PATCH /api/sessions/{id}/speakers`**: Updates `speaker_labels` (`map[string]string`) and optional `user_speaker_id` (`*int`) on the session document (reversibly resolved on read without rewriting segment docs).
+- **`PATCH /api/sessions/{id}/sharing`**: Updates `shared_with` read-only collaborator emails/UIDs (owner/admin only).
+- **`POST /api/sessions/resolve-duplicate`**: Accepts `{"keep_ids":[...],"delete_ids":[...]}` and executes bounded-concurrency ownership verification, deletes (`DeleteSession` strictly before `DeleteWAV`), and `duplicate_dismissed_ids` updates.
 
 ### Direct Segments / Status Update (Fallback & 0-Audio Finalization)
-- **Endpoint**: `POST /api/sessions/{id}/segments`
+- **Endpoint**: `POST /api/sessions/{id}/segments` (capped at `10,000` segments; returns `413` above limit)
 - **Auth**: Required (`Authorization: Bearer <ID_TOKEN>`)
 - **Request Body**:
   ```json
@@ -302,6 +323,6 @@ cd service && go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
 ## 8. Extension Points
 
-1. **Custom Speaker Naming**: Extend `SessionDetailScreen` and the Web Review SPA to let users rename `Speaker 1`/`Speaker 2` labels and persist speaker aliases back to Firestore.
+1. **Custom Vocabulary & Speaker Merging**: Persist per-user custom vocabulary terms and reversible speaker-ID merge aliases in Firestore so frequent names/acronyms improve both batch diarization and live transcription, and over-split speakers can be merged cleanly in the Web Review SPA.
 2. **Cloud Tasks Worker Queue**: If deploying with strict request-based CPU throttling and wanting server-side `202 Accepted` diarization detached from mobile HTTP timeouts, wire `handleUploadAudio?async=true` to enqueue an OIDC-authenticated Cloud Tasks HTTP job targeting `POST /api/sessions/{id}/reprocess`.
-3. **Full-Text Search & Export**: Extend `Store` with Firestore vector/keyword indexing or Markdown/Obsidian export from the Web Review SPA.
+3. **Server-Side Full-Text Search & Export**: Add server-side search across `smart_transcript` and diarized segments (since `GET /api/sessions` intentionally omits `smart_transcript` for compact list payloads) plus Markdown/Obsidian export from the Web Review SPA.
