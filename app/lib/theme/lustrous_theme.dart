@@ -1,5 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
+export 'lustrous_feedback.dart';
+
 /// Paired background + foreground colors for a Lustrous categorical speaker badge.
 @immutable
 class LustrousCategoryColor {
@@ -36,6 +38,8 @@ class LustrousColors extends ThemeExtension<LustrousColors> {
   final Color danger;
   final Color dangerContainer;
   final Color onDangerContainer;
+  final Color subtleText;
+  final Color subtleIcon;
   final List<LustrousCategoryColor> speakerPalette;
 
   const LustrousColors({
@@ -48,6 +52,8 @@ class LustrousColors extends ThemeExtension<LustrousColors> {
     required this.danger,
     required this.dangerContainer,
     required this.onDangerContainer,
+    required this.subtleText,
+    required this.subtleIcon,
     required this.speakerPalette,
   });
 
@@ -62,6 +68,8 @@ class LustrousColors extends ThemeExtension<LustrousColors> {
     danger: Color(0xFFB91C1C),
     dangerContainer: Color(0xFFFEE2E2),
     onDangerContainer: Color(0xFF991B1B),
+    subtleText: Color(0xFF475569),
+    subtleIcon: Color(0xFF64748B),
     speakerPalette: [
       LustrousCategoryColor(container: Color(0xFFDBEAFE), onContainer: Color(0xFF1E40AF)), // cobalt
       LustrousCategoryColor(container: Color(0xFFD1FAE5), onContainer: Color(0xFF065F46)), // emerald
@@ -83,6 +91,8 @@ class LustrousColors extends ThemeExtension<LustrousColors> {
     danger: Color(0xFFF87171),
     dangerContainer: Color(0xFF7F1D1D),
     onDangerContainer: Color(0xFFFEE2E2),
+    subtleText: Color(0xFF94A3B8),
+    subtleIcon: Color(0xFF8496AE),
     speakerPalette: [
       LustrousCategoryColor(container: Color(0xFF172554), onContainer: Color(0xFFBFDBFE)), // cobalt
       LustrousCategoryColor(container: Color(0xFF064E3B), onContainer: Color(0xFFA7F3D0)), // emerald
@@ -114,6 +124,8 @@ class LustrousColors extends ThemeExtension<LustrousColors> {
     Color? danger,
     Color? dangerContainer,
     Color? onDangerContainer,
+    Color? subtleText,
+    Color? subtleIcon,
     List<LustrousCategoryColor>? speakerPalette,
   }) {
     return LustrousColors(
@@ -126,6 +138,8 @@ class LustrousColors extends ThemeExtension<LustrousColors> {
       danger: danger ?? this.danger,
       dangerContainer: dangerContainer ?? this.dangerContainer,
       onDangerContainer: onDangerContainer ?? this.onDangerContainer,
+      subtleText: subtleText ?? this.subtleText,
+      subtleIcon: subtleIcon ?? this.subtleIcon,
       speakerPalette: speakerPalette ?? this.speakerPalette,
     );
   }
@@ -146,6 +160,8 @@ class LustrousColors extends ThemeExtension<LustrousColors> {
       danger: Color.lerp(danger, other.danger, t)!,
       dangerContainer: Color.lerp(dangerContainer, other.dangerContainer, t)!,
       onDangerContainer: Color.lerp(onDangerContainer, other.onDangerContainer, t)!,
+      subtleText: Color.lerp(subtleText, other.subtleText, t)!,
+      subtleIcon: Color.lerp(subtleIcon, other.subtleIcon, t)!,
       speakerPalette: [
         for (int i = 0; i < len; i++)
           LustrousCategoryColor.lerp(speakerPalette[i], other.speakerPalette[i], t),
@@ -157,6 +173,20 @@ class LustrousColors extends ThemeExtension<LustrousColors> {
 /// Builds Light (Mineral Slate) and Dark (Obsidian Slate) Material 3 themes
 /// aligned with `@ghchinoy/lustrous-lit`.
 class LustrousTheme {
+  /// Accessible button style for destructive and stop actions using the active
+  /// theme's `colorScheme.error` / `colorScheme.onError` pair (WCAG 2.2 SC 1.4.3).
+  static ButtonStyle destructiveButtonStyle(
+    BuildContext context, {
+    OutlinedBorder? shape,
+  }) {
+    final colorScheme = Theme.of(context).colorScheme;
+    return FilledButton.styleFrom(
+      backgroundColor: colorScheme.error,
+      foregroundColor: colorScheme.onError,
+      shape: shape,
+    );
+  }
+
   static ThemeData light() {
     const scheme = ColorScheme(
       brightness: Brightness.light,
