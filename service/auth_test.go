@@ -1049,6 +1049,45 @@ func TestBuildWebConfig_OfflineAndPlaceholderGuard(t *testing.T) {
 		}
 	})
 
+	t.Run("offline_mode_does_not_leak_firebase_env_vars", func(t *testing.T) {
+		populatedEnv := func(key string) string {
+			values := map[string]string{
+				"FIREBASE_API_KEY":             "prod-api-key",
+				"FIREBASE_APP_ID":              "1:999:web:prod",
+				"FIREBASE_MESSAGING_SENDER_ID": "999888777",
+				"FIREBASE_AUTH_DOMAIN":         "prod.firebaseapp.com",
+				"FIREBASE_STORAGE_BUCKET":      "prod.firebasestorage.app",
+			}
+			return values[key]
+		}
+
+		cfg := buildWebConfig("prod-project", true, populatedEnv)
+		want := web.WebConfig{AuthDisabled: true}
+		if cfg != want {
+			t.Errorf("buildWebConfig(authDisabled=true) = %+v, want %+v", cfg, want)
+		}
+
+		srv := NewServer(NewMemoryStore(), &NoopAudioStore{}, nil, nil, &Authenticator{store: NewMemoryStore(), disabled: true}, nil, cfg)
+		req := httptest.NewRequest(http.MethodGet, "/api/client-config", nil)
+		rec := httptest.NewRecorder()
+		srv.Routes().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/client-config status = %d, want %d", rec.Code, http.StatusOK)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatalf("unmarshal client-config: %v", err)
+		}
+		for _, field := range []string{"project_id", "api_key", "app_id", "messaging_sender_id", "auth_domain", "storage_bucket"} {
+			if payload[field] != "" {
+				t.Errorf("client-config %s = %v, want empty string in offline mode", field, payload[field])
+			}
+		}
+		if payload["auth_disabled"] != true {
+			t.Errorf("client-config auth_disabled = %v, want true", payload["auth_disabled"])
+		}
+	})
+
 	t.Run("placeholder_project_not_leaked_when_auth_enabled", func(t *testing.T) {
 		cfg := buildWebConfig(placeholderGCPProjectID, false, emptyEnv)
 		if cfg.ProjectID != "" || cfg.AuthDomain != "" || cfg.StorageBucket != "" {

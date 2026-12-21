@@ -130,10 +130,12 @@ func initAudioStore(
 }
 
 func buildWebConfig(projectID string, authDisabled bool, getenv func(string) string) web.WebConfig {
+	if authDisabled {
+		return web.WebConfig{AuthDisabled: true}
+	}
 	webConfig := web.DefaultWebConfig
-	webConfig.AuthDisabled = authDisabled
 	trimmedProjectID := strings.TrimSpace(projectID)
-	if !authDisabled && trimmedProjectID != "" && !isPlaceholderProjectID(trimmedProjectID) {
+	if trimmedProjectID != "" && !isPlaceholderProjectID(trimmedProjectID) {
 		webConfig.ProjectID = trimmedProjectID
 		webConfig.AuthDomain = fmt.Sprintf("%s.firebaseapp.com", trimmedProjectID)
 		webConfig.StorageBucket = fmt.Sprintf("%s.firebasestorage.app", trimmedProjectID)
