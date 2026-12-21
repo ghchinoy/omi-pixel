@@ -30,7 +30,6 @@ import 'package:omi_pixel/ui/home_screen.dart';
 import 'package:omi_pixel/ui/live_screen.dart';
 import 'package:omi_pixel/ui/session_detail_screen.dart';
 import 'package:omi_pixel/ui/settings_screen.dart';
-import 'package:omi_pixel/ui/widgets/accessible_icon_button.dart';
 
 void main() {
   group('Models & Codec Tests', () {
@@ -1715,55 +1714,58 @@ void main() {
     });
   });
 
-  group('AccessibleIconButton & Screen Semantics Tests', () {
-    Matcher accessibleButtonSemantics(String tooltip, {bool enabled = true}) {
+  group('Screen IconButton Semantics Tests', () {
+    Matcher accessibleButtonSemantics(
+      String tooltip, {
+      bool enabled = true,
+      bool? focusable,
+      SemanticsRole role = SemanticsRole.none,
+    }) {
+      final isFocusable = focusable ?? enabled;
       return matchesSemantics(
         tooltip: tooltip,
         isButton: true,
         hasEnabledState: true,
         isEnabled: enabled,
         hasTapAction: enabled,
-        hasFocusAction: true,
-        isFocusable: true,
-        role: enabled ? SemanticsRole.none : SemanticsRole.loadingSpinner,
+        hasFocusAction: isFocusable,
+        isFocusable: isFocusable,
+        role: role,
       );
     }
 
-    testWidgets('AccessibleIconButton rejects blank tooltips and exposes semantic label', (WidgetTester tester) async {
-      expect(
-        () => AccessibleIconButton(
-          icon: const Icon(Icons.refresh),
-          tooltip: '',
-          onPressed: () {},
-        ),
-        throwsAssertionError,
-      );
-      expect(
-        () => AccessibleIconButton(
-          icon: const Icon(Icons.refresh),
-          tooltip: '   \t\n ',
-          onPressed: () {},
-        ),
-        throwsAssertionError,
-      );
-
+    testWidgets('accessibleButtonSemantics matches both enabled and standard disabled IconButtons', (WidgetTester tester) async {
       final semantics = tester.ensureSemantics();
       try {
         await tester.pumpWidget(
           MaterialApp(
             home: Scaffold(
-              body: AccessibleIconButton(
-                icon: const Icon(Icons.refresh),
-                tooltip: 'Refresh list',
-                onPressed: () {},
+              body: Column(
+                children: [
+                  IconButton(
+                    icon: const Icon(Icons.refresh),
+                    tooltip: 'Refresh list',
+                    onPressed: () {},
+                  ),
+                  const IconButton(
+                    icon: Icon(Icons.delete_outline),
+                    tooltip: 'Delete item',
+                    onPressed: null,
+                  ),
+                ],
               ),
             ),
           ),
         );
 
-        final finder = find.byTooltip('Refresh list');
-        expect(finder, findsOneWidget);
-        expect(tester.getSemantics(finder), accessibleButtonSemantics('Refresh list'));
+        expect(
+          tester.getSemantics(find.byTooltip('Refresh list')),
+          accessibleButtonSemantics('Refresh list'),
+        );
+        expect(
+          tester.getSemantics(find.byTooltip('Delete item')),
+          accessibleButtonSemantics('Delete item', enabled: false),
+        );
       } finally {
         semantics.dispose();
       }
@@ -1909,7 +1911,12 @@ void main() {
         expect(find.byTooltip('Saving settings'), findsOneWidget);
         expect(
           tester.getSemantics(find.byTooltip('Saving settings')),
-          accessibleButtonSemantics('Saving settings', enabled: false),
+          accessibleButtonSemantics(
+            'Saving settings',
+            enabled: false,
+            focusable: true,
+            role: SemanticsRole.loadingSpinner,
+          ),
         );
         expect(find.byTooltip('Save settings'), findsNothing);
 

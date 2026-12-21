@@ -12,7 +12,6 @@ import '../services/recording_file_store.dart';
 import '../services/session_manager.dart';
 import '../services/settings_service.dart';
 import '../theme/lustrous_theme.dart';
-import 'widgets/accessible_icon_button.dart';
 
 class SessionDetailScreen extends StatefulWidget {
   final Session session;
@@ -325,12 +324,12 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
       appBar: AppBar(
         title: Text(session.title.isNotEmpty ? session.title : 'Conversation'),
         actions: [
-          AccessibleIconButton(
+          IconButton(
             icon: const Icon(Icons.copy_all),
             tooltip: 'Copy Transcript',
             onPressed: () => _copyTranscript(context),
           ),
-          AccessibleIconButton(
+          IconButton(
             icon: const Icon(Icons.delete_outline),
             tooltip: 'Delete Conversation',
             onPressed: _confirmDeleteSession,
@@ -587,21 +586,21 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
                                   child: CircularProgressIndicator(strokeWidth: 2),
                                 );
                               } else if (!playing) {
-                                return AccessibleIconButton(
+                                return IconButton(
                                   icon: const Icon(Icons.play_circle_fill, size: 36),
                                   tooltip: 'Play audio',
                                   color: theme.colorScheme.primary,
                                   onPressed: _audioPlayer.play,
                                 );
                               } else if (processingState != ProcessingState.completed) {
-                                return AccessibleIconButton(
+                                return IconButton(
                                   icon: const Icon(Icons.pause_circle_filled, size: 36),
                                   tooltip: 'Pause audio',
                                   color: theme.colorScheme.primary,
                                   onPressed: _audioPlayer.pause,
                                 );
                               } else {
-                                return AccessibleIconButton(
+                                return IconButton(
                                   icon: const Icon(Icons.replay_circle_filled, size: 36),
                                   tooltip: 'Replay audio',
                                   color: theme.colorScheme.primary,

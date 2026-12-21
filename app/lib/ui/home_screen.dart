@@ -14,7 +14,6 @@ import 'live_screen.dart';
 import 'session_detail_screen.dart';
 import 'settings_screen.dart';
 import 'setup_wizard_screen.dart';
-import 'widgets/accessible_icon_button.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -134,7 +133,7 @@ class _HomeScreenState extends State<HomeScreen> {
           ],
         ),
         actions: [
-          AccessibleIconButton(
+          IconButton(
             icon: const Icon(Icons.settings),
             tooltip: 'Settings',
             onPressed: () {
@@ -178,7 +177,7 @@ class _HomeScreenState extends State<HomeScreen> {
                     style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.bold),
                   ),
                 ),
-                AccessibleIconButton(
+                IconButton(
                   icon: const Icon(Icons.refresh, size: 20),
                   tooltip: 'Refresh conversations',
                   onPressed: () => SessionManager.instance.refreshSessions(),
@@ -297,7 +296,7 @@ class _HomeScreenState extends State<HomeScreen> {
                     },
                     child: const Text('Set Up'),
                   ),
-                  AccessibleIconButton(
+                  IconButton(
                     icon: Icon(Icons.close, size: 18, color: theme.colorScheme.onSurfaceVariant),
                     tooltip: 'Dismiss setup banner',
                     visualDensity: VisualDensity.compact,
