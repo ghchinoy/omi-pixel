@@ -435,7 +435,7 @@ const spaTemplate = `<!doctype html>
       return start + ":" + idx;
     }
 
-    function buildSessionListSnapshot(sessions, pairs, searchQuery) {
+    function buildSessionListSnapshot(sessions, pairs) {
       return JSON.stringify({
         sessions: Array.isArray(sessions) ? sessions : [],
         duplicates: Array.isArray(pairs)
@@ -447,7 +447,6 @@ const spaTemplate = `<!doctype html>
               tone: p.tone || "",
             }))
           : [],
-        searchQuery: String(searchQuery || ""),
       });
     }
 
@@ -579,10 +578,10 @@ const spaTemplate = `<!doctype html>
       let target = null;
 
       if (descriptor.type === "speaker-input") {
-        const details = document.getElementById("speaker-roster-details");
-        if (details) details.open = true;
         target = queryFocusTarget(root, '.speaker-name-input[data-speaker-input="' + escapeAttrValue(descriptor.speakerId) + '"]');
         if (target) {
+          const details = document.getElementById("speaker-roster-details");
+          if (details) details.open = true;
           target.value = descriptor.value;
           if (focusElementSafe(target, focusOpts)) {
             if (
@@ -623,10 +622,18 @@ const spaTemplate = `<!doctype html>
         }
       } else if (descriptor.type === "speaker-save-btn") {
         target = queryFocusTarget(root, '.speaker-save-btn[data-speaker-id="' + escapeAttrValue(descriptor.speakerId) + '"]');
-        if (focusElementSafe(target, focusOpts)) return true;
+        if (target) {
+          const details = document.getElementById("speaker-roster-details");
+          if (details) details.open = true;
+          if (focusElementSafe(target, focusOpts)) return true;
+        }
       } else if (descriptor.type === "speaker-me-btn") {
         target = queryFocusTarget(root, '.speaker-me-btn[data-speaker-id="' + escapeAttrValue(descriptor.speakerId) + '"]');
-        if (focusElementSafe(target, focusOpts)) return true;
+        if (target) {
+          const details = document.getElementById("speaker-roster-details");
+          if (details) details.open = true;
+          if (focusElementSafe(target, focusOpts)) return true;
+        }
       } else if (descriptor.type === "id") {
         target = document.getElementById(descriptor.id) || queryFocusTarget(root, "#" + descriptor.id);
         if (focusElementSafe(target, focusOpts)) return true;
@@ -931,7 +938,7 @@ const spaTemplate = `<!doctype html>
         }
         lastSessionStatuses = new Map(nextSessions.map((item) => [item.id, item.status]));
         const nextDuplicatePairs = findDuplicatePairs(nextSessions);
-        const nextSnapshot = buildSessionListSnapshot(nextSessions, nextDuplicatePairs, currentSearchQuery);
+        const nextSnapshot = buildSessionListSnapshot(nextSessions, nextDuplicatePairs);
 
         cachedSessions = nextSessions;
         cachedDuplicatePairs = nextDuplicatePairs;
@@ -1126,7 +1133,6 @@ const spaTemplate = `<!doctype html>
 
       const savedFocus = captureFocusDescriptor(container);
       container.innerHTML = cardsHtml;
-      activeSessionListSnapshot = buildSessionListSnapshot(cachedSessions, cachedDuplicatePairs, currentSearchQuery);
       container.querySelectorAll(".session-card").forEach((card) => {
         card.addEventListener("click", () => {
           const sid = card.getAttribute("data-session-id");
