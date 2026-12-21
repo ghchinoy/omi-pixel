@@ -23,8 +23,9 @@ import (
 )
 
 const (
-	maxJSONBodyBytes  = 5 << 20  // 5 MB
-	maxAudioBodyBytes = 50 << 20 // 50 MB
+	maxJSONBodyBytes               = 5 << 20  // 5 MB
+	maxAudioBodyBytes              = 50 << 20 // 50 MB
+	resolveDuplicateMaxConcurrency = 8
 )
 
 var (
@@ -368,14 +369,22 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 		s.liveProxy.CancelPendingOrphanRecovery(id)
 	}
 
+	var wg sync.WaitGroup
 	if s.audioStore != nil {
-		if err := s.audioStore.DeleteWAV(ctx, id); err != nil {
-			log.Printf("[handleDeleteSession] Warning: failed deleting WAV for session %s: %v", id, err)
-		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := s.audioStore.DeleteWAV(ctx, id); err != nil {
+				log.Printf("[handleDeleteSession] Warning: failed deleting WAV for session %s: %v", id, err)
+			}
+		}()
 	}
 
-	if err := s.store.DeleteSession(ctx, id); err != nil {
-		log.Printf("[handleDeleteSession] Failed deleting session %s: %v", id, err)
+	deleteErr := s.store.DeleteSession(ctx, id)
+	wg.Wait()
+
+	if deleteErr != nil {
+		log.Printf("[handleDeleteSession] Failed deleting session %s: %v", id, deleteErr)
 		http.Error(w, "failed to delete session", http.StatusInternalServerError)
 		return
 	}
@@ -1085,13 +1094,19 @@ func (s *Server) handleResolveDuplicate(w http.ResponseWriter, r *http.Request) 
 	}
 
 	deleteSet := make(map[string]bool, len(req.DeleteIDs))
+	deleteIDs := make([]string, 0, len(req.DeleteIDs))
 	for _, id := range req.DeleteIDs {
 		if !isValidSessionID(id) {
 			http.Error(w, "invalid session id in delete_ids", http.StatusBadRequest)
 			return
 		}
-		deleteSet[id] = true
+		if !deleteSet[id] {
+			deleteSet[id] = true
+			deleteIDs = append(deleteIDs, id)
+		}
 	}
+	keepSet := make(map[string]bool, len(req.KeepIDs))
+	keepIDs := make([]string, 0, len(req.KeepIDs))
 	for _, id := range req.KeepIDs {
 		if !isValidSessionID(id) {
 			http.Error(w, "invalid session id in keep_ids", http.StatusBadRequest)
@@ -1101,62 +1116,122 @@ func (s *Server) handleResolveDuplicate(w http.ResponseWriter, r *http.Request) 
 			http.Error(w, "session id cannot appear in both keep_ids and delete_ids", http.StatusBadRequest)
 			return
 		}
+		if !keepSet[id] {
+			keepSet[id] = true
+			keepIDs = append(keepIDs, id)
+		}
 	}
 
-	// Verify ownership of EVERY session in delete_ids and keep_ids before deleting or mutating any session.
+	// Phase 1: Fetch all target sessions concurrently under a bounded worker pool
+	// and verify existence + ownership before deleting or mutating any session.
 	ctx := r.Context()
-	for _, id := range req.DeleteIDs {
-		session, err := s.store.GetSession(ctx, id)
-		if err != nil {
-			http.Error(w, fmt.Sprintf("session not found: %s", id), http.StatusNotFound)
-			return
-		}
-		if !canModifySession(session, callerUID, isAdmin) {
-			http.Error(w, "forbidden", http.StatusForbidden)
-			return
-		}
-	}
-	keepSessions := make(map[string]*Session, len(req.KeepIDs))
-	for _, id := range req.KeepIDs {
-		session, err := s.store.GetSession(ctx, id)
-		if err != nil {
-			http.Error(w, fmt.Sprintf("session not found: %s", id), http.StatusNotFound)
-			return
-		}
-		if !canModifySession(session, callerUID, isAdmin) {
-			http.Error(w, "forbidden", http.StatusForbidden)
-			return
-		}
-		keepSessions[id] = session
-	}
+	allIDs := make([]string, 0, len(deleteIDs)+len(keepIDs))
+	allIDs = append(allIDs, deleteIDs...)
+	allIDs = append(allIDs, keepIDs...)
 
-	deleted := make([]string, 0, len(req.DeleteIDs))
-	for _, id := range req.DeleteIDs {
-		if err := s.store.DeleteSession(ctx, id); err != nil {
-			http.Error(w, fmt.Sprintf("failed to delete session %s: %v", id, err), http.StatusInternalServerError)
-			return
-		}
-		if s.audioStore != nil {
-			if err := s.audioStore.DeleteWAV(ctx, id); err != nil {
-				log.Printf("[handleResolveDuplicate] Failed deleting audio for %s: %v", id, err)
+	type fetchResult struct {
+		session *Session
+		err     error
+		fetched bool
+	}
+	results := make([]fetchResult, len(allIDs))
+
+	fetchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	fetchJobs := make(chan int, len(allIDs))
+	for i := range allIDs {
+		fetchJobs <- i
+	}
+	close(fetchJobs)
+
+	fetchWorkers := min(resolveDuplicateMaxConcurrency, len(allIDs))
+	var fetchWG sync.WaitGroup
+	fetchWG.Add(fetchWorkers)
+	for range fetchWorkers {
+		go func() {
+			defer fetchWG.Done()
+			for idx := range fetchJobs {
+				if fetchCtx.Err() != nil {
+					return
+				}
+				sess, err := s.store.GetSession(fetchCtx, allIDs[idx])
+				results[idx] = fetchResult{
+					session: sess,
+					err:     err,
+					fetched: true,
+				}
+				if err != nil || !canModifySession(sess, callerUID, isAdmin) {
+					cancel()
+				}
 			}
+		}()
+	}
+	fetchWG.Wait()
+
+	// Evaluate existence and ownership deterministically in input order (delete_ids then keep_ids).
+	// Prefer non-canceled errors over sibling context.Canceled errors caused by fail-fast cancellation.
+	for i, id := range allIDs {
+		res := results[i]
+		if !res.fetched {
+			continue
 		}
-		deleted = append(deleted, id)
+		if res.err != nil {
+			if errors.Is(res.err, context.Canceled) {
+				continue
+			}
+			http.Error(w, fmt.Sprintf("session not found: %s", id), http.StatusNotFound)
+			return
+		}
+		if !canModifySession(res.session, callerUID, isAdmin) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+	}
+	for i, id := range allIDs {
+		res := results[i]
+		if !res.fetched || res.err != nil {
+			http.Error(w, fmt.Sprintf("session not found: %s", id), http.StatusNotFound)
+			return
+		}
+		if !canModifySession(res.session, callerUID, isAdmin) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
 	}
 
-	kept := make([]string, 0, len(req.KeepIDs))
-	for _, id := range req.KeepIDs {
-		session := keepSessions[id]
+	// Phase 2: Run DeleteSession, best-effort DeleteWAV, and modified SaveSession calls
+	// concurrently under a bounded worker pool.
+	deleteErrs := make([]error, len(deleteIDs))
+	saveErrs := make([]error, len(keepIDs))
+
+	tasks := make([]func(), 0, len(deleteIDs)*2+len(keepIDs))
+	for i, id := range deleteIDs {
+		idx, sessID := i, id
+		tasks = append(tasks, func() {
+			deleteErrs[idx] = s.store.DeleteSession(ctx, sessID)
+		})
+		if s.audioStore != nil {
+			tasks = append(tasks, func() {
+				if err := s.audioStore.DeleteWAV(ctx, sessID); err != nil {
+					log.Printf("[handleResolveDuplicate] Failed deleting audio for %s: %v", sessID, err)
+				}
+			})
+		}
+	}
+
+	for i, id := range keepIDs {
+		session := results[len(deleteIDs)+i].session
 		if session == nil {
 			continue
 		}
 		changed := false
-		if session.DuplicateOf != "" && (deleteSet[session.DuplicateOf] || len(req.KeepIDs) > 1) {
+		if session.DuplicateOf != "" && (deleteSet[session.DuplicateOf] || len(keepIDs) > 1) {
 			session.DuplicateOf = ""
 			changed = true
 		}
-		if len(req.KeepIDs) > 1 {
-			for _, otherID := range req.KeepIDs {
+		if len(keepIDs) > 1 {
+			for _, otherID := range keepIDs {
 				if otherID == id {
 					continue
 				}
@@ -1167,17 +1242,51 @@ func (s *Server) handleResolveDuplicate(w http.ResponseWriter, r *http.Request) 
 			}
 		}
 		if changed {
-			if err := s.store.SaveSession(ctx, session); err != nil {
-				http.Error(w, fmt.Sprintf("failed to update session %s: %v", id, err), http.StatusInternalServerError)
-				return
-			}
+			idx, sess := i, session
+			tasks = append(tasks, func() {
+				saveErrs[idx] = s.store.SaveSession(ctx, sess)
+			})
 		}
-		kept = append(kept, id)
+	}
+
+	if len(tasks) > 0 {
+		taskCh := make(chan func(), len(tasks))
+		for _, task := range tasks {
+			taskCh <- task
+		}
+		close(taskCh)
+
+		writeWorkers := min(resolveDuplicateMaxConcurrency, len(tasks))
+		var writeWG sync.WaitGroup
+		writeWG.Add(writeWorkers)
+		for range writeWorkers {
+			go func() {
+				defer writeWG.Done()
+				for task := range taskCh {
+					task()
+				}
+			}()
+		}
+		writeWG.Wait()
+	}
+
+	// Report any store errors deterministically in input order (delete_ids then keep_ids).
+	for i, id := range deleteIDs {
+		if deleteErrs[i] != nil {
+			http.Error(w, fmt.Sprintf("failed to delete session %s: %v", id, deleteErrs[i]), http.StatusInternalServerError)
+			return
+		}
+	}
+	for i, id := range keepIDs {
+		if saveErrs[i] != nil {
+			http.Error(w, fmt.Sprintf("failed to update session %s: %v", id, saveErrs[i]), http.StatusInternalServerError)
+			return
+		}
 	}
 
 	respondJSON(w, http.StatusOK, map[string]any{
-		"kept":    kept,
-		"deleted": deleted,
+		"kept":    keepIDs,
+		"deleted": deleteIDs,
 	})
 }
 

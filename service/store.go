@@ -564,10 +564,13 @@ func (f *FirestoreStore) GetSessionDetail(ctx context.Context, id string) (*Sess
 
 func (f *FirestoreStore) DeleteSession(ctx context.Context, id string) error {
 	docRef := f.client.Collection("omi_sessions").Doc(id)
-	// Delete segments subcollection first via BulkWriter
+	// Enqueue segment subcollection deletes and the parent session delete on the
+	// same BulkWriter batch to eliminate a trailing docRef.Delete round-trip.
+	// Tradeoff: if a segment delete fails while the parent delete succeeds in the
+	// same flush, orphaned subcollection docs can remain until retried.
 	iter := docRef.Collection("segments").DocumentRefs(ctx)
 	bw := f.client.BulkWriter(ctx)
-	var jobs []*firestore.BulkWriterJob
+	var segJobs []*firestore.BulkWriterJob
 	for {
 		segRef, err := iter.Next()
 		if err == iterator.Done {
@@ -582,16 +585,20 @@ func (f *FirestoreStore) DeleteSession(ctx context.Context, id string) error {
 			bw.End()
 			return fmt.Errorf("failed to enqueue segment delete: %w", err)
 		}
-		jobs = append(jobs, job)
+		segJobs = append(segJobs, job)
+	}
+	parentJob, err := bw.Delete(docRef)
+	if err != nil {
+		bw.End()
+		return fmt.Errorf("failed to enqueue session %s delete: %w", id, err)
 	}
 	bw.End()
-	for _, job := range jobs {
+	for _, job := range segJobs {
 		if _, err := job.Results(); err != nil {
 			return fmt.Errorf("failed to delete segment doc: %w", err)
 		}
 	}
-
-	if _, err := docRef.Delete(ctx); err != nil {
+	if _, err := parentJob.Results(); err != nil {
 		return fmt.Errorf("failed to delete session %s: %w", id, err)
 	}
 	return nil
