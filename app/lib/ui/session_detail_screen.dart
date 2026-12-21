@@ -8,10 +8,13 @@ import '../models/segment.dart';
 import '../models/session.dart';
 import '../services/api_client.dart';
 import '../services/auth_service.dart';
+import '../services/diagnostic_log_service.dart';
 import '../services/recording_file_store.dart';
 import '../services/session_manager.dart';
 import '../services/settings_service.dart';
 import '../theme/lustrous_theme.dart';
+import 'widgets/accessible_audio_scrubber.dart';
+import 'widgets/transcript_segment_tile.dart';
 
 class SessionDetailScreen extends StatefulWidget {
   final Session session;
@@ -19,10 +22,18 @@ class SessionDetailScreen extends StatefulWidget {
   @visibleForTesting
   final Stream<PlayerState>? playerStateStreamForTesting;
 
+  @visibleForTesting
+  final Future<void> Function(String audioUrl, {Map<String, String>? headers})? audioLoader;
+
+  @visibleForTesting
+  final Future<String?> Function({bool forceRefresh})? tokenProvider;
+
   const SessionDetailScreen({
     super.key,
     required this.session,
     this.playerStateStreamForTesting,
+    this.audioLoader,
+    this.tokenProvider,
   });
 
   @override
@@ -34,6 +45,7 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
   final AudioPlayer _audioPlayer = AudioPlayer();
   bool _audioAvailable = false;
   bool _audioLoading = false;
+  String? _audioError;
   bool _detailLoading = false;
   bool _retryingUpload = false;
   double _currentPositionSec = 0.0;
@@ -151,7 +163,23 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
     }
   }
 
-  Future<void> _initAudio() async {
+  String _formatAudioError(Object error) {
+    var detail = error.toString().trim();
+    if (detail.startsWith('Exception: ')) {
+      detail = detail.substring('Exception: '.length).trim();
+    }
+    detail = detail.replaceAll(RegExp(r'\s+'), ' ');
+    if (detail.isEmpty) {
+      return 'Unable to load session audio.';
+    }
+    if (detail.length > 140) {
+      detail = '${detail.substring(0, 137)}...';
+    }
+    return 'Unable to load audio: $detail';
+  }
+
+  Future<void> _initAudio({bool forceRefreshToken = false}) async {
+    if (_audioLoading) return;
     final baseUrl = SettingsService.instance.cloudRunUrl;
     if (baseUrl.isEmpty || (!_session.hasAudio && _session.audioUrl.isEmpty)) {
       return;
@@ -159,22 +187,28 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
 
     setState(() {
       _audioLoading = true;
+      _audioError = null;
     });
 
+    final audioUrl = '$baseUrl/api/sessions/${_session.id}/audio';
     try {
-      final token = await AuthService.instance.getIdToken();
-      final audioUrl = '$baseUrl/api/sessions/${_session.id}/audio';
+      final token = widget.tokenProvider != null
+          ? await widget.tokenProvider!(forceRefresh: forceRefreshToken)
+          : await AuthService.instance.getIdToken(forceRefresh: forceRefreshToken);
       final headers = (token != null && token.isNotEmpty)
           ? {'Authorization': 'Bearer $token'}
           : <String, String>{};
 
-      await _audioPlayer.setUrl(audioUrl, headers: headers);
-      if (mounted) {
-        setState(() {
-          _audioAvailable = true;
-          _audioLoading = false;
-        });
+      if (widget.audioLoader != null) {
+        await widget.audioLoader!(audioUrl, headers: headers);
+      } else {
+        await _audioPlayer.setUrl(audioUrl, headers: headers);
       }
+      if (!mounted) return;
+
+      await _posSub?.cancel();
+      _posSub = null;
+      if (!mounted) return;
 
       _posSub = _audioPlayer.positionStream.listen((pos) {
         if (mounted) {
@@ -183,11 +217,24 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
           });
         }
       });
-    } catch (_) {
+
+      setState(() {
+        _audioAvailable = true;
+        _audioLoading = false;
+        _audioError = null;
+      });
+    } catch (e, st) {
+      DiagnosticLogService.instance.error(
+        'SessionDetail',
+        'Failed to load session audio ($audioUrl)',
+        e,
+        st,
+      );
       if (mounted) {
         setState(() {
           _audioLoading = false;
           _audioAvailable = false;
+          _audioError = _formatAudioError(e);
         });
       }
     }
@@ -539,34 +586,76 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
           ),
 
           // Audio Playback Player Card
-          if (_audioAvailable || _audioLoading) ...[
+          if (_audioAvailable || _audioLoading || _audioError != null) ...[
             const SizedBox(height: 12),
             Card(
-              color: theme.colorScheme.surfaceContainer,
+              color: _audioError != null && !_audioLoading
+                  ? lustrous.dangerContainer.withValues(alpha: 0.35)
+                  : theme.colorScheme.surfaceContainer,
               shape: RoundedRectangleBorder(
                 borderRadius: BorderRadius.circular(12),
-                side: BorderSide(color: theme.colorScheme.primary.withValues(alpha: 0.35)),
+                side: BorderSide(
+                  color: _audioError != null && !_audioLoading
+                      ? lustrous.danger.withValues(alpha: 0.5)
+                      : theme.colorScheme.primary.withValues(alpha: 0.35),
+                ),
               ),
               child: Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 12.0),
                 child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Row(
                       children: [
-                        Icon(Icons.audiotrack, size: 20, color: theme.colorScheme.primary),
+                        Icon(
+                          _audioError != null && !_audioLoading
+                              ? Icons.error_outline
+                              : Icons.audiotrack,
+                          size: 20,
+                          color: _audioError != null && !_audioLoading
+                              ? lustrous.danger
+                              : theme.colorScheme.primary,
+                        ),
                         const SizedBox(width: 8),
-                        Text(
-                          'Session Recording (16kHz WAV)',
-                          style: theme.textTheme.titleSmall?.copyWith(
-                            fontWeight: FontWeight.bold,
-                            color: theme.colorScheme.primary,
+                        Expanded(
+                          child: Text(
+                            'Session Recording (16kHz WAV)',
+                            style: theme.textTheme.titleSmall?.copyWith(
+                              fontWeight: FontWeight.bold,
+                              color: _audioError != null && !_audioLoading
+                                  ? lustrous.onDangerContainer
+                                  : theme.colorScheme.primary,
+                            ),
                           ),
                         ),
-                        const Spacer(),
                         if (_audioLoading)
                           const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)),
                       ],
                     ),
+                    if (_audioError != null && !_audioLoading) ...[
+                      const SizedBox(height: 8),
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.center,
+                        children: [
+                          Expanded(
+                            child: Text(
+                              _audioError!,
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: lustrous.onDangerContainer,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          FilledButton.tonalIcon(
+                            onPressed: _audioLoading
+                                ? null
+                                : () => _initAudio(forceRefreshToken: true),
+                            icon: const Icon(Icons.refresh, size: 16),
+                            label: const Text('Retry'),
+                          ),
+                        ],
+                      ),
+                    ],
                     if (_audioAvailable) ...[
                       const SizedBox(height: 8),
                       Row(
@@ -619,10 +708,9 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
                                     ? totalDur.inMilliseconds / 1000.0
                                     : session.durationSeconds;
 
-                                return Slider(
-                                  value: _currentPositionSec.clamp(0.0, maxSec > 0 ? maxSec : 1.0),
-                                  min: 0.0,
-                                  max: maxSec > 0 ? maxSec : 1.0,
+                                return AccessibleAudioScrubber(
+                                  value: _currentPositionSec,
+                                  max: maxSec,
                                   activeColor: theme.colorScheme.primary,
                                   onChanged: (val) {
                                     _audioPlayer.seek(Duration(milliseconds: (val * 1000).toInt()));
@@ -801,78 +889,17 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
   }
 
   Widget _buildSegmentBubble(BuildContext context, Segment seg) {
-    final theme = Theme.of(context);
     final speakerPalette = _getSpeakerCategory(context, seg.speakerId);
     final isPlayingThisSegment = _audioAvailable &&
         _currentPositionSec >= seg.start &&
         _currentPositionSec <= seg.end;
 
-    return InkWell(
-      onTap: () => _seekTo(seg.start),
-      borderRadius: BorderRadius.circular(12.0),
-      child: Container(
-        margin: const EdgeInsets.only(bottom: 12.0),
-        padding: const EdgeInsets.all(14.0),
-        decoration: BoxDecoration(
-          color: isPlayingThisSegment
-              ? speakerPalette.container.withValues(alpha: 0.55)
-              : theme.colorScheme.surfaceContainer,
-          borderRadius: BorderRadius.circular(12.0),
-          border: Border.all(
-            color: isPlayingThisSegment
-                ? speakerPalette.onContainer
-                : theme.colorScheme.outlineVariant,
-            width: isPlayingThisSegment ? 1.5 : 1.0,
-          ),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
-                  decoration: BoxDecoration(
-                    color: speakerPalette.container,
-                    borderRadius: BorderRadius.circular(999),
-                  ),
-                  child: Text(
-                    seg.speaker,
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.bold,
-                      color: speakerPalette.onContainer,
-                    ),
-                  ),
-                ),
-                Row(
-                  children: [
-                    if (_audioAvailable) ...[
-                      Icon(Icons.play_arrow, size: 14, color: theme.colorScheme.onSurfaceVariant),
-                      const SizedBox(width: 2),
-                    ],
-                    Text(
-                      '${_formatDuration(seg.start)} - ${_formatDuration(seg.end)}',
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: theme.colorScheme.onSurfaceVariant,
-                      ),
-                    ),
-                  ],
-                ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            Text(
-              seg.text,
-              style: theme.textTheme.bodyMedium?.copyWith(
-                height: 1.5,
-                fontSize: 15,
-              ),
-            ),
-          ],
-        ),
-      ),
+    return TranscriptSegmentTile(
+      segment: seg,
+      speakerPalette: speakerPalette,
+      audioAvailable: _audioAvailable,
+      isPlaying: isPlayingThisSegment,
+      onTap: _audioAvailable ? () => _seekTo(seg.start) : null,
     );
   }
 }

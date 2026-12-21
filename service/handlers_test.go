@@ -4,21 +4,27 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"cloud.google.com/go/storage"
+	"github.com/coder/websocket"
+	"golang.org/x/oauth2"
 	"google.golang.org/api/option"
 	"omi-pixel-service/web"
 )
@@ -2533,4 +2539,1384 @@ func TestLiveProxyWaitAndRecoverAbortsWhenSupersededByReconnect(t *testing.T) {
 	if lp.isSessionActiveOrSuperseded(sessionID, gen2) {
 		t.Errorf("expected gen2 (%d) to be eligible for orphan recovery once unregistered", gen2)
 	}
+}
+
+func buildMultipartWAVPayload(tb testing.TB, wav []byte, extraFields map[string]string) ([]byte, string) {
+	tb.Helper()
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	for k, v := range extraFields {
+		if err := mw.WriteField(k, v); err != nil {
+			tb.Fatalf("WriteField(%q) failed: %v", k, err)
+		}
+	}
+	fw, err := mw.CreateFormFile("audio", "recording.wav")
+	if err != nil {
+		tb.Fatalf("CreateFormFile(audio) failed: %v", err)
+	}
+	if _, err := fw.Write(wav); err != nil {
+		tb.Fatalf("Write(wav) failed: %v", err)
+	}
+	if err := mw.Close(); err != nil {
+		tb.Fatalf("multipart.Writer.Close() failed: %v", err)
+	}
+	return buf.Bytes(), mw.FormDataContentType()
+}
+
+func TestHandleUploadAudio_MultipartStreaming(t *testing.T) {
+	wav := buildPCM16WAV(make([]byte, 3200), 16000, 1)
+	sum := sha256.Sum256(wav)
+	wantHash := hex.EncodeToString(sum[:])
+
+	newTestServer := func(t *testing.T) (*MemoryStore, http.Handler) {
+		t.Helper()
+		ctx := t.Context()
+		store := NewMemoryStore()
+		auth, err := NewAuthenticator(ctx, "test-proj", store, true)
+		if err != nil {
+			t.Fatalf("NewAuthenticator failed: %v", err)
+		}
+		spaTmpl, err := web.ParseTemplates()
+		if err != nil {
+			t.Fatalf("ParseTemplates failed: %v", err)
+		}
+		gemini := NewGeminiClient(newTestVertexAuth(), "test-proj", "global", "gemini-transcribe-1", "", "")
+		gemini.httpClient = &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				_, _ = io.Copy(io.Discard, req.Body)
+				return newJSONHTTPResponse(http.StatusOK, mockInteractionsDiarizeJSON()), nil
+			}),
+		}
+		server := NewServer(store, &stubAudioStore{}, gemini, nil, auth, spaTmpl, web.DefaultWebConfig)
+		return store, server.Routes()
+	}
+
+	t.Run("valid_multipart_with_extra_parts", func(t *testing.T) {
+		store, handler := newTestServer(t)
+		body, contentType := buildMultipartWAVPayload(t, wav, map[string]string{
+			"meta":   "ignored-value",
+			"source": "pixel",
+		})
+		req := httptest.NewRequest(http.MethodPost, "/api/sessions/sess-mp-valid/audio?summary=false", bytes.NewReader(body))
+		req.Header.Set("Content-Type", contentType)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want %d (body: %s)", rec.Code, http.StatusOK, rec.Body.String())
+		}
+		sess, err := store.GetSession(t.Context(), "sess-mp-valid")
+		if err != nil {
+			t.Fatalf("GetSession failed: %v", err)
+		}
+		if sess.AudioSHA256 != wantHash {
+			t.Errorf("AudioSHA256 = %q, want %q", sess.AudioSHA256, wantHash)
+		}
+		if sess.AudioBytes != int64(len(wav)) {
+			t.Errorf("AudioBytes = %d, want %d", sess.AudioBytes, len(wav))
+		}
+	})
+
+	t.Run("missing_audio_part_returns_400", func(t *testing.T) {
+		_, handler := newTestServer(t)
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		_ = mw.WriteField("other", "value")
+		_ = mw.Close()
+
+		req := httptest.NewRequest(http.MethodPost, "/api/sessions/sess-mp-missing/audio", bytes.NewReader(buf.Bytes()))
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("status = %d, want %d (body: %s)", rec.Code, http.StatusBadRequest, rec.Body.String())
+		}
+	})
+
+	t.Run("malformed_multipart_header_returns_400", func(t *testing.T) {
+		_, handler := newTestServer(t)
+		req := httptest.NewRequest(http.MethodPost, "/api/sessions/sess-mp-badhdr/audio", strings.NewReader("not-multipart"))
+		req.Header.Set("Content-Type", "multipart/form-data")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("status = %d, want %d (body: %s)", rec.Code, http.StatusBadRequest, rec.Body.String())
+		}
+	})
+
+	t.Run("oversized_multipart_returns_400", func(t *testing.T) {
+		_, handler := newTestServer(t)
+		pr, pw := io.Pipe()
+		mw := multipart.NewWriter(pw)
+		contentType := mw.FormDataContentType()
+
+		go func() {
+			defer func() { _ = pw.Close() }()
+			fw, err := mw.CreateFormFile("audio", "huge.wav")
+			if err != nil {
+				return
+			}
+			chunk := make([]byte, 1<<20)
+			written := 0
+			target := maxAudioBodyBytes + (1 << 20)
+			for written < target {
+				n, err := fw.Write(chunk)
+				if err != nil {
+					return
+				}
+				written += n
+			}
+			_ = mw.Close()
+		}()
+
+		req := httptest.NewRequest(http.MethodPost, "/api/sessions/sess-mp-huge/audio", pr)
+		req.Header.Set("Content-Type", contentType)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		_ = pr.Close()
+
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("status = %d, want %d (body: %s)", rec.Code, http.StatusBadRequest, rec.Body.String())
+		}
+	})
+}
+
+func TestHandleUploadAudio_GCSReleaseAndInlineFallback(t *testing.T) {
+	wav := buildPCM16WAV(make([]byte, 3200), 16000, 1)
+	wantB64 := base64.StdEncoding.EncodeToString(wav)
+
+	tests := []struct {
+		name       string
+		audioStore AudioStore
+		async      bool
+		wantURI    string
+		wantInline bool
+	}{
+		{
+			name:       "gcs_sync_uses_uri_and_preserves_audio_bytes",
+			audioStore: &stubAudioStore{},
+			async:      false,
+			wantURI:    "gs://test-bucket/sessions/sess-gcs-sync/audio.wav",
+			wantInline: false,
+		},
+		{
+			name:       "gcs_async_uses_uri_and_preserves_audio_bytes",
+			audioStore: &stubAudioStore{},
+			async:      true,
+			wantURI:    "gs://test-bucket/sessions/sess-gcs-async/audio.wav",
+			wantInline: false,
+		},
+		{
+			name:       "noop_memory_uri_falls_back_to_inline",
+			audioStore: &NoopAudioStore{},
+			async:      false,
+			wantURI:    "",
+			wantInline: true,
+		},
+		{
+			name:       "gcs_error_falls_back_to_inline",
+			audioStore: &stubAudioStore{err: errors.New("gcs unavailable")},
+			async:      false,
+			wantURI:    "",
+			wantInline: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			store := NewMemoryStore()
+			auth, err := NewAuthenticator(ctx, "test-proj", store, true)
+			if err != nil {
+				t.Fatalf("NewAuthenticator failed: %v", err)
+			}
+			spaTmpl, err := web.ParseTemplates()
+			if err != nil {
+				t.Fatalf("ParseTemplates failed: %v", err)
+			}
+
+			var gotInput interactionsAudioInput
+			var interactionsCalls atomic.Int32
+			gemini := NewGeminiClient(newTestVertexAuth(), "test-proj", "global", "gemini-transcribe-1", "", "")
+			gemini.httpClient = &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					if !strings.Contains(req.URL.String(), "/interactions") {
+						_, _ = io.Copy(io.Discard, req.Body)
+						return newJSONHTTPResponse(http.StatusOK, mockGenerateTextJSON("Test Title")), nil
+					}
+					interactionsCalls.Add(1)
+					var decoded interactionsCreateRequest
+					if err := json.NewDecoder(req.Body).Decode(&decoded); err != nil {
+						return nil, fmt.Errorf("decode interactions request: %w", err)
+					}
+					if len(decoded.Input) > 0 {
+						gotInput = decoded.Input[0]
+					}
+					return newJSONHTTPResponse(http.StatusOK, mockInteractionsDiarizeJSON()), nil
+				}),
+			}
+
+			server := NewServer(store, tc.audioStore, gemini, nil, auth, spaTmpl, web.DefaultWebConfig)
+			handler := server.Routes()
+
+			sessID := "sess-gcs-sync"
+			if tc.async {
+				sessID = "sess-gcs-async"
+			} else if tc.wantInline {
+				sessID = "sess-inline-fallback"
+			}
+			path := "/api/sessions/" + sessID + "/audio?summary=false"
+			if tc.async {
+				path += "&async=true"
+			}
+
+			body, contentType := buildMultipartWAVPayload(t, wav, nil)
+			req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
+			req.Header.Set("Content-Type", contentType)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			wantStatus := http.StatusOK
+			if tc.async {
+				wantStatus = http.StatusAccepted
+			}
+			if rec.Code != wantStatus {
+				t.Fatalf("status = %d, want %d (body: %s)", rec.Code, wantStatus, rec.Body.String())
+			}
+			if tc.async {
+				server.WaitForBackgroundJobs()
+			}
+
+			if interactionsCalls.Load() != 1 {
+				t.Fatalf("interactions calls = %d, want 1", interactionsCalls.Load())
+			}
+			if gotInput.URI != tc.wantURI {
+				t.Errorf("interactions input URI = %q, want %q", gotInput.URI, tc.wantURI)
+			}
+			if tc.wantInline {
+				if gotInput.Data != wantB64 {
+					t.Errorf("interactions input Data len = %d, want base64 len %d", len(gotInput.Data), len(wantB64))
+				}
+			} else if gotInput.Data != "" {
+				t.Errorf("interactions input Data = %d bytes, want empty when GCS URI is set", len(gotInput.Data))
+			}
+
+			sess, err := store.GetSession(ctx, sessID)
+			if err != nil {
+				t.Fatalf("GetSession(%q) failed: %v", sessID, err)
+			}
+			if sess.AudioBytes != int64(len(wav)) {
+				t.Errorf("session.AudioBytes = %d, want %d", sess.AudioBytes, len(wav))
+			}
+		})
+	}
+}
+
+func BenchmarkHandleUploadAudio_Multipart10MB(b *testing.B) {
+	ctx := context.Background()
+	wav := buildPCM16WAV(make([]byte, 10<<20), 16000, 1)
+	mpBody, contentType := buildMultipartWAVPayload(b, wav, map[string]string{"source": "pixel"})
+
+	runBench := func(b *testing.B, async bool) {
+		store := NewMemoryStore()
+		auth, err := NewAuthenticator(ctx, "test-proj", store, true)
+		if err != nil {
+			b.Fatalf("NewAuthenticator failed: %v", err)
+		}
+		spaTmpl, err := web.ParseTemplates()
+		if err != nil {
+			b.Fatalf("ParseTemplates failed: %v", err)
+		}
+		gemini := NewGeminiClient(newTestVertexAuth(), "test-proj", "global", "gemini-transcribe-1", "", "")
+		gemini.httpClient = &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				_, _ = io.Copy(io.Discard, req.Body)
+				return newJSONHTTPResponse(http.StatusOK, mockInteractionsDiarizeJSON()), nil
+			}),
+		}
+		server := NewServer(store, &stubAudioStore{}, gemini, nil, auth, spaTmpl, web.DefaultWebConfig)
+		handler := server.Routes()
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			sessID := fmt.Sprintf("bench-mp-%d", i)
+			path := "/api/sessions/" + sessID + "/audio?summary=false"
+			wantCode := http.StatusOK
+			if async {
+				path += "&async=true"
+				wantCode = http.StatusAccepted
+			}
+			req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(mpBody))
+			req.Header.Set("Content-Type", contentType)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != wantCode {
+				b.Fatalf("POST /audio status = %d, want %d (body: %s)", rec.Code, wantCode, rec.Body.String())
+			}
+			if async {
+				server.WaitForBackgroundJobs()
+			}
+		}
+	}
+
+	b.Run("SyncGCS", func(b *testing.B) { runBench(b, false) })
+	b.Run("AsyncGCS", func(b *testing.B) { runBench(b, true) })
+}
+
+func TestValidateClientAudioFrame(t *testing.T) {
+	tests := []struct {
+		name         string
+		msgType      websocket.MessageType
+		payload      []byte
+		wantErr      bool
+		wantMimeType string
+		wantPCM      string
+	}{
+		{
+			name:         "valid_pcm_16000",
+			msgType:      websocket.MessageText,
+			payload:      []byte(`{"audio":"U0VOVElORUw=","mimeType":"audio/pcm;rate=16000"}`),
+			wantMimeType: "audio/pcm;rate=16000",
+			wantPCM:      "SENTINEL",
+		},
+		{
+			name:         "valid_pcm_bare",
+			msgType:      websocket.MessageText,
+			payload:      []byte(`{"audio":"U0VOVElORUw=","mimeType":"audio/pcm"}`),
+			wantMimeType: "audio/pcm",
+			wantPCM:      "SENTINEL",
+		},
+		{
+			name:         "valid_default_mime_when_empty",
+			msgType:      websocket.MessageText,
+			payload:      []byte(`{"audio":"U0VOVElORUw="}`),
+			wantMimeType: "audio/pcm;rate=16000",
+			wantPCM:      "SENTINEL",
+		},
+		{
+			name:         "valid_mime_with_space_normalized",
+			msgType:      websocket.MessageText,
+			payload:      []byte(`{"audio":"U0VOVElORUw=","mimeType":"AUDIO/PCM; rate=16000"}`),
+			wantMimeType: "audio/pcm;rate=16000",
+			wantPCM:      "SENTINEL",
+		},
+		{
+			name:    "reject_non_audio_json",
+			msgType: websocket.MessageText,
+			payload: []byte(`{"marker":"non-audio-passthrough-check"}`),
+			wantErr: true,
+		},
+		{
+			name:    "reject_unknown_field",
+			msgType: websocket.MessageText,
+			payload: []byte(`{"audio":"U0VOVElORUw=","mimeType":"audio/pcm;rate=16000","extra":"nope"}`),
+			wantErr: true,
+		},
+		{
+			name:    "reject_trailing_json",
+			msgType: websocket.MessageText,
+			payload: []byte(`{"audio":"U0VOVElORUw="}{"extra":1}`),
+			wantErr: true,
+		},
+		{
+			name:    "reject_non_pcm_mime_image_png",
+			msgType: websocket.MessageText,
+			payload: []byte(`{"audio":"AAAA","mimeType":"image/png"}`),
+			wantErr: true,
+		},
+		{
+			name:    "reject_disallowed_audio_wav",
+			msgType: websocket.MessageText,
+			payload: []byte(`{"audio":"AAAA","mimeType":"audio/wav"}`),
+			wantErr: true,
+		},
+		{
+			name:    "reject_empty_audio",
+			msgType: websocket.MessageText,
+			payload: []byte(`{"audio":"","mimeType":"audio/pcm;rate=16000"}`),
+			wantErr: true,
+		},
+		{
+			name:    "reject_json_null",
+			msgType: websocket.MessageText,
+			payload: []byte(`null`),
+			wantErr: true,
+		},
+		{
+			name:    "reject_invalid_base64",
+			msgType: websocket.MessageText,
+			payload: []byte(`{"audio":"!!!not-base64!!!","mimeType":"audio/pcm;rate=16000"}`),
+			wantErr: true,
+		},
+		{
+			name:    "reject_base64_with_newline",
+			msgType: websocket.MessageText,
+			payload: []byte("{\"audio\":\"AA\\nAA\",\"mimeType\":\"audio/pcm;rate=16000\"}"),
+			wantErr: true,
+		},
+		{
+			name:    "reject_binary_non_utf8_frame",
+			msgType: websocket.MessageBinary,
+			payload: []byte{0xff, 0xfe, 0x00, 0x01},
+			wantErr: true,
+		},
+		{
+			name:    "reject_non_utf8_text_payload",
+			msgType: websocket.MessageText,
+			payload: []byte{0xff, 0xfe},
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, pcm, mimeType, err := validateClientAudioFrame(tc.msgType, tc.payload)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("validateClientAudioFrame(%s) succeeded (mime=%q, pcm=%d bytes), want error", tc.name, mimeType, len(pcm))
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("validateClientAudioFrame(%s) unexpected error: %v", tc.name, err)
+			}
+			if mimeType != tc.wantMimeType {
+				t.Errorf("mimeType = %q, want %q", mimeType, tc.wantMimeType)
+			}
+			if string(pcm) != tc.wantPCM {
+				t.Errorf("decoded PCM = %q, want %q", string(pcm), tc.wantPCM)
+			}
+		})
+	}
+}
+
+func TestLiveProxyHandleWebSocket_ValidatesAudioFramesAndMimeType(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	var (
+		upstreamMu     sync.Mutex
+		upstreamFrames []string
+	)
+	upstreamCh := make(chan string, 16)
+
+	mockUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close(websocket.StatusNormalClosure, "done") }()
+
+		// 1. Read initial setup message from LiveProxy.
+		_, setupData, err := conn.Read(r.Context())
+		if err != nil {
+			return
+		}
+		if !bytes.Contains(setupData, []byte(`"setup"`)) {
+			return
+		}
+		// 2. Acknowledge setupComplete.
+		if err := conn.Write(r.Context(), websocket.MessageText, []byte(`{"setupComplete":{"sessionId":"vertex-mock-sess"}}`)); err != nil {
+			return
+		}
+		// 3. Record all subsequent frames forwarded by LiveProxy.
+		for {
+			_, data, err := conn.Read(r.Context())
+			if err != nil {
+				return
+			}
+			msg := string(data)
+			upstreamMu.Lock()
+			upstreamFrames = append(upstreamFrames, msg)
+			upstreamMu.Unlock()
+			upstreamCh <- msg
+		}
+	}))
+	defer mockUpstream.Close()
+
+	store := NewMemoryStore()
+	audioStore := &NoopAudioStore{}
+	sessionID := "sess_live_validate"
+	if err := store.SaveSession(ctx, &Session{
+		ID:        sessionID,
+		OwnerUID:  "dev-user-uid",
+		Status:    StatusRecording,
+		StartedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("SaveSession failed: %v", err)
+	}
+
+	vertexAuth := &VertexAuth{
+		tokenSource: oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "test-vertex-token"}),
+	}
+	liveProxy := NewLiveProxy(vertexAuth, "test-proj", "us", "gemini-transcribe-live-1")
+	liveProxy.upstreamURL = "ws" + strings.TrimPrefix(mockUpstream.URL, "http")
+	liveProxy.SetPersistence(store, audioStore)
+	liveProxy.orphanGracePeriod = 20 * time.Millisecond
+
+	auth, err := NewAuthenticator(ctx, "test-proj", store, true)
+	if err != nil {
+		t.Fatalf("NewAuthenticator failed: %v", err)
+	}
+	spaTmpl, err := web.ParseTemplates()
+	if err != nil {
+		t.Fatalf("ParseTemplates failed: %v", err)
+	}
+	server := NewServer(store, audioStore, nil, liveProxy, auth, spaTmpl, web.DefaultWebConfig)
+	handlerDone := make(chan struct{})
+	baseHandler := server.Routes()
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/live" {
+			defer close(handlerDone)
+		}
+		baseHandler.ServeHTTP(w, r)
+	}))
+	defer proxySrv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(proxySrv.URL, "http") + "/api/live?session=" + sessionID
+	clientConn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("websocket.Dial(%s) failed: %v", wsURL, err)
+	}
+
+	readClientEvent := func() ClientTranscriptEvent {
+		t.Helper()
+		_, data, err := clientConn.Read(ctx)
+		if err != nil {
+			t.Fatalf("clientConn.Read failed: %v", err)
+		}
+		var ev ClientTranscriptEvent
+		if err := json.Unmarshal(data, &ev); err != nil {
+			t.Fatalf("json.Unmarshal client event %q failed: %v", string(data), err)
+		}
+		return ev
+	}
+
+	// Wait for {"type":"ready"}.
+	readyEv := readClientEvent()
+	if readyEv.Type != "ready" {
+		t.Fatalf("first client event type = %q, want %q (event=%+v)", readyEv.Type, "ready", readyEv)
+	}
+
+	// Send rejected frames: non-audio JSON, disallowed MIME, invalid base64, binary non-UTF8.
+	injectedNonAudio := `{"marker":"non-audio-passthrough-check"}`
+	injectedMime := `{"audio":"AAAA","mimeType":"image/png"}`
+	invalidBase64 := `{"audio":"!!!not-base64!!!","mimeType":"audio/pcm;rate=16000"}`
+
+	for _, bad := range []struct {
+		name    string
+		msgType websocket.MessageType
+		data    []byte
+	}{
+		{name: "non_audio", msgType: websocket.MessageText, data: []byte(injectedNonAudio)},
+		{name: "bad_mime", msgType: websocket.MessageText, data: []byte(injectedMime)},
+		{name: "bad_base64", msgType: websocket.MessageText, data: []byte(invalidBase64)},
+		{name: "binary_non_utf8", msgType: websocket.MessageBinary, data: []byte{0xff, 0xfe, 0x00, 0x01}},
+	} {
+		if err := clientConn.Write(ctx, bad.msgType, bad.data); err != nil {
+			t.Fatalf("clientConn.Write(%s) failed: %v", bad.name, err)
+		}
+		ev := readClientEvent()
+		if ev.Type != "error" || ev.Error == "" {
+			t.Errorf("after %s frame: client event = %+v, want type=error with message", bad.name, ev)
+		}
+	}
+
+	// Send valid PCM frames (explicit MIME and empty/default MIME).
+	validSentinel := `{"audio":"U0VOVElORUw=","mimeType":"audio/pcm;rate=16000"}`
+	validDefaultMime := `{"audio":"U0VOVElORUw="}`
+
+	if err := clientConn.Write(ctx, websocket.MessageText, []byte(validSentinel)); err != nil {
+		t.Fatalf("clientConn.Write(validSentinel) failed: %v", err)
+	}
+	if err := clientConn.Write(ctx, websocket.MessageText, []byte(validDefaultMime)); err != nil {
+		t.Fatalf("clientConn.Write(validDefaultMime) failed: %v", err)
+	}
+
+	// Wait for the two valid frames to reach mock upstream.
+	for i := 0; i < 2; i++ {
+		select {
+		case <-upstreamCh:
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for valid audio frame %d at mock upstream", i+1)
+		}
+	}
+
+	// Close client connection and wait for HandleWebSocket + orphan recovery to finish.
+	_ = clientConn.Close(websocket.StatusNormalClosure, "test done")
+	select {
+	case <-handlerDone:
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for LiveProxy handler to finish")
+	}
+	liveProxy.WaitForFallbackJobs()
+
+	upstreamMu.Lock()
+	gotFrames := append([]string(nil), upstreamFrames...)
+	upstreamMu.Unlock()
+
+	if len(gotFrames) != 2 {
+		t.Fatalf("mock upstream received %d frames, want 2: %v", len(gotFrames), gotFrames)
+	}
+
+	for i, raw := range gotFrames {
+		if strings.Contains(raw, "non-audio-passthrough-check") || strings.Contains(raw, "image/png") || strings.Contains(raw, "!!!not-base64!!!") {
+			t.Errorf("upstream frame[%d] leaked rejected payload: %s", i, raw)
+		}
+		var parsed struct {
+			RealtimeInput struct {
+				MediaChunks []struct {
+					MimeType string `json:"mimeType"`
+					Data     string `json:"data"`
+				} `json:"mediaChunks"`
+			} `json:"realtimeInput"`
+		}
+		if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+			t.Fatalf("unmarshal upstream frame[%d]: %v", i, err)
+		}
+		if len(parsed.RealtimeInput.MediaChunks) != 1 {
+			t.Fatalf("upstream frame[%d] mediaChunks len = %d, want 1", i, len(parsed.RealtimeInput.MediaChunks))
+		}
+		chunk := parsed.RealtimeInput.MediaChunks[0]
+		if chunk.Data != "U0VOVElORUw=" {
+			t.Errorf("upstream frame[%d] data = %q, want %q", i, chunk.Data, "U0VOVElORUw=")
+		}
+		if chunk.MimeType != "audio/pcm;rate=16000" {
+			t.Errorf("upstream frame[%d] mimeType = %q, want %q", i, chunk.MimeType, "audio/pcm;rate=16000")
+		}
+	}
+
+	// Verify fallback PCM recovery captured only the two valid decoded sentinel frames ("SENTINEL" x2 = 16 bytes).
+	reader, wavSize, err := audioStore.DownloadWAV(ctx, sessionID)
+	if err != nil {
+		t.Fatalf("audioStore.DownloadWAV(%s) failed: %v", sessionID, err)
+	}
+	_ = reader.Close()
+	wantWAVSize := int64(44 + len("SENTINEL")*2)
+	if wavSize != wantWAVSize {
+		t.Errorf("recovered fallback WAV size = %d, want %d (rejected frames must not leak into fallback PCM)", wavSize, wantWAVSize)
+	}
+}
+
+func buildEmptySegmentsPayload(n int) []byte {
+	var b strings.Builder
+	b.Grow(16 + n*3)
+	b.WriteString(`{"segments":[`)
+	for i := 0; i < n; i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(`{}`)
+	}
+	b.WriteString(`]}`)
+	return []byte(b.String())
+}
+
+func TestSaveSegments_EnforcesSegmentLimit(t *testing.T) {
+	ctx := t.Context()
+	store := NewMemoryStore()
+	auth, err := NewAuthenticator(ctx, "test-proj", store, true)
+	if err != nil {
+		t.Fatalf("NewAuthenticator failed: %v", err)
+	}
+	server := NewServer(store, &NoopAudioStore{}, nil, nil, auth, nil, web.DefaultWebConfig)
+	handler := server.Routes()
+
+	// 1. Oversized payload for a non-existent session must be rejected without creating the session.
+	oversized := buildEmptySegmentsPayload(maxSegmentsPerSession + 1)
+	req := httptest.NewRequest(http.MethodPost, "/api/sessions/sess_too_many_new/segments", bytes.NewReader(oversized))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("POST oversized segments status = %d, want %d (body: %s)", rec.Code, http.StatusRequestEntityTooLarge, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "too many segments") {
+		t.Errorf("oversized error body = %q, want mention of %q", rec.Body.String(), "too many segments")
+	}
+	if _, err := store.GetSession(ctx, "sess_too_many_new"); err == nil {
+		t.Errorf("expected session sess_too_many_new not to be created on oversized segments request")
+	}
+
+	// 2. Oversized payload for an existing session must be rejected without mutating metadata or segments.
+	existingSess := &Session{
+		ID:        "sess_too_many_existing",
+		OwnerUID:  "dev-user-uid",
+		Title:     "Original Title",
+		Status:    StatusRecording,
+		StartedAt: time.Now().UTC(),
+	}
+	if err := store.SaveSession(ctx, existingSess); err != nil {
+		t.Fatalf("SaveSession failed: %v", err)
+	}
+	if err := store.SaveSegments(ctx, existingSess.ID, []Segment{{Speaker: "Speaker 1", Text: "Keep me", Start: 0, End: 1}}); err != nil {
+		t.Fatalf("SaveSegments failed: %v", err)
+	}
+	oversizedWithTitle := []byte(fmt.Sprintf(`{"title":"Mutated Title","segments":[%s]}`, strings.TrimSuffix(strings.Repeat("{},", maxSegmentsPerSession+1), ",")))
+	req = httptest.NewRequest(http.MethodPost, "/api/sessions/sess_too_many_existing/segments", bytes.NewReader(oversizedWithTitle))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("POST oversized segments (existing) status = %d, want %d (body: %s)", rec.Code, http.StatusRequestEntityTooLarge, rec.Body.String())
+	}
+	gotSess, err := store.GetSession(ctx, existingSess.ID)
+	if err != nil {
+		t.Fatalf("GetSession failed: %v", err)
+	}
+	if gotSess.Title != "Original Title" || gotSess.Status != StatusRecording {
+		t.Errorf("existing session mutated on oversized request: title=%q status=%q", gotSess.Title, gotSess.Status)
+	}
+	gotSegs, err := store.GetSegments(ctx, existingSess.ID)
+	if err != nil {
+		t.Fatalf("GetSegments failed: %v", err)
+	}
+	if len(gotSegs) != 1 || gotSegs[0].Text != "Keep me" {
+		t.Errorf("existing segments mutated on oversized request: %+v", gotSegs)
+	}
+
+	// 3. Exact boundary (maxSegmentsPerSession) must be accepted.
+	atLimit := buildEmptySegmentsPayload(maxSegmentsPerSession)
+	req = httptest.NewRequest(http.MethodPost, "/api/sessions/sess_at_limit/segments", bytes.NewReader(atLimit))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST segments at limit status = %d, want %d (body: %s)", rec.Code, http.StatusOK, rec.Body.String())
+	}
+	var resp map[string]any
+	if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+		t.Fatalf("Decode response failed: %v", err)
+	}
+	if gotCount, ok := resp["count"].(float64); !ok || int(gotCount) != maxSegmentsPerSession {
+		t.Errorf("response count = %v, want %d", resp["count"], maxSegmentsPerSession)
+	}
+}
+
+func TestStoreSaveSegments_EnforcesSegmentLimit(t *testing.T) {
+	ctx := t.Context()
+	tooMany := make([]Segment, maxSegmentsPerSession+1)
+
+	mem := NewMemoryStore()
+	if err := mem.SaveSegments(ctx, "sess_mem_limit", tooMany); !errors.Is(err, ErrTooManySegments) {
+		t.Errorf("MemoryStore.SaveSegments(len=%d) err = %v, want ErrTooManySegments", len(tooMany), err)
+	}
+	if segs, err := mem.GetSegments(ctx, "sess_mem_limit"); err != nil || len(segs) != 0 {
+		t.Errorf("MemoryStore.GetSegments after rejected write = (%d, %v), want (0, nil)", len(segs), err)
+	}
+
+	// FirestoreStore checks the segment count before touching f.client.
+	fs := &FirestoreStore{}
+	if err := fs.SaveSegments(ctx, "sess_fs_limit", tooMany); !errors.Is(err, ErrTooManySegments) {
+		t.Errorf("FirestoreStore.SaveSegments(len=%d) err = %v, want ErrTooManySegments", len(tooMany), err)
+	}
+}
+
+func TestRunDiarizationAndPersist_ExceedsSegmentLimit(t *testing.T) {
+	ctx := t.Context()
+	store := NewMemoryStore()
+
+	// Build a mock Interactions API response with alternating speakers so DiarizeAudio
+	// emits maxSegmentsPerSession+1 distinct segments.
+	var ann strings.Builder
+	ann.Grow((maxSegmentsPerSession + 1) * 90)
+	for i := 0; i < maxSegmentsPerSession+1; i++ {
+		if i > 0 {
+			ann.WriteByte(',')
+		}
+		fmt.Fprintf(&ann, `{"type":"word_info","text":"w","start_offset":"%d.0s","end_offset":"%d.5s","speaker":"spk:%d"}`, i, i, i%2)
+	}
+	interactionsBody := fmt.Sprintf(`{"status":"completed","steps":[{"type":"model_output","content":[{"type":"text","text":"w","annotations":[%s]}]}]}`, ann.String())
+
+	gemini := NewGeminiClient(newTestVertexAuth(), "test-proj", "global", "gemini-transcribe-1", "gemini-3.5-flash-lite", "gemini-4-hydrogen")
+	gemini.httpClient = &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if strings.Contains(req.URL.String(), "/interactions") {
+				return newJSONHTTPResponse(http.StatusOK, interactionsBody), nil
+			}
+			return nil, fmt.Errorf("unexpected URL: %s", req.URL.String())
+		}),
+	}
+
+	server := NewServer(store, &NoopAudioStore{}, gemini, nil, nil, nil, web.DefaultWebConfig)
+	wav := buildPCM16WAV(make([]byte, 3200), 16000, 1)
+	session := &Session{
+		ID:                "sess_diarize_too_many",
+		Status:            StatusProcessing,
+		Language:          "en",
+		TranscriptionMode: "verbatim",
+		StartedAt:         time.Now().UTC(),
+	}
+
+	detail, err := server.runDiarizationAndPersist(ctx, session, wav, "", false, "")
+	if !errors.Is(err, ErrTooManySegments) {
+		t.Fatalf("runDiarizationAndPersist err = %v, want ErrTooManySegments", err)
+	}
+	if detail != nil {
+		t.Errorf("runDiarizationAndPersist detail = %+v, want nil", detail)
+	}
+
+	saved, err := store.GetSession(ctx, session.ID)
+	if err != nil {
+		t.Fatalf("GetSession failed: %v", err)
+	}
+	if saved.Status != StatusFailed {
+		t.Errorf("saved session status = %q, want %q", saved.Status, StatusFailed)
+	}
+	segs, err := store.GetSegments(ctx, session.ID)
+	if err != nil {
+		t.Fatalf("GetSegments failed: %v", err)
+	}
+	if len(segs) != 0 {
+		t.Errorf("saved segments len = %d, want 0", len(segs))
+	}
+}
+
+func waitForPendingWaiter(t *testing.T, lp *LiveProxy, sessionID string) {
+	t.Helper()
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		lp.sessionMu.Lock()
+		n := lp.pendingWaiters[sessionID]
+		lp.sessionMu.Unlock()
+		if n > 0 {
+			return
+		}
+		time.Sleep(1 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for pending orphan waiter on session %s", sessionID)
+}
+
+func TestLiveProxyEventDrivenAbortOnReconnectAndRotation(t *testing.T) {
+	ctx := t.Context()
+	store := newDelayedStore(0, 0, 0)
+	audioStore := &NoopAudioStore{}
+	lp := NewLiveProxy(nil, "test-proj", "us", "gemini-transcribe-live-1")
+	lp.SetPersistence(store, audioStore)
+	lp.orphanGracePeriod = 5 * time.Second
+
+	sessionID := "sess_event_reconnect"
+	if err := store.MemoryStore.SaveSession(ctx, &Session{
+		ID:        sessionID,
+		OwnerUID:  "uid-owner",
+		Status:    StatusRecording,
+		StartedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("SaveSession failed: %v", err)
+	}
+
+	var fallbackPCM bytes.Buffer
+	appendFallbackPCM(&fallbackPCM, make([]byte, 32000))
+
+	gen1 := lp.registerLiveSession(sessionID)
+	lp.unregisterLiveSession(sessionID)
+
+	callerCtx := ContextWithCaller(ctx, "uid-owner", "owner@example.com", "member")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		lp.runOrphanRecovery(callerCtx, sessionID, gen1, &fallbackPCM)
+	}()
+	waitForPendingWaiter(t, lp, sessionID)
+
+	// Simulate 9-minute rotation / reconnect shortly after disconnect.
+	abortStart := time.Now()
+	gen2 := lp.registerLiveSession(sessionID)
+	if gen2 <= gen1 {
+		t.Fatalf("expected gen2 > gen1, got gen1=%d gen2=%d", gen1, gen2)
+	}
+	<-done
+	lp.WaitForFallbackJobs()
+	if elapsed := time.Since(abortStart); elapsed > 500*time.Millisecond {
+		t.Errorf("runOrphanRecovery took %v after reconnect, want immediate abort", elapsed)
+	}
+
+	if got := store.getSessionCalls.Load(); got != 0 {
+		t.Errorf("GetSession calls during reconnect grace abort = %d, want 0", got)
+	}
+
+	sess, err := store.MemoryStore.GetSession(ctx, sessionID)
+	if err != nil {
+		t.Fatalf("GetSession failed: %v", err)
+	}
+	if sess.Status != StatusRecording || sess.HasAudio {
+		t.Errorf("session mutated despite reconnect abort: %+v", sess)
+	}
+
+	lp.unregisterLiveSession(sessionID)
+	lp.releaseSessionGen(sessionID, gen2)
+}
+
+func TestLiveProxyCancelPendingOrphanRecoveryOnUploadAndDelete(t *testing.T) {
+	t.Run("UploadAudio", func(t *testing.T) {
+		ctx := t.Context()
+		store := newDelayedStore(0, 0, 0)
+		audioStore := &NoopAudioStore{}
+		lp := NewLiveProxy(nil, "test-proj", "us", "gemini-transcribe-live-1")
+		lp.SetPersistence(store, audioStore)
+		lp.orphanGracePeriod = 5 * time.Second
+
+		auth, err := NewAuthenticator(ctx, "test-proj", store, true)
+		if err != nil {
+			t.Fatalf("NewAuthenticator failed: %v", err)
+		}
+		server := NewServer(store, audioStore, nil, lp, auth, nil, web.DefaultWebConfig)
+		handler := server.Routes()
+
+		sessionID := "sess_upload_cancel"
+		if err := store.MemoryStore.SaveSession(ctx, &Session{
+			ID:        sessionID,
+			OwnerUID:  "dev-user-uid",
+			Status:    StatusRecording,
+			StartedAt: time.Now().UTC(),
+		}); err != nil {
+			t.Fatalf("SaveSession failed: %v", err)
+		}
+
+		var fallbackPCM bytes.Buffer
+		appendFallbackPCM(&fallbackPCM, make([]byte, 32000))
+		gen := lp.registerLiveSession(sessionID)
+		lp.unregisterLiveSession(sessionID)
+
+		callerCtx := ContextWithCaller(ctx, "dev-user-uid", "dev-user@localhost", "admin")
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			lp.runOrphanRecovery(callerCtx, sessionID, gen, &fallbackPCM)
+		}()
+		waitForPendingWaiter(t, lp, sessionID)
+
+		// Upload audio from client during grace window.
+		wav := buildPCM16WAV(make([]byte, 6400), 16000, 1)
+		req := httptest.NewRequest(http.MethodPost, "/api/sessions/"+sessionID+"/audio?async=true", bytes.NewReader(wav))
+		req.Header.Set("Content-Type", "audio/wav")
+		rec := httptest.NewRecorder()
+
+		cancelStart := time.Now()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("POST /audio status = %d, want %d: %s", rec.Code, http.StatusAccepted, rec.Body.String())
+		}
+
+		<-done
+		lp.WaitForFallbackJobs()
+		if elapsed := time.Since(cancelStart); elapsed > 500*time.Millisecond {
+			t.Errorf("orphan recovery took %v after upload, want immediate cancellation", elapsed)
+		}
+		server.WaitForBackgroundJobs()
+
+		// Only the upload handler's single GetSession call should have been issued (0 from orphan recovery).
+		if got := store.getSessionCalls.Load(); got != 1 {
+			t.Errorf("GetSession calls = %d, want 1 (upload handler only, 0 from orphan recovery)", got)
+		}
+	})
+
+	t.Run("DeleteSession", func(t *testing.T) {
+		ctx := t.Context()
+		store := newDelayedStore(0, 0, 0)
+		audioStore := &NoopAudioStore{}
+		lp := NewLiveProxy(nil, "test-proj", "us", "gemini-transcribe-live-1")
+		lp.SetPersistence(store, audioStore)
+		lp.orphanGracePeriod = 5 * time.Second
+
+		auth, err := NewAuthenticator(ctx, "test-proj", store, true)
+		if err != nil {
+			t.Fatalf("NewAuthenticator failed: %v", err)
+		}
+		server := NewServer(store, audioStore, nil, lp, auth, nil, web.DefaultWebConfig)
+		handler := server.Routes()
+
+		sessionID := "sess_delete_cancel"
+		if err := store.MemoryStore.SaveSession(ctx, &Session{
+			ID:        sessionID,
+			OwnerUID:  "dev-user-uid",
+			Status:    StatusRecording,
+			StartedAt: time.Now().UTC(),
+		}); err != nil {
+			t.Fatalf("SaveSession failed: %v", err)
+		}
+
+		var fallbackPCM bytes.Buffer
+		appendFallbackPCM(&fallbackPCM, make([]byte, 32000))
+		gen := lp.registerLiveSession(sessionID)
+		lp.unregisterLiveSession(sessionID)
+
+		callerCtx := ContextWithCaller(ctx, "dev-user-uid", "dev-user@localhost", "admin")
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			lp.runOrphanRecovery(callerCtx, sessionID, gen, &fallbackPCM)
+		}()
+		waitForPendingWaiter(t, lp, sessionID)
+
+		req := httptest.NewRequest(http.MethodDelete, "/api/sessions/"+sessionID, nil)
+		rec := httptest.NewRecorder()
+
+		cancelStart := time.Now()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("DELETE /sessions/%s status = %d, want %d", sessionID, rec.Code, http.StatusOK)
+		}
+
+		<-done
+		lp.WaitForFallbackJobs()
+		if elapsed := time.Since(cancelStart); elapsed > 500*time.Millisecond {
+			t.Errorf("orphan recovery took %v after delete, want immediate cancellation", elapsed)
+		}
+		if got := store.getSessionCalls.Load(); got != 1 {
+			t.Errorf("GetSession calls = %d, want 1 (delete handler only, 0 from orphan recovery)", got)
+		}
+		if _, _, err := audioStore.DownloadWAV(ctx, sessionID); err == nil {
+			t.Errorf("expected no WAV uploaded for deleted session")
+		}
+	})
+}
+
+func TestLiveProxySingleBufferWAVRecoveryAndSingleRead(t *testing.T) {
+	ctx := t.Context()
+	store := newDelayedStore(0, 0, 0)
+	audioStore := &NoopAudioStore{}
+	lp := NewLiveProxy(nil, "test-proj", "us", "gemini-transcribe-live-1")
+	lp.SetPersistence(store, audioStore)
+	lp.orphanGracePeriod = 20 * time.Millisecond
+
+	sessionID := "sess_single_buf_orphan"
+	if err := store.MemoryStore.SaveSession(ctx, &Session{
+		ID:        sessionID,
+		OwnerUID:  "uid-owner",
+		Status:    StatusRecording,
+		StartedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("SaveSession failed: %v", err)
+	}
+
+	chunk1 := bytes.Repeat([]byte{0x12, 0x34}, 8000)
+	chunk2 := bytes.Repeat([]byte{0x56, 0x78}, 8000)
+	expectedPCM := append(append([]byte(nil), chunk1...), chunk2...)
+	expectedWAV := buildPCM16WAV(expectedPCM, 16000, 1)
+
+	var fallbackPCM bytes.Buffer
+	appendFallbackPCM(&fallbackPCM, chunk1)
+	appendFallbackPCM(&fallbackPCM, chunk2)
+	if fallbackPCM.Len() != wavHeaderSize+len(expectedPCM) {
+		t.Fatalf("fallbackPCM.Len() = %d, want %d", fallbackPCM.Len(), wavHeaderSize+len(expectedPCM))
+	}
+
+	gen := lp.registerLiveSession(sessionID)
+	lp.unregisterLiveSession(sessionID)
+
+	// Synchronous call mirrors HandleWebSocket keeping Cloud Run CPU allocated until upload & save finish.
+	callerCtx := ContextWithCaller(ctx, "uid-owner", "owner@example.com", "member")
+	lp.runOrphanRecovery(callerCtx, sessionID, gen, &fallbackPCM)
+	if fallbackPCM.Len() != 0 {
+		t.Errorf("fallbackPCM was not reset after ownership transfer: len=%d", fallbackPCM.Len())
+	}
+
+	// True orphan recovery must issue exactly 1 GetSession read total (no polling loop).
+	if got := store.getSessionCalls.Load(); got != 1 {
+		t.Errorf("GetSession calls for true orphan = %d, want 1", got)
+	}
+
+	sess, err := store.MemoryStore.GetSession(ctx, sessionID)
+	if err != nil {
+		t.Fatalf("GetSession failed: %v", err)
+	}
+	if sess.Status != StatusFailed || !sess.HasAudio {
+		t.Fatalf("unexpected recovered session: %+v", sess)
+	}
+	if sess.AudioBytes != int64(len(expectedWAV)) {
+		t.Errorf("AudioBytes = %d, want %d", sess.AudioBytes, len(expectedWAV))
+	}
+	if sess.DurationSeconds != 1.0 {
+		t.Errorf("DurationSeconds = %v, want 1.0", sess.DurationSeconds)
+	}
+
+	reader, _, err := audioStore.DownloadWAV(ctx, sessionID)
+	if err != nil {
+		t.Fatalf("DownloadWAV failed: %v", err)
+	}
+	gotWAV, err := io.ReadAll(reader)
+	_ = reader.Close()
+	if err != nil {
+		t.Fatalf("ReadAll WAV failed: %v", err)
+	}
+	if !bytes.Equal(gotWAV, expectedWAV) {
+		t.Errorf("in-place assembled WAV does not match buildPCM16WAV output (got %d bytes, want %d bytes)", len(gotWAV), len(expectedWAV))
+	}
+
+	// Empty fallback buffer (no audio arrived) should transition to failed without uploading WAV.
+	emptyID := "sess_empty_orphan"
+	_ = store.MemoryStore.SaveSession(ctx, &Session{
+		ID:        emptyID,
+		OwnerUID:  "uid-owner",
+		Status:    StatusRecording,
+		StartedAt: time.Now().UTC(),
+	})
+	var emptyPCM bytes.Buffer
+	emptyGen := lp.registerLiveSession(emptyID)
+	lp.unregisterLiveSession(emptyID)
+	lp.runOrphanRecovery(callerCtx, emptyID, emptyGen, &emptyPCM)
+
+	emptySess, err := store.MemoryStore.GetSession(ctx, emptyID)
+	if err != nil {
+		t.Fatalf("GetSession(emptyID) failed: %v", err)
+	}
+	if emptySess.Status != StatusFailed || emptySess.HasAudio {
+		t.Errorf("expected empty orphan to transition to failed without audio, got %+v", emptySess)
+	}
+}
+
+func TestLiveProxyMonotonicGenerationGuardAcrossEarlyRelease(t *testing.T) {
+	ctx := t.Context()
+	store := newDelayedStore(0, 0, 0)
+	audioStore := &NoopAudioStore{}
+	lp := NewLiveProxy(nil, "test-proj", "us", "gemini-transcribe-live-1")
+	lp.SetPersistence(store, audioStore)
+	lp.orphanGracePeriod = 20 * time.Millisecond
+
+	sessionID := "sess_monotonic_gen"
+	if err := store.MemoryStore.SaveSession(ctx, &Session{
+		ID:        sessionID,
+		OwnerUID:  "uid-owner",
+		Status:    StatusRecording,
+		StartedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("SaveSession failed: %v", err)
+	}
+
+	// Conn 1 registers (gen1) and unregisters before entering orphan recovery.
+	gen1 := lp.registerLiveSession(sessionID)
+	lp.unregisterLiveSession(sessionID)
+
+	// Conn 2 registers (gen2 > gen1), fails early, unregisters, and releases sessionGen[sessionID].
+	gen2 := lp.registerLiveSession(sessionID)
+	if gen2 <= gen1 {
+		t.Fatalf("expected gen2 > gen1, got gen1=%d gen2=%d", gen1, gen2)
+	}
+	lp.unregisterLiveSession(sessionID)
+	lp.releaseSessionGen(sessionID, gen2)
+
+	// Missing sessionGen[sessionID] must still treat gen1 as superseded so Conn 1 cannot run stale recovery.
+	if !lp.isSessionActiveOrSuperseded(sessionID, gen1) {
+		t.Fatalf("expected gen1 (%d) to be treated as superseded after sessionGen entry was released", gen1)
+	}
+
+	var fallbackPCM bytes.Buffer
+	appendFallbackPCM(&fallbackPCM, make([]byte, 32000))
+	callerCtx := ContextWithCaller(ctx, "uid-owner", "owner@example.com", "member")
+	lp.runOrphanRecovery(callerCtx, sessionID, gen1, &fallbackPCM)
+
+	if got := store.getSessionCalls.Load(); got != 0 {
+		t.Errorf("GetSession calls from stale gen1 = %d, want 0", got)
+	}
+	sess, err := store.MemoryStore.GetSession(ctx, sessionID)
+	if err != nil {
+		t.Fatalf("GetSession failed: %v", err)
+	}
+	if sess.Status != StatusRecording || sess.HasAudio {
+		t.Errorf("session mutated by stale gen1 after early release of gen2: %+v", sess)
+	}
+
+	// Conn 3 must receive a strictly higher generation (never reusing gen1).
+	gen3 := lp.registerLiveSession(sessionID)
+	if gen3 <= gen2 {
+		t.Fatalf("expected strictly monotonic gen3 > gen2, got gen1=%d gen2=%d gen3=%d", gen1, gen2, gen3)
+	}
+	lp.unregisterLiveSession(sessionID)
+	lp.releaseSessionGen(sessionID, gen3)
+}
+
+func TestLiveProxyBoundedSessionGenMapGrowth(t *testing.T) {
+	ctx := t.Context()
+	store := NewMemoryStore()
+	lp := NewLiveProxy(nil, "test-proj", "us", "gemini-transcribe-live-1")
+	lp.SetPersistence(store, &NoopAudioStore{})
+	lp.orphanGracePeriod = 5 * time.Second
+
+	callerCtx := ContextWithCaller(ctx, "uid-owner", "owner@example.com", "member")
+
+	// 1. Normal disconnect -> cancel lifecycle must clean up sessionGen and orphanCancel completely.
+	for i := 0; i < 50; i++ {
+		id := fmt.Sprintf("sess_cleanup_%d", i)
+		var buf bytes.Buffer
+		appendFallbackPCM(&buf, make([]byte, 640))
+		gen := lp.registerLiveSession(id)
+		lp.unregisterLiveSession(id)
+		done := make(chan struct{})
+		go func(sessID string, sessGen uint64, b *bytes.Buffer) {
+			defer close(done)
+			lp.runOrphanRecovery(callerCtx, sessID, sessGen, b)
+		}(id, gen, &buf)
+		waitForPendingWaiter(t, lp, id)
+		lp.CancelPendingOrphanRecovery(id)
+		<-done
+	}
+	lp.WaitForFallbackJobs()
+
+	lp.sessionMu.Lock()
+	genCount := len(lp.sessionGen)
+	activeCount := len(lp.activeConns)
+	waiterCount := len(lp.pendingWaiters)
+	cancelCount := len(lp.orphanCancel)
+	lp.sessionMu.Unlock()
+	if genCount != 0 || activeCount != 0 || waiterCount != 0 || cancelCount != 0 {
+		t.Errorf("expected all session tracking maps empty after cleanup, got gen=%d active=%d waiters=%d cancel=%d",
+			genCount, activeCount, waiterCount, cancelCount)
+	}
+
+	// 2. Early-return cleanup via releaseSessionGen.
+	earlyGen := lp.registerLiveSession("sess_early_return")
+	lp.unregisterLiveSession("sess_early_return")
+	lp.releaseSessionGen("sess_early_return", earlyGen)
+	lp.sessionMu.Lock()
+	if len(lp.sessionGen) != 0 {
+		t.Errorf("expected sessionGen empty after early release, got %d", len(lp.sessionGen))
+	}
+	lp.sessionMu.Unlock()
+
+	// 3. Bounded entry cap fallback evicts idle entries while keeping active entries intact.
+	lp.maxSessionGenEntries = 16
+	active1 := "sess_active_keep_1"
+	active2 := "sess_active_keep_2"
+	lp.registerLiveSession(active1)
+	lp.registerLiveSession(active2)
+
+	for i := 0; i < 50; i++ {
+		id := fmt.Sprintf("sess_idle_cap_%d", i)
+		lp.registerLiveSession(id)
+		lp.unregisterLiveSession(id)
+	}
+
+	lp.sessionMu.Lock()
+	cappedCount := len(lp.sessionGen)
+	_, hasActive1 := lp.sessionGen[active1]
+	_, hasActive2 := lp.sessionGen[active2]
+	lp.sessionMu.Unlock()
+
+	if cappedCount > lp.maxSessionGenEntries {
+		t.Errorf("sessionGen grew to %d entries, exceeds cap %d", cappedCount, lp.maxSessionGenEntries)
+	}
+	if !hasActive1 || !hasActive2 {
+		t.Errorf("active sessions were evicted by cap fallback: active1=%v active2=%v", hasActive1, hasActive2)
+	}
+}
+
+type discardAudioStore struct{}
+
+func (discardAudioStore) UploadWAV(_ context.Context, sessionID string, _ []byte) (string, error) {
+	return "gs://bench/" + sessionID + ".wav", nil
+}
+func (discardAudioStore) DownloadWAV(_ context.Context, _ string) (io.ReadCloser, int64, error) {
+	return nil, 0, fmt.Errorf("not implemented")
+}
+func (discardAudioStore) DeleteWAV(_ context.Context, _ string) error { return nil }
+func (discardAudioStore) Close() error                                { return nil }
+
+func BenchmarkLiveProxyDisconnect(b *testing.B) {
+	prevLogOut := log.Writer()
+	log.SetOutput(io.Discard)
+	b.Cleanup(func() { log.SetOutput(prevLogOut) })
+
+	ctx := context.Background()
+	callerCtx := ContextWithCaller(ctx, "uid-owner", "owner@example.com", "member")
+	rawBacking := make([]byte, wavHeaderSize+maxLiveFallbackPCMBytes)
+
+	b.Run("OrphanRecovery", func(b *testing.B) {
+		store := newDelayedStore(0, 0, 0)
+		lp := NewLiveProxy(nil, "test-proj", "us", "gemini-transcribe-live-1")
+		lp.SetPersistence(store, discardAudioStore{})
+		lp.orphanGracePeriod = 1 * time.Millisecond
+
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			b.StopTimer()
+			sessionID := fmt.Sprintf("bench_orphan_%d", i)
+			_ = store.MemoryStore.SaveSession(ctx, &Session{
+				ID:        sessionID,
+				OwnerUID:  "uid-owner",
+				Status:    StatusRecording,
+				StartedAt: time.Now().UTC(),
+			})
+			clear(rawBacking[:wavHeaderSize])
+			buf := bytes.NewBuffer(rawBacking)
+			gen := lp.registerLiveSession(sessionID)
+			lp.unregisterLiveSession(sessionID)
+			b.StartTimer()
+
+			lp.runOrphanRecovery(callerCtx, sessionID, gen, buf)
+		}
+		b.StopTimer()
+		b.ReportMetric(float64(store.getSessionCalls.Load())/float64(b.N), "get_session/op")
+	})
+
+	b.Run("CancelledByUpload", func(b *testing.B) {
+		store := newDelayedStore(0, 0, 0)
+		lp := NewLiveProxy(nil, "test-proj", "us", "gemini-transcribe-live-1")
+		lp.SetPersistence(store, &NoopAudioStore{})
+		lp.orphanGracePeriod = 15 * time.Second
+
+		var totalAbortNs int64
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			b.StopTimer()
+			sessionID := fmt.Sprintf("bench_upload_%d", i)
+			clear(rawBacking[:wavHeaderSize])
+			buf := bytes.NewBuffer(rawBacking)
+			gen := lp.registerLiveSession(sessionID)
+			lp.unregisterLiveSession(sessionID)
+			cancelCh, ok := lp.beginOrphanWait(sessionID, gen)
+			if !ok {
+				b.Fatalf("beginOrphanWait failed for %s", sessionID)
+			}
+			wavBuf := buf.Bytes()
+			*buf = bytes.Buffer{}
+			b.StartTimer()
+
+			start := time.Now()
+			lp.CancelPendingOrphanRecovery(sessionID)
+			lp.waitAndRecoverOrphanedSessionWithCancel(callerCtx, sessionID, gen, wavBuf, true, cancelCh)
+			totalAbortNs += time.Since(start).Nanoseconds()
+		}
+		b.StopTimer()
+		b.ReportMetric(float64(totalAbortNs)/float64(b.N), "abort_ns/op")
+		b.ReportMetric(float64(store.getSessionCalls.Load())/float64(b.N), "get_session/op")
+	})
+
+	b.Run("SupersededByReconnect", func(b *testing.B) {
+		store := newDelayedStore(0, 0, 0)
+		lp := NewLiveProxy(nil, "test-proj", "us", "gemini-transcribe-live-1")
+		lp.SetPersistence(store, &NoopAudioStore{})
+		lp.orphanGracePeriod = 15 * time.Second
+
+		var totalAbortNs int64
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			b.StopTimer()
+			sessionID := fmt.Sprintf("bench_reconnect_%d", i)
+			clear(rawBacking[:wavHeaderSize])
+			buf := bytes.NewBuffer(rawBacking)
+			gen := lp.registerLiveSession(sessionID)
+			lp.unregisterLiveSession(sessionID)
+			gen2 := lp.registerLiveSession(sessionID)
+			b.StartTimer()
+
+			start := time.Now()
+			lp.runOrphanRecovery(callerCtx, sessionID, gen, buf)
+			totalAbortNs += time.Since(start).Nanoseconds()
+
+			b.StopTimer()
+			lp.unregisterLiveSession(sessionID)
+			lp.releaseSessionGen(sessionID, gen2)
+			b.StartTimer()
+		}
+		b.StopTimer()
+		b.ReportMetric(float64(totalAbortNs)/float64(b.N), "abort_ns/op")
+		b.ReportMetric(float64(store.getSessionCalls.Load())/float64(b.N), "get_session/op")
+	})
 }

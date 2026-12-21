@@ -524,3 +524,739 @@ assert.equal(ctx.document.activeElement, main);
 `
 	runNodeScript(t, harness)
 }
+
+func buildDomHarnessPrefix(inlineScript string) string {
+	return `
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+
+function parseAttributes(attrStr) {
+  const attrs = new Map();
+  const re = /([a-zA-Z0-9_:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g;
+  let m;
+  while ((m = re.exec(attrStr)) !== null) {
+    const name = m[1];
+    const val = m[2] !== undefined ? m[2] : (m[3] !== undefined ? m[3] : (m[4] !== undefined ? m[4] : ""));
+    attrs.set(name, val);
+  }
+  return attrs;
+}
+
+function createDomSpaContext(options = {}) {
+  let apiSessions = options.sessions || [];
+  let apiDetails = options.details || {};
+  let fetchError = null;
+  let deferredRaf = Boolean(options.deferredRaf);
+  const rafQueue = [];
+
+  const body = { tagName: "BODY", id: "", contains: () => false };
+  const doc = {
+    title: "",
+    body,
+    activeElement: body,
+    getElementById(id) {
+      return findById(rootNodes, id);
+    },
+    querySelector(sel) {
+      for (const n of rootNodes) {
+        if (matchesSelector(n, sel)) return n;
+        const found = n.querySelector(sel);
+        if (found) return found;
+      }
+      return null;
+    },
+  };
+
+  function findById(nodes, id) {
+    for (const n of nodes) {
+      if (n.id === id) return n;
+      const found = findById(n.children, id);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  function matchesSelector(node, selector) {
+    const sel = selector.trim();
+    if (!sel) return false;
+    // Support combinations like tag.class[attr="val"], #id, .class, tag[attr="val"]
+    let rest = sel;
+    if (rest.startsWith("#")) {
+      const m = /^#([a-zA-Z0-9_-]+)/.exec(rest);
+      if (!m || node.id !== m[1]) return false;
+      rest = rest.slice(m[0].length);
+    } else if (/^[a-zA-Z][a-zA-Z0-9-]*/.test(rest)) {
+      const m = /^([a-zA-Z][a-zA-Z0-9-]*)/.exec(rest);
+      if (node.tagName.toLowerCase() !== m[1].toLowerCase()) return false;
+      rest = rest.slice(m[0].length);
+    }
+    while (rest.length > 0) {
+      if (rest.startsWith(".")) {
+        const m = /^\.([a-zA-Z0-9_-]+)/.exec(rest);
+        if (!m || !node.classList.contains(m[1])) return false;
+        rest = rest.slice(m[0].length);
+      } else if (rest.startsWith("[")) {
+        const m = /^\[([a-zA-Z0-9_:-]+)(?:="((?:\\.|[^"\\])*)")?\]/.exec(rest);
+        if (!m) return false;
+        const attrName = m[1];
+        const expected = m[2] !== undefined ? m[2].replace(/\\"/g, '"').replace(/\\\\/g, '\\') : null;
+        if (!node.attributes.has(attrName)) return false;
+        if (expected !== null && node.attributes.get(attrName) !== expected) return false;
+        rest = rest.slice(m[0].length);
+      } else {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function makeNode(tagName, attrsMap = new Map(), parent = null) {
+    let _innerHTML = "";
+    const classes = new Set((attrsMap.get("class") || "").split(/\s+/).filter(Boolean));
+    const node = {
+      tagName: tagName.toUpperCase(),
+      id: attrsMap.get("id") || "",
+      attributes: new Map(attrsMap),
+      classList: {
+        contains(c) { return classes.has(c); },
+        add(c) { classes.add(c); },
+      },
+      parentElement: parent,
+      children: [],
+      listeners: new Map(),
+      style: {},
+      textContent: "",
+      value: attrsMap.get("value") || "",
+      open: attrsMap.has("open"),
+      selectionStart: 0,
+      selectionEnd: 0,
+      innerHTMLWrites: 0,
+      lastFocusOptions: null,
+      focusCalls: 0,
+      get innerHTML() {
+        return _innerHTML;
+      },
+      set innerHTML(html) {
+        node.innerHTMLWrites += 1;
+        if (doc.activeElement && node.contains(doc.activeElement) && doc.activeElement !== node) {
+          doc.activeElement = doc.body;
+        }
+        _innerHTML = String(html || "");
+        node.children = parseHtmlChildren(_innerHTML, node);
+      },
+      contains(other) {
+        let cur = other;
+        while (cur) {
+          if (cur === node) return true;
+          cur = cur.parentElement;
+        }
+        return false;
+      },
+      getRootNode() {
+        return doc;
+      },
+      addEventListener(type, fn) {
+        if (!node.listeners.has(type)) node.listeners.set(type, []);
+        node.listeners.get(type).push(fn);
+      },
+      dispatchEvent(type, eventObj = {}) {
+        const fns = node.listeners.get(type) || [];
+        for (const fn of fns) {
+          fn(eventObj);
+        }
+      },
+      setAttribute(k, v) {
+        node.attributes.set(k, String(v));
+        if (k === "id") node.id = String(v);
+      },
+      getAttribute(k) {
+        return node.attributes.has(k) ? node.attributes.get(k) : null;
+      },
+      querySelector(sel) {
+        const all = node.querySelectorAll(sel);
+        return all.length > 0 ? all[0] : null;
+      },
+      querySelectorAll(sel) {
+        const results = [];
+        function walk(n) {
+          for (const child of n.children) {
+            if (matchesSelector(child, sel)) results.push(child);
+            walk(child);
+          }
+        }
+        walk(node);
+        return results;
+      },
+      focus(opts) {
+        node.focusCalls += 1;
+        node.lastFocusOptions = opts || null;
+        doc.activeElement = node;
+      },
+      setSelectionRange(start, end) {
+        node.selectionStart = start;
+        node.selectionEnd = end;
+      },
+      scrollIntoView() {},
+      select() {},
+    };
+    return node;
+  }
+
+  const VOID_TAGS = new Set(["input", "br", "hr", "img", "meta", "link", "source"]);
+
+  function parseHtmlChildren(html, parent) {
+    const stack = [parent];
+    parent.children = [];
+    const tagRe = /<(\/?)([a-zA-Z][a-zA-Z0-9-]*)([^>]*?)(\/?)>/g;
+    let m;
+    while ((m = tagRe.exec(html)) !== null) {
+      const isClose = m[1] === "/";
+      const tag = m[2].toLowerCase();
+      const attrStr = m[3] || "";
+      const isSelfClose = m[4] === "/" || VOID_TAGS.has(tag);
+      if (isClose) {
+        for (let i = stack.length - 1; i > 0; i--) {
+          if (stack[i].tagName.toLowerCase() === tag) {
+            stack.length = i;
+            break;
+          }
+        }
+      } else {
+        const curParent = stack[stack.length - 1];
+        const el = makeNode(tag, parseAttributes(attrStr), curParent);
+        curParent.children.push(el);
+        if (!isSelfClose) {
+          stack.push(el);
+        }
+      }
+    }
+    return parent.children;
+  }
+
+  const rootNodes = [
+    makeNode("main", new Map([["id", "app-view"]])),
+    makeNode("div", new Map([["id", "app-live-region"]])),
+    makeNode("div", new Map([["id", "dup-live-region"]])),
+    makeNode("dialog", new Map([["id", "dup-compare-dialog"]])),
+    makeNode("div", new Map([["id", "header-actions"]])),
+    makeNode("div", new Map([["id", "theme-switcher"]])),
+    makeNode("button", new Map([["id", "brand-home-btn"]])),
+  ];
+
+  const sandbox = {
+    console,
+    Date,
+    Math,
+    Number,
+    Array,
+    Object,
+    String,
+    Boolean,
+    Set,
+    Map,
+    Promise,
+    Error,
+    JSON,
+    URL: {
+      createObjectURL: () => "blob:mock",
+      revokeObjectURL: () => {},
+    },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    requestAnimationFrame: (cb) => {
+      if (deferredRaf) {
+        rafQueue.push(cb);
+      } else {
+        cb();
+      }
+    },
+    readLustrousThemePreference: () => "system",
+    setLustrousTheme: () => {},
+    showSnack: () => {},
+    fetch: async (url) => {
+      if (fetchError) {
+        return { ok: false, status: fetchError, json: async () => ({}) };
+      }
+      if (url === "/api/sessions") {
+        return { ok: true, status: 200, json: async () => apiSessions };
+      }
+      if (url === "/api/sessions/resolve-duplicate") {
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      if (url.endsWith("/reprocess?async=true")) {
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      if (url.endsWith("/audio")) {
+        return { ok: false, status: 404 };
+      }
+      if (url.startsWith("/api/sessions/")) {
+        const id = url.slice("/api/sessions/".length);
+        return { ok: true, status: 200, json: async () => apiDetails[id] || { Session: { id, title: "Session " + id, status: "completed" }, segments: [] } };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+    document: doc,
+    window: {
+      location: { pathname: "/" },
+      history: {
+        pushState(_state, _title, path) {
+          sandbox.window.location.pathname = path;
+        },
+      },
+      addEventListener() {},
+    },
+    navigator: { clipboard: { writeText: async () => {} } },
+  };
+
+  vm.createContext(sandbox);
+  vm.runInContext(` + "`" + strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(inlineScript, `\`, `\\`), "`", "\\`"), "${", `\${`) + "`" + ` + ` + "`" + `
+    let __renderDuplicatesBannerCalls = 0;
+    let __updateSessionCardsCalls = 0;
+    let __buildSessionListSnapshotCalls = 0;
+    const __origRenderDuplicatesBanner = renderDuplicatesBanner;
+    const __origUpdateSessionCards = updateSessionCards;
+    const __origBuildSessionListSnapshot = buildSessionListSnapshot;
+    renderDuplicatesBanner = function (...args) {
+      __renderDuplicatesBannerCalls += 1;
+      return __origRenderDuplicatesBanner.apply(this, args);
+    };
+    updateSessionCards = function (...args) {
+      __updateSessionCardsCalls += 1;
+      return __origUpdateSessionCards.apply(this, args);
+    };
+    buildSessionListSnapshot = function (...args) {
+      __buildSessionListSnapshotCalls += 1;
+      return __origBuildSessionListSnapshot.apply(this, args);
+    };
+
+    globalThis.__spa = {
+      setAuth() {
+        currentUser = { email: "test@localhost", displayName: "Test User" };
+        currentIdToken = "test-token";
+      },
+      renderSessionList,
+      renderSessionDetail,
+      resolveDuplicatePair,
+      reprocessSession,
+      navigate,
+      captureFocusDescriptor,
+      restoreFocusDescriptor,
+      getCounts: () => ({
+        renderDuplicatesBanner: __renderDuplicatesBannerCalls,
+        updateSessionCards: __updateSessionCardsCalls,
+        buildSessionListSnapshot: __buildSessionListSnapshotCalls,
+      }),
+      resetCounts() {
+        __renderDuplicatesBannerCalls = 0;
+        __updateSessionCardsCalls = 0;
+        __buildSessionListSnapshotCalls = 0;
+      },
+    };
+  ` + "`" + `, sandbox);
+
+  sandbox.__spa.setAuth();
+
+  return {
+    spa: sandbox.__spa,
+    document: doc,
+    window: sandbox.window,
+    setApiSessions(next) { apiSessions = next; },
+    setApiDetail(id, detail) { apiDetails[id] = detail; },
+    setFetchError(status) { fetchError = status; },
+    setDeferredRaf(val) { deferredRaf = val; },
+    flushRaf() {
+      while (rafQueue.length > 0) {
+        const fn = rafQueue.shift();
+        fn();
+      }
+    },
+  };
+}
+`
+}
+
+func TestSessionListPollingSnapshotAndFocusPreservation(t *testing.T) {
+	inlineScript := extractInlineScript(t)
+	harness := buildDomHarnessPrefix(inlineScript) + `
+(async () => {
+  const initialSessions = [
+    {
+      id: "s1",
+      title: "Morning Standup",
+      status: "completed",
+      started_at: "2026-06-01T09:00:00Z",
+      duration_seconds: 120,
+      audio_sha256: "dup-1",
+    },
+    {
+      id: "s2",
+      title: "Morning Standup Copy",
+      status: "processing",
+      started_at: "2026-06-01T09:00:05Z",
+      duration_seconds: 120,
+      audio_sha256: "dup-1",
+    },
+    {
+      id: "s3",
+      title: "Afternoon Sync",
+      status: "completed",
+      started_at: "2026-06-01T14:00:00Z",
+      duration_seconds: 90,
+      audio_sha256: "dup-2",
+    },
+    {
+      id: "s4",
+      title: "Afternoon Sync Copy",
+      status: "completed",
+      started_at: "2026-06-01T14:00:02Z",
+      duration_seconds: 90,
+      audio_sha256: "dup-2",
+    },
+  ];
+
+  const ctx = createDomSpaContext({ sessions: initialSessions });
+  await ctx.spa.renderSessionList(false);
+
+  // 1. Unchanged silent poll skips DOM replacement and preserves exact activeElement node
+  const cardsEl = ctx.document.getElementById("sessions-cards");
+  const bannerEl = ctx.document.getElementById("duplicates-banner");
+  const card1 = cardsEl.querySelector('.session-card[data-session-id="s1"]');
+  assert.ok(card1, "expected session card s1");
+  card1.focus();
+
+  const cardsWritesBefore = cardsEl.innerHTMLWrites;
+  const bannerWritesBefore = bannerEl.innerHTMLWrites;
+  ctx.spa.resetCounts();
+
+  await ctx.spa.renderSessionList(true);
+
+  assert.equal(cardsEl.innerHTMLWrites, cardsWritesBefore, "unchanged silent poll must not overwrite #sessions-cards");
+  assert.equal(bannerEl.innerHTMLWrites, bannerWritesBefore, "unchanged silent poll must not overwrite #duplicates-banner");
+  assert.equal(ctx.spa.getCounts().renderDuplicatesBanner, 0);
+  assert.equal(ctx.spa.getCounts().updateSessionCards, 0);
+  assert.equal(ctx.document.activeElement, card1, "activeElement must remain on the exact same node");
+
+  // 1b. Typing in #session-search does not recompute buildSessionListSnapshot, and subsequent unchanged poll still skips DOM replacement
+  const searchInput = ctx.document.getElementById("session-search");
+  assert.ok(searchInput, "expected #session-search");
+  ctx.spa.resetCounts();
+  searchInput.dispatchEvent("input", { target: { value: "Morning" } });
+  searchInput.dispatchEvent("input", { target: { value: "" } });
+  assert.equal(ctx.spa.getCounts().buildSessionListSnapshot, 0, "search keystrokes must not recompute buildSessionListSnapshot");
+  const cardsWritesAfterSearch = cardsEl.innerHTMLWrites;
+  ctx.spa.resetCounts();
+  await ctx.spa.renderSessionList(true);
+  assert.equal(cardsEl.innerHTMLWrites, cardsWritesAfterSearch, "unchanged silent poll after search must still skip #sessions-cards rewrite");
+  assert.equal(ctx.spa.getCounts().updateSessionCards, 0);
+  const cardsWritesBeforeChangedPoll = cardsEl.innerHTMLWrites;
+
+  // 2. Changed silent poll restores focus to matching .session-card with preventScroll
+  const updatedSessions = initialSessions.map((s) =>
+    s.id === "s2" ? { ...s, status: "completed" } : s
+  );
+  ctx.setApiSessions(updatedSessions);
+  await ctx.spa.renderSessionList(true);
+
+  assert.equal(cardsEl.innerHTMLWrites, cardsWritesBeforeChangedPoll + 1, "changed silent poll should update #sessions-cards");
+  assert.notEqual(ctx.document.activeElement, ctx.document.body, "focus must not drop to body");
+  assert.equal(ctx.document.activeElement.getAttribute("data-session-id"), "s1");
+  assert.equal(ctx.document.activeElement.lastFocusOptions?.preventScroll, true);
+
+  // 3. Removed .session-card falls back to adjacent card, then #refresh-list-btn when empty
+  const card2 = cardsEl.querySelector('.session-card[data-session-id="s2"]');
+  card2.focus();
+  ctx.setApiSessions(updatedSessions.filter((s) => s.id !== "s2"));
+  await ctx.spa.renderSessionList(true);
+  assert.equal(ctx.document.activeElement.getAttribute("data-session-id"), "s3", "removed card should fall back to adjacent card");
+
+  ctx.setApiSessions([]);
+  await ctx.spa.renderSessionList(true);
+  assert.equal(ctx.document.activeElement.id, "refresh-list-btn", "empty list should fall back to #refresh-list-btn");
+
+  // 4. Changed silent poll restores focus to matching .compare-dup-btn by data-pair-key
+  ctx.setApiSessions(initialSessions);
+  await ctx.spa.renderSessionList(false);
+  const dupBtn1 = ctx.document.getElementById("duplicates-banner").querySelector('.compare-dup-btn[data-pair-key="s1::s2"]');
+  assert.ok(dupBtn1, "expected compare-dup-btn with stable data-pair-key");
+  dupBtn1.focus();
+
+  ctx.setApiSessions(initialSessions.map((s) => (s.id === "s1" ? { ...s, title: "Morning Standup Updated" } : s)));
+  await ctx.spa.renderSessionList(true);
+  assert.equal(ctx.document.activeElement.getAttribute("data-pair-key"), "s1::s2");
+  assert.equal(ctx.document.activeElement.lastFocusOptions?.preventScroll, true);
+
+  // 5. Removed .compare-dup-btn falls back to next duplicate button, then list heading="2"
+  ctx.setApiSessions(initialSessions.map((s) => (s.id === "s1" ? { ...s, duplicate_dismissed_ids: ["s2"] } : s)));
+  await ctx.spa.renderSessionList(true);
+  assert.equal(ctx.document.activeElement.getAttribute("data-pair-key"), "s3::s4", "removed duplicate button should fall back to next duplicate button");
+
+  ctx.setApiSessions(initialSessions.map((s) => {
+    if (s.id === "s1") return { ...s, duplicate_dismissed_ids: ["s2"] };
+    if (s.id === "s3") return { ...s, duplicate_dismissed_ids: ["s4"] };
+    return s;
+  }));
+  await ctx.spa.renderSessionList(true);
+  assert.equal(ctx.document.activeElement.tagName, "LUSTROUS-TEXT");
+  assert.equal(ctx.document.activeElement.getAttribute("heading"), "2", "when no duplicate buttons remain, focus should fall back to list heading=\"2\"");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+	runNodeScript(t, harness)
+}
+
+func TestUserTriggeredRefreshAndActionFocus(t *testing.T) {
+	inlineScript := extractInlineScript(t)
+	harness := buildDomHarnessPrefix(inlineScript) + `
+(async () => {
+  const twoPairs = [
+    { id: "s1", title: "Pair 1A", status: "completed", started_at: "2026-06-01T09:00:00Z", duration_seconds: 60, audio_sha256: "h1" },
+    { id: "s2", title: "Pair 1B", status: "completed", started_at: "2026-06-01T09:00:01Z", duration_seconds: 60, audio_sha256: "h1" },
+    { id: "s3", title: "Pair 2A", status: "completed", started_at: "2026-06-01T10:00:00Z", duration_seconds: 60, audio_sha256: "h2" },
+    { id: "s4", title: "Pair 2B", status: "completed", started_at: "2026-06-01T10:00:01Z", duration_seconds: 60, audio_sha256: "h2" },
+  ];
+
+  const ctx = createDomSpaContext({ sessions: twoPairs });
+  await ctx.spa.renderSessionList(false);
+
+  // 1. Clicking #refresh-list-btn keeps focus on #refresh-list-btn on success
+  const refreshBtn = ctx.document.getElementById("refresh-list-btn");
+  assert.ok(refreshBtn);
+  refreshBtn.focus();
+  refreshBtn.dispatchEvent("click");
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(ctx.document.activeElement.id, "refresh-list-btn", "clicking Refresh must restore focus to #refresh-list-btn");
+
+  // 2. Clicking #refresh-list-btn moves focus to #app-view on error (not document.body)
+  ctx.setFetchError(500);
+  ctx.document.getElementById("refresh-list-btn").dispatchEvent("click");
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(ctx.document.activeElement.id, "app-view", "refresh error must move focus to error view instead of body");
+  ctx.setFetchError(null);
+
+  // 3. resolveDuplicatePair closes dialog and moves focus to next .compare-dup-btn when duplicates remain
+  await ctx.spa.renderSessionList(false);
+  const onePairRemaining = twoPairs.slice(2);
+  ctx.setApiSessions(onePairRemaining);
+  let dialogClosed = false;
+  const mockDialog = { close() { dialogClosed = true; } };
+  await ctx.spa.resolveDuplicatePair(mockDialog, ["s1"], ["s2"], "Kept A");
+  assert.equal(dialogClosed, true, "resolveDuplicatePair must close dialog");
+  assert.equal(ctx.document.activeElement.getAttribute("data-pair-key"), "s3::s4", "resolveDuplicatePair must focus next .compare-dup-btn");
+
+  // 4. resolveDuplicatePair moves focus to list heading="2" when no duplicates remain
+  ctx.setApiSessions([twoPairs[2]]);
+  dialogClosed = false;
+  await ctx.spa.resolveDuplicatePair(mockDialog, ["s3"], ["s4"], "Kept A");
+  assert.equal(dialogClosed, true);
+  assert.equal(ctx.document.activeElement.tagName, "LUSTROUS-TEXT");
+  assert.equal(ctx.document.activeElement.getAttribute("heading"), "2", "resolveDuplicatePair must fall back to list heading=\"2\"");
+
+  // 5. reprocessSession moves focus to detail heading="2"
+  ctx.setApiDetail("s1", {
+    Session: { id: "s1", title: "Retry Session", status: "processing", has_audio: true },
+    segments: [],
+  });
+  await ctx.spa.reprocessSession("s1");
+  assert.equal(ctx.document.activeElement.tagName, "LUSTROUS-TEXT");
+  assert.equal(ctx.document.activeElement.getAttribute("heading"), "2", "reprocessSession must focus detail heading=\"2\"");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+	runNodeScript(t, harness)
+}
+
+func TestSessionDetailPollingFocusAndNavigationRaceGuard(t *testing.T) {
+	inlineScript := extractInlineScript(t)
+	harness := buildDomHarnessPrefix(inlineScript) + `
+(async () => {
+  const baseDetail = {
+    Session: {
+      id: "d1",
+      title: "Processing Interview",
+      status: "processing",
+      has_audio: false,
+      speaker_labels: { "0": "Host" },
+    },
+    segments: [
+      { speaker_id: 0, speaker: "Host", start: 1.5, end: 4.0, text: "Welcome everyone." },
+      { speaker_id: 1, speaker: "Speaker 2", start: 5.0, end: 8.2, text: "Thanks for having me." },
+    ],
+  };
+
+  const ctx = createDomSpaContext({
+    sessions: [{ id: "d1", title: "Processing Interview", status: "processing", started_at: "2026-06-01T09:00:00Z", duration_seconds: 60 }],
+    details: { d1: baseDetail },
+  });
+
+  await ctx.spa.renderSessionDetail("d1", false, { moveFocus: true });
+
+  // 1. Unchanged 5-second silent poll skips re-render and keeps exact activeElement node
+  const main = ctx.document.getElementById("app-view");
+  const turnCard0 = main.querySelector('.turn-card[data-turn-key="1.5:0"]');
+  assert.ok(turnCard0, "expected turn-card with data-turn-key=\"1.5:0\"");
+  turnCard0.focus();
+  const mainWritesBefore = main.innerHTMLWrites;
+
+  await ctx.spa.renderSessionDetail("d1", true);
+  assert.equal(main.innerHTMLWrites, mainWritesBefore, "unchanged detail poll must not overwrite #app-view");
+  assert.equal(ctx.document.activeElement, turnCard0);
+
+  // 2. Changed poll restores focus to .turn-card
+  const detailV2 = {
+    Session: baseDetail.Session,
+    segments: [
+      ...baseDetail.segments,
+      { speaker_id: 0, speaker: "Host", start: 9.0, end: 11.0, text: "Let us dive in." },
+    ],
+  };
+  ctx.setApiDetail("d1", detailV2);
+  await ctx.spa.renderSessionDetail("d1", true);
+  assert.equal(ctx.document.activeElement.classList.contains("turn-card"), true);
+  assert.equal(ctx.document.activeElement.getAttribute("data-turn-key"), "1.5:0");
+  assert.equal(ctx.document.activeElement.lastFocusOptions?.preventScroll, true);
+
+  // 3. Changed poll restores focus to .turn-speaker-btn
+  const turnBtn0 = main.querySelector('.turn-speaker-btn[data-turn-key="1.5:0"]');
+  assert.ok(turnBtn0, "expected turn-speaker-btn with data-turn-key=\"1.5:0\"");
+  turnBtn0.focus();
+  const detailV3 = {
+    Session: baseDetail.Session,
+    segments: [
+      ...detailV2.segments,
+      { speaker_id: 1, speaker: "Speaker 2", start: 12.0, end: 14.0, text: "Sounds good." },
+    ],
+  };
+  ctx.setApiDetail("d1", detailV3);
+  await ctx.spa.renderSessionDetail("d1", true);
+  assert.equal(ctx.document.activeElement.classList.contains("turn-speaker-btn"), true);
+  assert.equal(ctx.document.activeElement.getAttribute("data-turn-key"), "1.5:0");
+  assert.equal(ctx.document.activeElement.lastFocusOptions?.preventScroll, true);
+
+  // 4. Changed poll restores focus to #delete-session-btn
+  const deleteBtn = ctx.document.getElementById("delete-session-btn");
+  assert.ok(deleteBtn, "expected #delete-session-btn trigger");
+  deleteBtn.focus();
+  const detailV4 = {
+    Session: baseDetail.Session,
+    segments: [
+      ...detailV3.segments,
+      { speaker_id: 0, speaker: "Host", start: 15.0, end: 17.0, text: "First question." },
+    ],
+  };
+  ctx.setApiDetail("d1", detailV4);
+  await ctx.spa.renderSessionDetail("d1", true);
+  assert.equal(ctx.document.activeElement.id, "delete-session-btn");
+  assert.equal(ctx.document.activeElement.lastFocusOptions?.preventScroll, true);
+
+  // 5. Changed poll restores focus, value, and caret selection to .speaker-name-input
+  const speakerInput = main.querySelector('.speaker-name-input[data-speaker-input="0"]');
+  assert.ok(speakerInput, "expected speaker-name-input");
+  speakerInput.value = "Alice Host";
+  speakerInput.selectionStart = 2;
+  speakerInput.selectionEnd = 5;
+  speakerInput.focus();
+  const detailV5 = {
+    Session: baseDetail.Session,
+    segments: [
+      ...detailV4.segments,
+      { speaker_id: 1, speaker: "Speaker 2", start: 18.0, end: 20.0, text: "Great question." },
+    ],
+  };
+  ctx.setApiDetail("d1", detailV5);
+  await ctx.spa.renderSessionDetail("d1", true);
+  assert.equal(ctx.document.activeElement.classList.contains("speaker-name-input"), true);
+  assert.equal(ctx.document.activeElement.getAttribute("data-speaker-input"), "0");
+  assert.equal(ctx.document.activeElement.value, "Alice Host");
+  assert.equal(ctx.document.activeElement.selectionStart, 2);
+  assert.equal(ctx.document.activeElement.selectionEnd, 5);
+  assert.equal(ctx.document.getElementById("speaker-roster-details").open, true);
+
+  // 5b. Changed poll when all speakers are labeled reopens #speaker-roster-details for .speaker-save-btn and .speaker-me-btn
+  const allLabeledSession = {
+    ...baseDetail.Session,
+    speaker_labels: { "0": "Host", "1": "Guest" },
+  };
+  const allLabeledV1 = {
+    Session: allLabeledSession,
+    segments: detailV5.segments,
+  };
+  ctx.setApiDetail("d1", allLabeledV1);
+  await ctx.spa.renderSessionDetail("d1", false, { moveFocus: true });
+  assert.equal(ctx.document.getElementById("speaker-roster-details").open, false, "all-labeled roster starts collapsed");
+
+  ctx.document.getElementById("speaker-roster-details").open = true;
+  const saveBtn0 = main.querySelector('.speaker-save-btn[data-speaker-id="0"]');
+  assert.ok(saveBtn0, "expected speaker-save-btn");
+  saveBtn0.focus();
+  const allLabeledV2 = {
+    Session: allLabeledSession,
+    segments: [
+      ...allLabeledV1.segments,
+      { speaker_id: 0, speaker: "Host", start: 21.0, end: 23.0, text: "Follow-up." },
+    ],
+  };
+  ctx.setApiDetail("d1", allLabeledV2);
+  await ctx.spa.renderSessionDetail("d1", true);
+  assert.equal(ctx.document.getElementById("speaker-roster-details").open, true, "speaker-save-btn focus restore must reopen #speaker-roster-details");
+  assert.equal(ctx.document.activeElement.classList.contains("speaker-save-btn"), true);
+  assert.equal(ctx.document.activeElement.getAttribute("data-speaker-id"), "0");
+  assert.equal(ctx.document.activeElement.lastFocusOptions?.preventScroll, true);
+
+  const meBtn1 = main.querySelector('.speaker-me-btn[data-speaker-id="1"]');
+  assert.ok(meBtn1, "expected speaker-me-btn");
+  meBtn1.focus();
+  const allLabeledV3 = {
+    Session: allLabeledSession,
+    segments: [
+      ...allLabeledV2.segments,
+      { speaker_id: 1, speaker: "Guest", start: 24.0, end: 26.0, text: "Thanks!" },
+    ],
+  };
+  ctx.setApiDetail("d1", allLabeledV3);
+  await ctx.spa.renderSessionDetail("d1", true);
+  assert.equal(ctx.document.getElementById("speaker-roster-details").open, true, "speaker-me-btn focus restore must reopen #speaker-roster-details");
+  assert.equal(ctx.document.activeElement.classList.contains("speaker-me-btn"), true);
+  assert.equal(ctx.document.activeElement.getAttribute("data-speaker-id"), "1");
+  assert.equal(ctx.document.activeElement.lastFocusOptions?.preventScroll, true);
+
+  // 6. Removed detail control falls back to detail heading="2" via activateView
+  const turnCardLast = main.querySelector('.turn-card[data-turn-key="18:5"]');
+  assert.ok(turnCardLast);
+  turnCardLast.focus();
+  ctx.setApiDetail("d1", { Session: { ...baseDetail.Session, status: "completed" }, segments: [baseDetail.segments[0]] });
+  await ctx.spa.renderSessionDetail("d1", true);
+  assert.equal(ctx.document.activeElement.tagName, "LUSTROUS-TEXT");
+  assert.equal(ctx.document.activeElement.getAttribute("heading"), "2", "removed detail control must fall back to detail heading=\"2\"");
+
+  // 7. Navigation race guard: stale RAF focus restoration does not steal focus after navigating away
+  ctx.setDeferredRaf(true);
+  await ctx.spa.renderSessionList(false);
+  ctx.flushRaf();
+  const listCard = ctx.document.getElementById("sessions-cards").querySelector('.session-card[data-session-id="d1"]');
+  assert.ok(listCard);
+  listCard.focus();
+
+  ctx.setApiSessions([{ id: "d1", title: "Processing Interview Updated", status: "completed", started_at: "2026-06-01T09:00:00Z", duration_seconds: 60 }]);
+  await ctx.spa.renderSessionList(true);
+  // Before flushing the list's focus-restoration RAF, navigate to detail view
+  ctx.spa.navigate("/sessions/d1");
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  ctx.flushRaf();
+
+  assert.equal(ctx.document.activeElement.tagName, "LUSTROUS-TEXT");
+  assert.equal(ctx.document.activeElement.getAttribute("heading"), "2", "stale list RAF must not steal focus from newly navigated detail view");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+	runNodeScript(t, harness)
+}
+

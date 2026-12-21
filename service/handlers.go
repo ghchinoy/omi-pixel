@@ -364,6 +364,10 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if s.liveProxy != nil {
+		s.liveProxy.CancelPendingOrphanRecovery(id)
+	}
+
 	if s.audioStore != nil {
 		if err := s.audioStore.DeleteWAV(ctx, id); err != nil {
 			log.Printf("[handleDeleteSession] Warning: failed deleting WAV for session %s: %v", id, err)
@@ -408,19 +412,41 @@ func (s *Server) handleUploadAudio(w http.ResponseWriter, r *http.Request) {
 	contentType := r.Header.Get("Content-Type")
 
 	if strings.HasPrefix(contentType, "multipart/form-data") {
-		if err := r.ParseMultipartForm(maxAudioBodyBytes); err != nil {
+		mr, err := r.MultipartReader()
+		if err != nil {
 			http.Error(w, "failed to parse multipart form", http.StatusBadRequest)
 			return
 		}
-		file, _, err := r.FormFile("audio")
-		if err != nil {
-			http.Error(w, "missing 'audio' file part in form", http.StatusBadRequest)
-			return
+		foundAudio := false
+		for {
+			part, err := mr.NextPart()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				http.Error(w, "failed to parse multipart form", http.StatusBadRequest)
+				return
+			}
+			if part.FormName() != "audio" {
+				_ = part.Close()
+				continue
+			}
+			foundAudio = true
+			audioBytes, err = io.ReadAll(part)
+			_ = part.Close()
+			if err != nil {
+				var maxBytesErr *http.MaxBytesError
+				if errors.As(err, &maxBytesErr) || errors.Is(err, io.ErrUnexpectedEOF) {
+					http.Error(w, "failed to parse multipart form", http.StatusBadRequest)
+					return
+				}
+				http.Error(w, "failed to read audio file", http.StatusInternalServerError)
+				return
+			}
+			break
 		}
-		defer func() { _ = file.Close() }()
-		audioBytes, err = io.ReadAll(file)
-		if err != nil {
-			http.Error(w, "failed to read audio file", http.StatusInternalServerError)
+		if !foundAudio {
+			http.Error(w, "missing 'audio' file part in form", http.StatusBadRequest)
 			return
 		}
 	} else {
@@ -518,6 +544,7 @@ func (s *Server) handleUploadAudio(w http.ResponseWriter, r *http.Request) {
 			session.HasAudio = true
 			if strings.HasPrefix(uri, "gs://") {
 				gcsURI = uri
+				audioBytes = nil
 			}
 		}
 	}
@@ -525,17 +552,19 @@ func (s *Server) handleUploadAudio(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.SaveSession(ctx, session); err != nil {
 		log.Printf("[handleUploadAudio] Failed to persist processing session %s: %v", id, err)
 	}
+	if s.liveProxy != nil {
+		s.liveProxy.CancelPendingOrphanRecovery(id)
+	}
 
 	asyncMode := r.URL.Query().Get("async") == "true" || r.URL.Query().Get("async") == "1"
 	if asyncMode {
 		sessionCopy := *session
-		audioCopy := append([]byte(nil), audioBytes...)
 		s.bgWg.Add(1)
 		go func() {
 			defer s.bgWg.Done()
 			bgCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Minute)
 			defer cancel()
-			if _, err := s.runDiarizationAndPersist(bgCtx, &sessionCopy, audioCopy, gcsURI, generateSummary, summaryModelOverride); err != nil {
+			if _, err := s.runDiarizationAndPersist(bgCtx, &sessionCopy, audioBytes, gcsURI, generateSummary, summaryModelOverride); err != nil {
 				log.Printf("[handleUploadAudio] Async diarization failed for session %s: %v", sessionCopy.ID, err)
 			}
 		}()
@@ -571,10 +600,21 @@ func (s *Server) runDiarizationAndPersist(
 		return nil, fmt.Errorf("gemini client is not configured")
 	}
 
-	log.Printf("Running Gemini 3.5 diarization for session %s (gcs=%s, bytes=%d, summary=%v, summaryModel=%q, mode=%q)...", session.ID, gcsURI, len(audioBytes), generateSummary, summaryModelOverride, session.TranscriptionMode)
+	loggedBytes := session.AudioBytes
+	if loggedBytes == 0 {
+		loggedBytes = int64(len(audioBytes))
+	}
+	log.Printf("Running Gemini 3.5 diarization for session %s (gcs=%s, bytes=%d, summary=%v, summaryModel=%q, mode=%q)...", session.ID, gcsURI, loggedBytes, generateSummary, summaryModelOverride, session.TranscriptionMode)
 	diarized, err := s.gemini.DiarizeAudio(ctx, audioBytes, gcsURI, session.Language, generateSummary, summaryModelOverride, session.TranscriptionMode)
 	if err != nil {
 		log.Printf("Gemini diarization failed for session %s: %v", session.ID, err)
+		session.Status = StatusFailed
+		_ = s.store.SaveSession(ctx, session)
+		return nil, err
+	}
+	if len(diarized.Segments) > maxSegmentsPerSession {
+		err := fmt.Errorf("diarization produced %d segments (limit %d): %w", len(diarized.Segments), maxSegmentsPerSession, ErrTooManySegments)
+		log.Printf("Gemini diarization exceeded segment limit for session %s: %v", session.ID, err)
 		session.Status = StatusFailed
 		_ = s.store.SaveSession(ctx, session)
 		return nil, err
@@ -727,6 +767,10 @@ func (s *Server) handleSaveSegments(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid request body", http.StatusBadRequest)
 		return
 	}
+	if len(req.Segments) > maxSegmentsPerSession {
+		http.Error(w, fmt.Sprintf("too many segments: %d exceeds maximum of %d", len(req.Segments), maxSegmentsPerSession), http.StatusRequestEntityTooLarge)
+		return
+	}
 
 	targetStatus := StatusCompleted
 	if req.Status == StatusFailed {
@@ -768,6 +812,10 @@ func (s *Server) handleSaveSegments(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.store.SaveSegments(ctx, id, req.Segments); err != nil {
+		if errors.Is(err, ErrTooManySegments) {
+			http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
+			return
+		}
 		log.Printf("Failed to save segments for session %s: %v", id, err)
 		http.Error(w, "failed to save segments", http.StatusInternalServerError)
 		return

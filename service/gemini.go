@@ -187,7 +187,14 @@ func (g *GeminiClient) DiarizeAudio(ctx context.Context, audioWavBytes []byte, g
 		langCodes = []string{mapLanguageToBCP47(cleanLang)}
 	}
 
-	audioPart := buildAudioPart(gcsURI, audioWavBytes)
+	useInteractions := UsesInteractionsAPI(g.transcribeModel)
+	var interactionsAudio interactionsAudioInput
+	var audioPart vertexPart
+	if useInteractions {
+		interactionsAudio = buildInteractionsAudioInput(gcsURI, audioWavBytes)
+	} else {
+		audioPart = buildAudioPart(gcsURI, audioWavBytes)
+	}
 
 	// Launch parallel standalone SMART pass when session was recorded in Smart mode
 	type smartOut struct {
@@ -200,8 +207,8 @@ func (g *GeminiClient) DiarizeAudio(ctx context.Context, audioWavBytes []byte, g
 		go func() {
 			var text string
 			var sErr error
-			if UsesInteractionsAPI(g.transcribeModel) {
-				text, sErr = g.transcribeInteractionsSmart(ctx, token, gcsURI, audioWavBytes)
+			if useInteractions {
+				text, sErr = g.transcribeInteractionsSmart(ctx, token, interactionsAudio)
 			} else {
 				text, sErr = g.transcribeSmart(ctx, token, audioPart)
 			}
@@ -212,10 +219,10 @@ func (g *GeminiClient) DiarizeAudio(ctx context.Context, audioWavBytes []byte, g
 	var segments []Segment
 	var fullTranscript strings.Builder
 
-	if UsesInteractionsAPI(g.transcribeModel) {
+	if useInteractions {
 		var iErr error
 		var plainText string
-		segments, plainText, iErr = g.transcribeInteractions(ctx, token, gcsURI, audioWavBytes, langCodes)
+		segments, plainText, iErr = g.transcribeInteractions(ctx, token, interactionsAudio, langCodes)
 		if iErr != nil {
 			return nil, iErr
 		}
@@ -480,13 +487,19 @@ func buildInteractionsAudioInput(gcsURI string, audioWavBytes []byte) interactio
 }
 
 func (g *GeminiClient) callInteractions(ctx context.Context, token string, reqBody interactionsCreateRequest) (*interactionsResponse, error) {
-	payloadBytes, err := json.Marshal(reqBody)
-	if err != nil {
-		return nil, fmt.Errorf("failed to marshal interactions request: %w", err)
-	}
+	pr, pw := io.Pipe()
+	defer func() { _ = pr.Close() }()
+
+	go func() {
+		if encErr := json.NewEncoder(pw).Encode(reqBody); encErr != nil {
+			_ = pw.CloseWithError(fmt.Errorf("failed to marshal interactions request: %w", encErr))
+			return
+		}
+		_ = pw.Close()
+	}()
 
 	endpoint := VertexInteractionsURL(g.projectID, g.transcribeLocation)
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payloadBytes))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, pr)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create interactions http request: %w", err)
 	}
@@ -494,6 +507,7 @@ func (g *GeminiClient) callInteractions(ctx context.Context, token string, reqBo
 	httpReq.Header.Set("Authorization", "Bearer "+token)
 
 	resp, err := g.httpClient.Do(httpReq)
+	_ = pr.Close()
 	if err != nil {
 		return nil, fmt.Errorf("vertex interactions http request failed: %w", err)
 	}
@@ -630,10 +644,10 @@ func ParseInteractionsSegments(iResp *interactionsResponse) ([]Segment, string) 
 	return segments, fullTranscript.String()
 }
 
-func (g *GeminiClient) transcribeInteractions(ctx context.Context, token, gcsURI string, audioWavBytes []byte, langCodes []string) ([]Segment, string, error) {
+func (g *GeminiClient) transcribeInteractions(ctx context.Context, token string, audioInput interactionsAudioInput, langCodes []string) ([]Segment, string, error) {
 	reqBody := interactionsCreateRequest{
 		Model: g.transcribeModel,
-		Input: []interactionsAudioInput{buildInteractionsAudioInput(gcsURI, audioWavBytes)},
+		Input: []interactionsAudioInput{audioInput},
 		Store: false,
 		GenerationConfig: &interactionsGenerationConfig{
 			TranscriptionConfig: &interactionsTranscriptionConfig{
@@ -655,10 +669,10 @@ func (g *GeminiClient) transcribeInteractions(ctx context.Context, token, gcsURI
 	return segments, plain, nil
 }
 
-func (g *GeminiClient) transcribeInteractionsSmart(ctx context.Context, token, gcsURI string, audioWavBytes []byte) (string, error) {
+func (g *GeminiClient) transcribeInteractionsSmart(ctx context.Context, token string, audioInput interactionsAudioInput) (string, error) {
 	reqBody := interactionsCreateRequest{
 		Model: g.transcribeModel,
-		Input: []interactionsAudioInput{buildInteractionsAudioInput(gcsURI, audioWavBytes)},
+		Input: []interactionsAudioInput{audioInput},
 		Store: false,
 		GenerationConfig: &interactionsGenerationConfig{
 			TranscriptionConfig: &interactionsTranscriptionConfig{

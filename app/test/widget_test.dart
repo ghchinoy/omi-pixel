@@ -434,6 +434,247 @@ void main() {
     });
   });
 
+  group('Localhost Cleartext Audio & Playback Error Tests', () {
+    test('AndroidManifest references network_security_config allowing cleartext only for localhost and 127.0.0.1', () {
+      final manifest = File('android/app/src/main/AndroidManifest.xml').readAsStringSync();
+      expect(
+        manifest,
+        contains('android:networkSecurityConfig="@xml/network_security_config"'),
+      );
+      expect(manifest, isNot(contains('android:usesCleartextTraffic="true"')));
+
+      final debugManifest = File('android/app/src/debug/AndroidManifest.xml').readAsStringSync();
+      final profileManifest = File('android/app/src/profile/AndroidManifest.xml').readAsStringSync();
+      expect(debugManifest, isNot(contains('networkSecurityConfig')));
+      expect(debugManifest, isNot(contains('usesCleartextTraffic')));
+      expect(profileManifest, isNot(contains('networkSecurityConfig')));
+      expect(profileManifest, isNot(contains('usesCleartextTraffic')));
+
+      final configFile = File('android/app/src/main/res/xml/network_security_config.xml');
+      expect(configFile.existsSync(), isTrue);
+      final config = configFile.readAsStringSync();
+      expect(config, contains('<base-config cleartextTrafficPermitted="false"'));
+      expect(config, contains('<domain-config cleartextTrafficPermitted="true">'));
+      expect(config, contains('<domain includeSubdomains="false">localhost</domain>'));
+      expect(config, contains('<domain includeSubdomains="false">127.0.0.1</domain>'));
+    });
+
+    testWidgets('SessionDetailScreen logs audio load failure to DiagnosticLogService and Retry restores playback', (WidgetTester tester) async {
+      SharedPreferences.setMockInitialValues({'cloud_run_url': 'http://localhost:8080'});
+      await SettingsService.instance.init();
+      await DiagnosticLogService.instance.resetForTesting();
+      addTearDown(() => DiagnosticLogService.instance.resetForTesting());
+
+      final session = Session(
+        id: 'sess_audio_err',
+        deviceId: 'omi_dev',
+        title: 'Local USB Playback Test',
+        summary: 'Verifying audio error logging and retry.',
+        status: SessionStatus.completed,
+        hasAudio: true,
+        audioUrl: '/api/sessions/sess_audio_err/audio',
+        durationSeconds: 30.0,
+        startedAt: DateTime.now(),
+        createdAt: DateTime.now(),
+        segments: [
+          Segment(
+            speaker: 'Speaker 1',
+            speakerId: 0,
+            text: 'Testing localhost playback.',
+            start: 0.0,
+            end: 5.0,
+          ),
+        ],
+      );
+
+      int attempts = 0;
+      String? requestedUrl;
+      final forceRefreshCalls = <bool>[];
+      final receivedHeaders = <Map<String, String>?>[];
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: LustrousTheme.light(),
+          home: SessionDetailScreen(
+            session: session,
+            tokenProvider: ({bool forceRefresh = false}) async {
+              forceRefreshCalls.add(forceRefresh);
+              return forceRefresh ? 'fresh-jwt-token' : 'stale-jwt-token';
+            },
+            audioLoader: (url, {headers}) async {
+              attempts++;
+              requestedUrl = url;
+              receivedHeaders.add(headers);
+              if (attempts == 1) {
+                throw Exception('Cleartext HTTP traffic to localhost not permitted');
+              }
+            },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(attempts, 1);
+      expect(forceRefreshCalls, [false]);
+      expect(receivedHeaders.first?['Authorization'], 'Bearer stale-jwt-token');
+      expect(requestedUrl, 'http://localhost:8080/api/sessions/sess_audio_err/audio');
+      expect(
+        DiagnosticLogService.instance.entries.any(
+          (line) =>
+              line.contains('[ERROR]') &&
+              line.contains('[SessionDetail]') &&
+              line.contains('Cleartext HTTP traffic to localhost not permitted'),
+        ),
+        isTrue,
+      );
+
+      expect(find.text('Session Recording (16kHz WAV)'), findsOneWidget);
+      expect(
+        find.textContaining('Cleartext HTTP traffic to localhost not permitted'),
+        findsOneWidget,
+      );
+      expect(find.text('Retry'), findsOneWidget);
+      expect(find.byIcon(Icons.play_circle_fill), findsNothing);
+
+      // Tap Retry to recover playback (should force-refresh the auth token)
+      await tester.tap(find.text('Retry'));
+      await tester.pumpAndSettle();
+
+      expect(attempts, 2);
+      expect(forceRefreshCalls, [false, true]);
+      expect(receivedHeaders.last?['Authorization'], 'Bearer fresh-jwt-token');
+      expect(find.text('Retry'), findsNothing);
+      expect(
+        find.textContaining('Cleartext HTTP traffic to localhost not permitted'),
+        findsNothing,
+      );
+      expect(find.byIcon(Icons.play_circle_fill), findsOneWidget);
+      expect(find.byType(Slider), findsOneWidget);
+      expect(find.text('Tap turn to listen'), findsOneWidget);
+    });
+
+    testWidgets('SessionDetailScreen hides audio card when session has no audio or cloudRunUrl is empty', (WidgetTester tester) async {
+      int attempts = 0;
+
+      // Case 1: cloudRunUrl is empty even though hasAudio is true
+      SharedPreferences.setMockInitialValues({});
+      await SettingsService.instance.init();
+
+      final sessionWithAudio = Session(
+        id: 'sess_no_url',
+        deviceId: 'omi_dev',
+        title: 'No URL Session',
+        status: SessionStatus.completed,
+        hasAudio: true,
+        audioUrl: '/api/sessions/sess_no_url/audio',
+        startedAt: DateTime.now(),
+        createdAt: DateTime.now(),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: LustrousTheme.light(),
+          home: SessionDetailScreen(
+            session: sessionWithAudio,
+            audioLoader: (url, {headers}) async {
+              attempts++;
+            },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(attempts, 0);
+      expect(find.text('Session Recording (16kHz WAV)'), findsNothing);
+
+      // Case 2: cloudRunUrl configured but session has no audio
+      SharedPreferences.setMockInitialValues({'cloud_run_url': 'http://localhost:8080'});
+      await SettingsService.instance.init();
+
+      final sessionNoAudio = Session(
+        id: 'sess_no_audio',
+        deviceId: 'omi_dev',
+        title: 'No Audio Session',
+        status: SessionStatus.completed,
+        hasAudio: false,
+        audioUrl: '',
+        startedAt: DateTime.now(),
+        createdAt: DateTime.now(),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: LustrousTheme.light(),
+          home: SessionDetailScreen(
+            session: sessionNoAudio,
+            audioLoader: (url, {headers}) async {
+              attempts++;
+            },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(attempts, 0);
+      expect(find.text('Session Recording (16kHz WAV)'), findsNothing);
+    });
+
+    testWidgets('SessionDetailScreen hides Retry and shows progress while retry is in flight', (WidgetTester tester) async {
+      SharedPreferences.setMockInitialValues({'cloud_run_url': 'http://localhost:8080'});
+      await SettingsService.instance.init();
+      await DiagnosticLogService.instance.resetForTesting();
+      addTearDown(() => DiagnosticLogService.instance.resetForTesting());
+
+      final retryCompleter = Completer<void>();
+      int attempts = 0;
+
+      final session = Session(
+        id: 'sess_inflight_retry',
+        deviceId: 'omi_dev',
+        title: 'In-flight Retry Session',
+        status: SessionStatus.completed,
+        hasAudio: true,
+        audioUrl: '/api/sessions/sess_inflight_retry/audio',
+        durationSeconds: 12.0,
+        startedAt: DateTime.now(),
+        createdAt: DateTime.now(),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: LustrousTheme.light(),
+          home: SessionDetailScreen(
+            session: session,
+            audioLoader: (url, {headers}) async {
+              attempts++;
+              if (attempts == 1) {
+                throw Exception('Temporary connection reset');
+              }
+              await retryCompleter.future;
+            },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(attempts, 1);
+      expect(find.text('Retry'), findsOneWidget);
+
+      await tester.tap(find.text('Retry'));
+      await tester.pump();
+
+      expect(attempts, 2);
+      expect(find.text('Retry'), findsNothing);
+      expect(find.byType(CircularProgressIndicator), findsWidgets);
+
+      retryCompleter.complete();
+      await tester.pumpAndSettle();
+
+      expect(find.byIcon(Icons.play_circle_fill), findsOneWidget);
+      expect(find.text('Retry'), findsNothing);
+    });
+  });
+
   group('Background Foreground Service Tests', () {
     test('AndroidManifest registers ForegroundService with connectedDevice|microphone', () {
       final manifest = File('android/app/src/main/AndroidManifest.xml').readAsStringSync();

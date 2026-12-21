@@ -14,6 +14,7 @@ import 'live_screen.dart';
 import 'session_detail_screen.dart';
 import 'settings_screen.dart';
 import 'setup_wizard_screen.dart';
+import 'widgets/selectable_option_card.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -503,69 +504,29 @@ class _HomeScreenState extends State<HomeScreen> {
     required String title,
     required String subtitle,
   }) {
-    final theme = Theme.of(ctx);
-    return Card(
-      color: selected ? theme.colorScheme.primaryContainer.withValues(alpha: 0.45) : null,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(14),
-        side: BorderSide(
-          color: selected ? theme.colorScheme.primary : theme.colorScheme.outlineVariant,
-          width: selected ? 1.5 : 1.0,
-        ),
-      ),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(14),
-        onTap: () {
-          HapticFeedback.selectionClick();
-          SettingsService.instance.liveTranscriptionMode = value;
-          Navigator.pop(ctx);
-          final messenger = ScaffoldMessenger.of(context);
-          messenger.clearSnackBars();
-          messenger.showSnackBar(
-            SnackBar(
-              persist: false,
-              content: Text(
-                value == 'smart'
-                    ? 'Live mode: Smart (inline self-corrections enabled)'
-                    : 'Live mode: Verbatim',
-              ),
-              duration: const Duration(seconds: 3),
+    return SelectableOptionCard(
+      selected: selected,
+      icon: icon,
+      title: title,
+      subtitle: subtitle,
+      onTap: () {
+        HapticFeedback.selectionClick();
+        SettingsService.instance.liveTranscriptionMode = value;
+        Navigator.pop(ctx);
+        final messenger = ScaffoldMessenger.of(context);
+        messenger.clearSnackBars();
+        messenger.showSnackBar(
+          SnackBar(
+            persist: false,
+            content: Text(
+              value == 'smart'
+                  ? 'Live mode: Smart (inline self-corrections enabled)'
+                  : 'Live mode: Verbatim',
             ),
-          );
-        },
-        child: Padding(
-          padding: const EdgeInsets.all(14.0),
-          child: Row(
-            children: [
-              Icon(
-                icon,
-                color: selected ? theme.colorScheme.primary : theme.colorScheme.onSurfaceVariant,
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      title,
-                      style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.bold),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      subtitle,
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: theme.colorScheme.onSurfaceVariant,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              if (selected)
-                Icon(Icons.check_circle, color: theme.colorScheme.primary),
-            ],
+            duration: const Duration(seconds: 3),
           ),
-        ),
-      ),
+        );
+      },
     );
   }
 

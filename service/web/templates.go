@@ -422,6 +422,232 @@ const spaTemplate = `<!doctype html>
       return '<lustrous-banner ' + attrs.join(" ") + '>' + innerHtml + '</lustrous-banner>';
     }
 
+    function escapeAttrValue(value) {
+      return String(value ?? "").replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+    }
+
+    function duplicatePairKey(idA, idB) {
+      return [String(idA || ""), String(idB || "")].sort().join("::");
+    }
+
+    function turnKeyForSegment(seg, idx) {
+      const start = typeof seg?.start === "number" && Number.isFinite(seg.start) ? seg.start : 0;
+      return start + ":" + idx;
+    }
+
+    function buildSessionListSnapshot(sessions, pairs) {
+      return JSON.stringify({
+        sessions: Array.isArray(sessions) ? sessions : [],
+        duplicates: Array.isArray(pairs)
+          ? pairs.map((p) => ({
+              key: duplicatePairKey(p.a?.id, p.b?.id),
+              a: p.a?.id || "",
+              b: p.b?.id || "",
+              reason: p.reason || "",
+              tone: p.tone || "",
+            }))
+          : [],
+      });
+    }
+
+    function hasClassName(el, cls) {
+      return Boolean(el && el.classList && typeof el.classList.contains === "function" && el.classList.contains(cls));
+    }
+
+    function resolveFocusedElementInRoot(root) {
+      if (!root || !document.activeElement) return null;
+      let el = document.activeElement;
+      while (el && typeof el.getRootNode === "function") {
+        if (typeof root.contains === "function" && root.contains(el)) break;
+        const rootNode = el.getRootNode();
+        if (rootNode && rootNode.host) {
+          el = rootNode.host;
+        } else {
+          break;
+        }
+      }
+      if (!el) return null;
+      if (typeof root.contains === "function") {
+        if (!root.contains(el)) return null;
+      } else if (el !== root) {
+        return null;
+      }
+      return el;
+    }
+
+    function focusElementSafe(el, options = { preventScroll: true }) {
+      if (!el || typeof el.focus !== "function") return false;
+      el.focus(options);
+      const active = document.activeElement;
+      if (!active) return true;
+      if (active === el) return true;
+      if (typeof el.contains === "function" && el.contains(active)) return true;
+      if (el.shadowRoot && el.shadowRoot.activeElement) return true;
+      return false;
+    }
+
+    function queryFocusTarget(root, selector) {
+      if (!selector) return null;
+      if (selector.startsWith("#")) {
+        const byId = document.getElementById(selector.slice(1));
+        if (byId) return byId;
+      }
+      if (root && typeof root.querySelector === "function") {
+        const inRoot = root.querySelector(selector);
+        if (inRoot) return inRoot;
+      }
+      const main = document.getElementById("app-view");
+      if (main && main !== root && typeof main.querySelector === "function") {
+        const inMain = main.querySelector(selector);
+        if (inMain) return inMain;
+      }
+      if (typeof document.querySelector === "function") {
+        return document.querySelector(selector);
+      }
+      return null;
+    }
+
+    function captureFocusDescriptor(root) {
+      let el = resolveFocusedElementInRoot(root);
+      while (el) {
+        if (hasClassName(el, "speaker-name-input")) {
+          return {
+            type: "speaker-input",
+            speakerId: el.getAttribute("data-speaker-input"),
+            value: el.value,
+            selectionStart: el.selectionStart,
+            selectionEnd: el.selectionEnd,
+          };
+        }
+        if (hasClassName(el, "turn-speaker-btn")) {
+          const turnKey = el.getAttribute("data-turn-key");
+          if (turnKey !== null) {
+            return { type: "turn-speaker-btn", turnKey };
+          }
+        }
+        if (hasClassName(el, "turn-card")) {
+          const turnKey = el.getAttribute("data-turn-key");
+          if (turnKey !== null) {
+            return { type: "turn-card", turnKey };
+          }
+        }
+        if (hasClassName(el, "session-card")) {
+          const sessionId = el.getAttribute("data-session-id");
+          if (sessionId !== null) {
+            const cards = typeof root.querySelectorAll === "function"
+              ? Array.from(root.querySelectorAll(".session-card"))
+              : [];
+            const idx = cards.indexOf(el);
+            return { type: "session-card", sessionId, index: idx >= 0 ? idx : 0 };
+          }
+        }
+        if (hasClassName(el, "compare-dup-btn")) {
+          const pairKey = el.getAttribute("data-pair-key");
+          if (pairKey !== null) {
+            const btns = typeof root.querySelectorAll === "function"
+              ? Array.from(root.querySelectorAll(".compare-dup-btn"))
+              : [];
+            const idx = btns.indexOf(el);
+            return { type: "compare-dup-btn", pairKey, index: idx >= 0 ? idx : 0 };
+          }
+        }
+        if (hasClassName(el, "speaker-save-btn")) {
+          const speakerId = el.getAttribute("data-speaker-id");
+          if (speakerId !== null) {
+            return { type: "speaker-save-btn", speakerId };
+          }
+        }
+        if (hasClassName(el, "speaker-me-btn")) {
+          const speakerId = el.getAttribute("data-speaker-id");
+          if (speakerId !== null) {
+            return { type: "speaker-me-btn", speakerId };
+          }
+        }
+        if (el.id) {
+          return { type: "id", id: el.id };
+        }
+        if (el === root || !el.parentElement) break;
+        el = el.parentElement;
+      }
+      return null;
+    }
+
+    function restoreFocusDescriptor(root, descriptor, fallbackSelector = null) {
+      if (!descriptor) return false;
+      const focusOpts = { preventScroll: true };
+      let target = null;
+
+      if (descriptor.type === "speaker-input") {
+        target = queryFocusTarget(root, '.speaker-name-input[data-speaker-input="' + escapeAttrValue(descriptor.speakerId) + '"]');
+        if (target) {
+          const details = document.getElementById("speaker-roster-details");
+          if (details) details.open = true;
+          target.value = descriptor.value;
+          if (focusElementSafe(target, focusOpts)) {
+            if (
+              typeof target.setSelectionRange === "function" &&
+              typeof descriptor.selectionStart === "number" &&
+              typeof descriptor.selectionEnd === "number"
+            ) {
+              target.setSelectionRange(descriptor.selectionStart, descriptor.selectionEnd);
+            }
+            return true;
+          }
+        }
+      } else if (descriptor.type === "turn-speaker-btn") {
+        target = queryFocusTarget(root, '.turn-speaker-btn[data-turn-key="' + escapeAttrValue(descriptor.turnKey) + '"]');
+        if (focusElementSafe(target, focusOpts)) return true;
+      } else if (descriptor.type === "turn-card") {
+        target = queryFocusTarget(root, '.turn-card[data-turn-key="' + escapeAttrValue(descriptor.turnKey) + '"]');
+        if (focusElementSafe(target, focusOpts)) return true;
+      } else if (descriptor.type === "session-card") {
+        target = queryFocusTarget(root, '.session-card[data-session-id="' + escapeAttrValue(descriptor.sessionId) + '"]');
+        if (focusElementSafe(target, focusOpts)) return true;
+        const cards = root && typeof root.querySelectorAll === "function"
+          ? Array.from(root.querySelectorAll(".session-card"))
+          : [];
+        if (cards.length > 0) {
+          const adjIdx = Math.min(Math.max(0, descriptor.index || 0), cards.length - 1);
+          if (focusElementSafe(cards[adjIdx], focusOpts)) return true;
+        }
+      } else if (descriptor.type === "compare-dup-btn") {
+        target = queryFocusTarget(root, '.compare-dup-btn[data-pair-key="' + escapeAttrValue(descriptor.pairKey) + '"]');
+        if (focusElementSafe(target, focusOpts)) return true;
+        const btns = root && typeof root.querySelectorAll === "function"
+          ? Array.from(root.querySelectorAll(".compare-dup-btn"))
+          : [];
+        if (btns.length > 0) {
+          const nextIdx = Math.min(Math.max(0, descriptor.index || 0), btns.length - 1);
+          if (focusElementSafe(btns[nextIdx], focusOpts)) return true;
+        }
+      } else if (descriptor.type === "speaker-save-btn") {
+        target = queryFocusTarget(root, '.speaker-save-btn[data-speaker-id="' + escapeAttrValue(descriptor.speakerId) + '"]');
+        if (target) {
+          const details = document.getElementById("speaker-roster-details");
+          if (details) details.open = true;
+          if (focusElementSafe(target, focusOpts)) return true;
+        }
+      } else if (descriptor.type === "speaker-me-btn") {
+        target = queryFocusTarget(root, '.speaker-me-btn[data-speaker-id="' + escapeAttrValue(descriptor.speakerId) + '"]');
+        if (target) {
+          const details = document.getElementById("speaker-roster-details");
+          if (details) details.open = true;
+          if (focusElementSafe(target, focusOpts)) return true;
+        }
+      } else if (descriptor.type === "id") {
+        target = document.getElementById(descriptor.id) || queryFocusTarget(root, "#" + descriptor.id);
+        if (focusElementSafe(target, focusOpts)) return true;
+      }
+
+      if (fallbackSelector) {
+        const fallback = queryFocusTarget(root, fallbackSelector);
+        if (focusElementSafe(fallback, focusOpts)) return true;
+        const main = document.getElementById("app-view");
+        if (main && focusElementSafe(main, focusOpts)) return true;
+      }
+      return false;
+    }
+
     function activateView(viewName, options = {}) {
       const { moveFocus = false, announce = moveFocus, announcement, token } = options;
       const cleanName = (viewName || "").trim();
@@ -488,6 +714,7 @@ const spaTemplate = `<!doctype html>
     let cachedSessions = [];
     let cachedDuplicatePairs = [];
     let cachedDuplicateSessionIds = new Set();
+    let activeSessionListSnapshot = "";
     let currentSearchQuery = "";
     let lastSessionStatuses = new Map();
     let lastDetailSessionStatus = { id: null, status: null };
@@ -684,9 +911,11 @@ const spaTemplate = `<!doctype html>
       const token = options.token !== undefined
         ? options.token
         : (silent ? navigationToken : nextNavigationToken());
+      const focusSelector = !silent && typeof options.focusSelector === "string" ? options.focusSelector : null;
       const moveFocus = !silent && Boolean(options.moveFocus);
       const main = document.getElementById("app-view");
       if (!silent) {
+        activeSessionListSnapshot = "";
         liveRegionLastByDedupeKey.delete("session-search-results");
         main.innerHTML = renderLoadingState("Loading conversations…");
       }
@@ -708,20 +937,42 @@ const spaTemplate = `<!doctype html>
           }
         }
         lastSessionStatuses = new Map(nextSessions.map((item) => [item.id, item.status]));
+        const nextDuplicatePairs = findDuplicatePairs(nextSessions);
+        const nextSnapshot = buildSessionListSnapshot(nextSessions, nextDuplicatePairs);
+
         cachedSessions = nextSessions;
-        cachedDuplicatePairs = findDuplicatePairs(cachedSessions);
+        cachedDuplicatePairs = nextDuplicatePairs;
         cachedDuplicateSessionIds = new Set();
         for (const pair of cachedDuplicatePairs) {
           cachedDuplicateSessionIds.add(pair.a.id);
           cachedDuplicateSessionIds.add(pair.b.id);
         }
-        if (silent && document.getElementById("sessions-cards")) {
-          renderDuplicatesBanner(cachedDuplicatePairs);
-          updateSessionCards({ announceSearch: false });
+
+        const hasMountedList = Boolean(document.getElementById("sessions-cards"));
+        if (silent && hasMountedList && nextSnapshot === activeSessionListSnapshot) {
+          activateView("Recorded Conversations", { moveFocus: false, announce: false, token });
         } else {
-          paintSessionList({ silent });
+          activeSessionListSnapshot = nextSnapshot;
+          if (silent && hasMountedList) {
+            renderDuplicatesBanner(cachedDuplicatePairs, { token });
+            updateSessionCards({ announceSearch: false });
+          } else {
+            paintSessionList({ silent, token });
+          }
+          if (focusSelector) {
+            activateView("Recorded Conversations", { moveFocus: false, announce: false, token });
+            requestAnimationFrame(() => {
+              if (!isCurrentNavigation(token)) return;
+              const currentMain = document.getElementById("app-view");
+              const target = queryFocusTarget(currentMain, focusSelector);
+              if (!focusElementSafe(target, { preventScroll: true })) {
+                activateView("Recorded Conversations", { moveFocus: true, announce: false, token });
+              }
+            });
+          } else {
+            activateView("Recorded Conversations", { moveFocus, announce: moveFocus, token });
+          }
         }
-        activateView("Recorded Conversations", { moveFocus, announce: moveFocus, token });
 
         if (silent && changedTransitions.length > 0) {
           const failedItem = changedTransitions.find((t) => t.status === "failed");
@@ -789,9 +1040,11 @@ const spaTemplate = `<!doctype html>
           updateSessionCards({ announceSearch: true });
         });
       }
-      document.getElementById("refresh-list-btn")?.addEventListener("click", () => renderSessionList());
-      renderDuplicatesBanner(cachedDuplicatePairs);
-      updateSessionCards({ announceSearch: !options.silent });
+      document.getElementById("refresh-list-btn")?.addEventListener("click", () =>
+        renderSessionList(false, { focusSelector: "#refresh-list-btn" })
+      );
+      renderDuplicatesBanner(cachedDuplicatePairs, { token: options.token });
+      updateSessionCards({ announceSearch: !options.silent, token: options.token });
     }
 
     function updateSessionCards(options = {}) {
@@ -878,6 +1131,7 @@ const spaTemplate = `<!doctype html>
         }
       }
 
+      const savedFocus = captureFocusDescriptor(container);
       container.innerHTML = cardsHtml;
       container.querySelectorAll(".session-card").forEach((card) => {
         card.addEventListener("click", () => {
@@ -885,6 +1139,16 @@ const spaTemplate = `<!doctype html>
           if (sid) navigate("/sessions/" + sid);
         });
       });
+
+      if (savedFocus) {
+        const focusToken = options.token !== undefined ? options.token : navigationToken;
+        requestAnimationFrame(() => {
+          if (!isCurrentNavigation(focusToken)) return;
+          const currentContainer = document.getElementById("sessions-cards");
+          if (!currentContainer) return;
+          restoreFocusDescriptor(currentContainer, savedFocus, "#refresh-list-btn");
+        });
+      }
     }
 
     // 6. Session Detail View
@@ -1124,21 +1388,7 @@ const spaTemplate = `<!doctype html>
           return;
         }
 
-        let savedFocus = null;
-        if (silent && document.activeElement && main && main.contains(document.activeElement)) {
-          const el = document.activeElement;
-          if (el.classList && el.classList.contains("speaker-name-input")) {
-            savedFocus = {
-              type: "speaker-input",
-              speakerId: el.getAttribute("data-speaker-input"),
-              value: el.value,
-              selectionStart: el.selectionStart,
-              selectionEnd: el.selectionEnd,
-            };
-          } else if (el.id) {
-            savedFocus = { type: "id", id: el.id };
-          }
-        }
+        const savedFocus = silent ? captureFocusDescriptor(main) : null;
 
         activeDetailSession = s;
         activeDetailSegments = segs;
@@ -1202,14 +1452,16 @@ const spaTemplate = `<!doctype html>
             '</div>' +
             '</lustrous-box>';
         } else {
-          for (const seg of segs) {
+          for (let idx = 0; idx < segs.length; idx++) {
+            const seg = segs[idx];
+            const turnKey = turnKeyForSegment(seg, idx);
             const tone = SPEAKER_TONES[Math.abs(seg.speaker_id || 0) % SPEAKER_TONES.length];
             const turnBg = seg.is_user ? "user-bubble" : "surface-bright";
             turnsHtml +=
-              '<lustrous-pressable class="turn-card" data-start="' + seg.start + '" background="' + turnBg + '" border border-radius="l" padding="l">' +
+              '<lustrous-pressable class="turn-card" data-turn-key="' + escapeHtml(turnKey) + '" data-start="' + seg.start + '" background="' + turnBg + '" border border-radius="l" padding="l">' +
               '<lustrous-flex direction="column" gap="s">' +
               '<lustrous-flex align="center" justify="space-between" gap="m">' +
-              '<button type="button" class="turn-speaker-btn" data-speaker-id="' + (seg.speaker_id || 0) + '" title="Click to rename speaker">' +
+              '<button type="button" class="turn-speaker-btn" data-turn-key="' + escapeHtml(turnKey) + '" data-speaker-id="' + (seg.speaker_id || 0) + '" title="Click to rename speaker">' +
               '<lustrous-badge class="turn-speaker-badge" tone="' + tone + '">' + escapeHtml(seg.speaker) + (seg.is_user ? ' (Me)' : '') + '</lustrous-badge>' +
               '</button>' +
               '<span class="meta-item"><lustrous-icon name="playArrow" size="xs"></lustrous-icon>' + seg.start.toFixed(1) + 's – ' + seg.end.toFixed(1) + 's</span>' +
@@ -1239,7 +1491,7 @@ const spaTemplate = `<!doctype html>
           '<lustrous-flex align="center" gap="s">' +
           '<lustrous-button id="copy-transcript-btn" variant="outline" size="s" icon="copy">Copy</lustrous-button>' +
           '<lustrous-dialog id="delete-dialog" modal dismissible heading="Delete Conversation?" primary-action="Delete" secondary-action="Cancel">' +
-          '<lustrous-button slot="trigger" variant="tonal" size="s" icon="delete">Delete</lustrous-button>' +
+          '<lustrous-button id="delete-session-btn" slot="trigger" variant="tonal" size="s" icon="delete">Delete</lustrous-button>' +
           'This permanently deletes the recording transcript, speaker turns, and stored 16kHz WAV audio.' +
           '</lustrous-dialog>' +
           '</lustrous-flex>' +
@@ -1349,19 +1601,11 @@ const spaTemplate = `<!doctype html>
         if (savedFocus) {
           requestAnimationFrame(() => {
             if (!isCurrentNavigation(token)) return;
-            if (savedFocus.type === "speaker-input") {
-              const details = document.getElementById("speaker-roster-details");
-              if (details) details.open = true;
-              const input = main.querySelector('.speaker-name-input[data-speaker-input="' + savedFocus.speakerId + '"]');
-              if (input) {
-                input.value = savedFocus.value;
-                input.focus({ preventScroll: true });
-                if (typeof savedFocus.selectionStart === "number" && typeof savedFocus.selectionEnd === "number") {
-                  input.setSelectionRange(savedFocus.selectionStart, savedFocus.selectionEnd);
-                }
-              }
-            } else if (savedFocus.type === "id") {
-              document.getElementById(savedFocus.id)?.focus({ preventScroll: true });
+            const currentMain = document.getElementById("app-view");
+            if (!currentMain) return;
+            const restored = restoreFocusDescriptor(currentMain, savedFocus, null);
+            if (!restored) {
+              activateView(sessionTitle, { moveFocus: true, announce: false, token });
             }
           });
         }
@@ -1417,7 +1661,7 @@ const spaTemplate = `<!doctype html>
       try {
         await apiRequest("/api/sessions/" + sessionId + "/reprocess?async=true", { method: "POST" });
         showSnack("Re-diarization started in background", { variant: "positive" });
-        renderSessionDetail(sessionId);
+        await renderSessionDetail(sessionId, false, { moveFocus: true });
       } catch (e) {
         showSnack("Failed to retry diarization: " + e.message, { variant: "error" });
       }
@@ -1573,11 +1817,21 @@ const spaTemplate = `<!doctype html>
       return pairs;
     }
 
-    function renderDuplicatesBanner(pairs) {
+    function renderDuplicatesBanner(pairs, options = {}) {
       const el = document.getElementById("duplicates-banner");
       if (!el) return;
+      const savedFocus = captureFocusDescriptor(el);
+      const focusToken = options.token !== undefined ? options.token : navigationToken;
+
       if (!pairs.length) {
         el.innerHTML = "";
+        if (savedFocus) {
+          requestAnimationFrame(() => {
+            if (!isCurrentNavigation(focusToken)) return;
+            const currentEl = document.getElementById("duplicates-banner");
+            restoreFocusDescriptor(currentEl, savedFocus, 'lustrous-text[heading="2"]');
+          });
+        }
         return;
       }
 
@@ -1585,6 +1839,7 @@ const spaTemplate = `<!doctype html>
       pairs.forEach((p, idx) => {
         const diffSec = Math.round(Math.abs((p.a.duration_seconds || 0) - (p.b.duration_seconds || 0)));
         const diffLabel = diffSec > 0 ? " · " + formatDurationShort(diffSec) + " length difference" : "";
+        const pairKey = duplicatePairKey(p.a.id, p.b.id);
         rowsHtml +=
           '<div class="dup-pair-row">' +
           '<lustrous-flex direction="column" gap="xs">' +
@@ -1598,7 +1853,7 @@ const spaTemplate = `<!doctype html>
           escapeHtml(p.a.title || p.a.id) + '  ↔  ' + escapeHtml(p.b.title || p.b.id) +
           '</lustrous-text>' +
           '</lustrous-flex>' +
-          '<lustrous-button class="compare-dup-btn" data-pair-idx="' + idx + '" variant="outline" size="s">Compare &amp; Resolve</lustrous-button>' +
+          '<lustrous-button class="compare-dup-btn" data-pair-idx="' + idx + '" data-pair-key="' + escapeHtml(pairKey) + '" variant="outline" size="s">Compare &amp; Resolve</lustrous-button>' +
           '</div>';
       });
 
@@ -1622,6 +1877,15 @@ const spaTemplate = `<!doctype html>
           if (pair) openDuplicateCompareModal(pair.a.id, pair.b.id, pair.reason);
         });
       });
+
+      if (savedFocus) {
+        requestAnimationFrame(() => {
+          if (!isCurrentNavigation(focusToken)) return;
+          const currentEl = document.getElementById("duplicates-banner");
+          if (!currentEl) return;
+          restoreFocusDescriptor(currentEl, savedFocus, 'lustrous-text[heading="2"]');
+        });
+      }
     }
 
     async function loadModalAudioPlayer(playerId, statusId, sessionId, label) {
@@ -1793,7 +2057,7 @@ const spaTemplate = `<!doctype html>
         });
         dialog.close();
         showSnack(successMsg);
-        await renderSessionList();
+        await renderSessionList(false, { focusSelector: ".compare-dup-btn", moveFocus: true });
       } catch (e) {
         showSnack("Failed to resolve duplicate: " + e.message, { variant: "error" });
       }

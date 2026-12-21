@@ -843,3 +843,268 @@ func TestAuthenticatorMiddleware_NoInternalErrorLeak(t *testing.T) {
 		t.Errorf("401 response leaked internal error or token details: %s", body)
 	}
 }
+
+func TestInitStoreAndAuth_OfflineIsolationAndPlaceholderRejection(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("auth_enabled_rejects_placeholder_project_id", func(t *testing.T) {
+		firestoreCalled := false
+		authCalled := false
+		_, _, err := initStoreAndAuth(
+			ctx,
+			placeholderGCPProjectID,
+			"omi-pixel",
+			false,
+			func(context.Context, string, string) (Store, error) {
+				firestoreCalled = true
+				return NewMemoryStore(), nil
+			},
+			func(context.Context, string, Store, bool) (*Authenticator, error) {
+				authCalled = true
+				return &Authenticator{}, nil
+			},
+		)
+		if err == nil {
+			t.Fatal("initStoreAndAuth with placeholder projectID and authDisabled=false succeeded, want error")
+		}
+		if !strings.Contains(err.Error(), placeholderGCPProjectID) {
+			t.Errorf("error = %q, want mention of %q", err.Error(), placeholderGCPProjectID)
+		}
+		if firestoreCalled || authCalled {
+			t.Errorf("unexpected initializer calls: firestoreCalled=%v authCalled=%v", firestoreCalled, authCalled)
+		}
+	})
+
+	t.Run("auth_disabled_ignores_live_project_by_default", func(t *testing.T) {
+		firestoreCalled := false
+		store, auth, err := initStoreAndAuth(
+			ctx,
+			"prod-project",
+			"omi-pixel",
+			true,
+			func(context.Context, string, string) (Store, error) {
+				firestoreCalled = true
+				return &closeTrackingStore{MemoryStore: NewMemoryStore()}, nil
+			},
+			NewAuthenticator,
+		)
+		if err != nil {
+			t.Fatalf("initStoreAndAuth(authDisabled=true, prod-project) error = %v", err)
+		}
+		defer func() { _ = store.Close() }()
+		if firestoreCalled {
+			t.Error("newFirestore was called in default AUTH_DISABLED=true mode; want strict offline isolation")
+		}
+		if _, ok := store.(*MemoryStore); !ok {
+			t.Errorf("store type = %T, want *MemoryStore", store)
+		}
+		if auth == nil || !auth.disabled {
+			t.Errorf("auth = %+v, want non-nil with disabled=true", auth)
+		}
+	})
+
+	t.Run("auth_disabled_with_opt_in_binds_firestore_for_real_project", func(t *testing.T) {
+		trackedStore := &closeTrackingStore{MemoryStore: NewMemoryStore()}
+		firestoreCalled := false
+		store, auth, err := initStoreAndAuthWithOptions(
+			ctx,
+			"prod-project",
+			"omi-pixel",
+			true,
+			true,
+			func(context.Context, string, string) (Store, error) {
+				firestoreCalled = true
+				return trackedStore, nil
+			},
+			NewAuthenticator,
+		)
+		if err != nil {
+			t.Fatalf("initStoreAndAuthWithOptions(allowCloudWithoutAuth=true) error = %v", err)
+		}
+		defer func() { _ = store.Close() }()
+		if !firestoreCalled {
+			t.Error("expected newFirestore to be called when allowCloudWithoutAuth=true")
+		}
+		if store != trackedStore {
+			t.Errorf("store = %T, want trackedStore", store)
+		}
+		if auth == nil || !auth.disabled {
+			t.Errorf("auth = %+v, want non-nil with disabled=true", auth)
+		}
+	})
+
+	t.Run("auth_disabled_with_opt_in_rejects_placeholder_project", func(t *testing.T) {
+		firestoreCalled := false
+		_, _, err := initStoreAndAuthWithOptions(
+			ctx,
+			placeholderGCPProjectID,
+			"omi-pixel",
+			true,
+			true,
+			func(context.Context, string, string) (Store, error) {
+				firestoreCalled = true
+				return NewMemoryStore(), nil
+			},
+			NewAuthenticator,
+		)
+		if err == nil {
+			t.Fatal("initStoreAndAuthWithOptions with placeholder project and allowCloudWithoutAuth=true succeeded, want error")
+		}
+		if firestoreCalled {
+			t.Error("newFirestore should not be called for placeholder project ID")
+		}
+	})
+}
+
+func TestInitAudioStore_OfflineIsolation(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("auth_disabled_uses_noop_by_default", func(t *testing.T) {
+		gcsCalled := false
+		store := initAudioStore(ctx, "prod-bucket", true, false, func(context.Context, string) (AudioStore, error) {
+			gcsCalled = true
+			return &NoopAudioStore{}, nil
+		})
+		if gcsCalled {
+			t.Error("newGCS was called in default AUTH_DISABLED=true mode; want NoopAudioStore")
+		}
+		if _, ok := store.(*NoopAudioStore); !ok {
+			t.Errorf("audioStore = %T, want *NoopAudioStore", store)
+		}
+	})
+
+	t.Run("auth_disabled_with_opt_in_binds_gcs_for_real_bucket", func(t *testing.T) {
+		gcsCalled := false
+		wantStore := &GCSStore{bucket: "prod-bucket"}
+		store := initAudioStore(ctx, "prod-bucket", true, true, func(context.Context, string) (AudioStore, error) {
+			gcsCalled = true
+			return wantStore, nil
+		})
+		if !gcsCalled {
+			t.Error("expected newGCS to be called when allowCloudWithoutAuth=true")
+		}
+		if store != wantStore {
+			t.Errorf("audioStore = %T, want wantStore", store)
+		}
+	})
+
+	t.Run("placeholder_bucket_is_ignored_even_with_opt_in", func(t *testing.T) {
+		gcsCalled := false
+		store := initAudioStore(ctx, placeholderGCPProjectID+"-omi-pixel-audio", true, true, func(context.Context, string) (AudioStore, error) {
+			gcsCalled = true
+			return &GCSStore{}, nil
+		})
+		if gcsCalled {
+			t.Error("newGCS should not be called for placeholder bucket")
+		}
+		if _, ok := store.(*NoopAudioStore); !ok {
+			t.Errorf("audioStore = %T, want *NoopAudioStore", store)
+		}
+	})
+
+	t.Run("auth_enabled_binds_gcs_for_real_bucket", func(t *testing.T) {
+		gcsCalled := false
+		wantStore := &GCSStore{bucket: "prod-bucket"}
+		store := initAudioStore(ctx, "prod-bucket", false, false, func(context.Context, string) (AudioStore, error) {
+			gcsCalled = true
+			return wantStore, nil
+		})
+		if !gcsCalled {
+			t.Error("expected newGCS to be called when authDisabled=false")
+		}
+		if store != wantStore {
+			t.Errorf("audioStore = %T, want wantStore", store)
+		}
+	})
+}
+
+func TestBuildWebConfig_OfflineAndPlaceholderGuard(t *testing.T) {
+	emptyEnv := func(string) string { return "" }
+
+	t.Run("offline_mode_does_not_leak_project_or_domains", func(t *testing.T) {
+		cfg := buildWebConfig("prod-project", true, emptyEnv)
+		if !cfg.AuthDisabled {
+			t.Error("AuthDisabled = false, want true")
+		}
+		if cfg.ProjectID != "" || cfg.AuthDomain != "" || cfg.StorageBucket != "" {
+			t.Errorf("offline webConfig leaked project/domains: %+v", cfg)
+		}
+
+		srv := NewServer(NewMemoryStore(), &NoopAudioStore{}, nil, nil, &Authenticator{store: NewMemoryStore(), disabled: true}, nil, cfg)
+		req := httptest.NewRequest(http.MethodGet, "/api/client-config", nil)
+		rec := httptest.NewRecorder()
+		srv.Routes().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/client-config status = %d, want %d", rec.Code, http.StatusOK)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatalf("unmarshal client-config: %v", err)
+		}
+		if payload["project_id"] != "" || payload["auth_domain"] != "" || payload["storage_bucket"] != "" {
+			t.Errorf("client-config leaked offline values: %+v", payload)
+		}
+		if payload["auth_disabled"] != true {
+			t.Errorf("client-config auth_disabled = %v, want true", payload["auth_disabled"])
+		}
+	})
+
+	t.Run("offline_mode_does_not_leak_firebase_env_vars", func(t *testing.T) {
+		populatedEnv := func(key string) string {
+			values := map[string]string{
+				"FIREBASE_API_KEY":             "prod-api-key",
+				"FIREBASE_APP_ID":              "1:999:web:prod",
+				"FIREBASE_MESSAGING_SENDER_ID": "999888777",
+				"FIREBASE_AUTH_DOMAIN":         "prod.firebaseapp.com",
+				"FIREBASE_STORAGE_BUCKET":      "prod.firebasestorage.app",
+			}
+			return values[key]
+		}
+
+		cfg := buildWebConfig("prod-project", true, populatedEnv)
+		want := web.WebConfig{AuthDisabled: true}
+		if cfg != want {
+			t.Errorf("buildWebConfig(authDisabled=true) = %+v, want %+v", cfg, want)
+		}
+
+		srv := NewServer(NewMemoryStore(), &NoopAudioStore{}, nil, nil, &Authenticator{store: NewMemoryStore(), disabled: true}, nil, cfg)
+		req := httptest.NewRequest(http.MethodGet, "/api/client-config", nil)
+		rec := httptest.NewRecorder()
+		srv.Routes().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/client-config status = %d, want %d", rec.Code, http.StatusOK)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatalf("unmarshal client-config: %v", err)
+		}
+		for _, field := range []string{"project_id", "api_key", "app_id", "messaging_sender_id", "auth_domain", "storage_bucket"} {
+			if payload[field] != "" {
+				t.Errorf("client-config %s = %v, want empty string in offline mode", field, payload[field])
+			}
+		}
+		if payload["auth_disabled"] != true {
+			t.Errorf("client-config auth_disabled = %v, want true", payload["auth_disabled"])
+		}
+	})
+
+	t.Run("placeholder_project_not_leaked_when_auth_enabled", func(t *testing.T) {
+		cfg := buildWebConfig(placeholderGCPProjectID, false, emptyEnv)
+		if cfg.ProjectID != "" || cfg.AuthDomain != "" || cfg.StorageBucket != "" {
+			t.Errorf("placeholder project leaked into webConfig: %+v", cfg)
+		}
+	})
+
+	t.Run("valid_project_populates_derived_domains_when_auth_enabled", func(t *testing.T) {
+		cfg := buildWebConfig("my-real-proj", false, emptyEnv)
+		if cfg.ProjectID != "my-real-proj" {
+			t.Errorf("ProjectID = %q, want %q", cfg.ProjectID, "my-real-proj")
+		}
+		if cfg.AuthDomain != "my-real-proj.firebaseapp.com" {
+			t.Errorf("AuthDomain = %q, want %q", cfg.AuthDomain, "my-real-proj.firebaseapp.com")
+		}
+		if cfg.StorageBucket != "my-real-proj.firebasestorage.app" {
+			t.Errorf("StorageBucket = %q, want %q", cfg.StorageBucket, "my-real-proj.firebasestorage.app")
+		}
+	})
+}
