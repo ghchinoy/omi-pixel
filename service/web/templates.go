@@ -186,6 +186,9 @@ const spaTemplate = `<!doctype html>
       line-height: 1.4;
       white-space: pre-wrap;
     }
+    #dup-dialog-error:empty {
+      display: none;
+    }
     .dup-actions {
       display: flex;
       flex-wrap: wrap;
@@ -2028,6 +2031,7 @@ const spaTemplate = `<!doctype html>
         renderCol(a, durB, "Recording A", "dup-audio-a", "dup-audio-status-a") +
         renderCol(b, durA, "Recording B", "dup-audio-b", "dup-audio-status-b") +
         '</div>' +
+        '<div id="dup-dialog-error"></div>' +
         '<div class="dup-actions">' +
         '<lustrous-button id="dup-keep-both-btn" variant="outline" size="s">Keep Both</lustrous-button>' +
         '<lustrous-button id="dup-keep-a-btn" variant="primary" size="s">Keep A (Delete B)</lustrous-button>' +
@@ -2037,6 +2041,9 @@ const spaTemplate = `<!doctype html>
 
       if (a.has_audio) loadModalAudioPlayer("dup-audio-a", "dup-audio-status-a", a.id, "Recording A");
       if (b.has_audio) loadModalAudioPlayer("dup-audio-b", "dup-audio-status-b", b.id, "Recording B");
+      if (!a.has_audio && !b.has_audio) {
+        announceStatus("Comparison details ready.", { dedupeKey: "modal-compare-ready" });
+      }
 
       document.getElementById("dup-close-btn")?.addEventListener("click", () => dialog.close());
       document.getElementById("dup-keep-a-btn")?.addEventListener("click", () =>
@@ -2051,6 +2058,8 @@ const spaTemplate = `<!doctype html>
     }
 
     async function resolveDuplicatePair(dialog, keepIds, deleteIds, successMsg) {
+      const errorEl = document.getElementById("dup-dialog-error");
+      if (errorEl) errorEl.innerHTML = "";
       try {
         await apiRequest("/api/sessions/resolve-duplicate", {
           method: "POST",
@@ -2061,7 +2070,14 @@ const spaTemplate = `<!doctype html>
         showSnack(successMsg);
         await renderSessionList(false, { focusSelector: ".compare-dup-btn", moveFocus: true });
       } catch (e) {
-        showSnack("Failed to resolve duplicate: " + e.message, { variant: "error" });
+        const bannerHtml = renderStatusBanner({
+          variant: "error",
+          icon: "warning",
+          message: "Failed to resolve duplicate: " + e.message,
+        });
+        if (errorEl) {
+          errorEl.innerHTML = bannerHtml;
+        }
       }
     }
 
