@@ -9,11 +9,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/coder/websocket"
 )
@@ -25,7 +27,14 @@ const (
 	orphanUploadTimeout         = 60 * time.Second
 	orphanFirestoreSaveTimeout  = 15 * time.Second
 	defaultMaxSessionGenEntries = 4096
+	defaultLiveAudioMimeType    = "audio/pcm;rate=16000"
 )
+
+var allowedLiveAudioMimeTypes = map[string]string{
+	"audio/pcm":             "audio/pcm",
+	"audio/pcm;rate=16000":  "audio/pcm;rate=16000",
+	"audio/pcm; rate=16000": "audio/pcm;rate=16000",
+}
 
 // LiveProxy handles bridging mobile clients with the Vertex AI Gemini Transcribe Live WebSocket.
 type LiveProxy struct {
@@ -33,6 +42,7 @@ type LiveProxy struct {
 	projectID         string
 	location          string
 	liveModel         string
+	upstreamURL       string // Optional override for testing with a local mock upstream server.
 	store             Store
 	audioStore        AudioStore
 	orphanGracePeriod time.Duration
@@ -247,6 +257,52 @@ type ClientAudioFrame struct {
 	MimeType string `json:"mimeType,omitempty"`
 }
 
+// validateClientAudioFrame strictly validates an incoming client WebSocket frame
+// and enforces the audio-only base64 PCM contract with an explicit MIME allowlist.
+func validateClientAudioFrame(msgType websocket.MessageType, data []byte) (string, []byte, string, error) {
+	if msgType != websocket.MessageText {
+		return "", nil, "", fmt.Errorf("unsupported frame type: expected JSON text audio frame")
+	}
+	if len(data) == 0 || !utf8.Valid(data) {
+		return "", nil, "", fmt.Errorf("invalid audio frame encoding")
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+
+	var frame ClientAudioFrame
+	if err := dec.Decode(&frame); err != nil {
+		return "", nil, "", fmt.Errorf("invalid audio frame JSON: %w", err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return "", nil, "", fmt.Errorf("unexpected trailing data in audio frame")
+	}
+
+	if frame.Audio == "" {
+		return "", nil, "", fmt.Errorf("missing required audio field")
+	}
+	if strings.ContainsAny(frame.Audio, "\r\n") {
+		return "", nil, "", fmt.Errorf("invalid base64 audio payload")
+	}
+	decoded, err := base64.StdEncoding.DecodeString(frame.Audio)
+	if err != nil || len(decoded) == 0 {
+		return "", nil, "", fmt.Errorf("invalid base64 audio payload")
+	}
+
+	normalizedMime := strings.ToLower(strings.TrimSpace(frame.MimeType))
+	mimeType := defaultLiveAudioMimeType
+	if normalizedMime != "" {
+		canonical, ok := allowedLiveAudioMimeTypes[normalizedMime]
+		if !ok {
+			return "", nil, "", fmt.Errorf("unsupported audio mimeType %q", frame.MimeType)
+		}
+		mimeType = canonical
+	}
+
+	return frame.Audio, decoded, mimeType, nil
+}
+
 // ClientTranscriptEvent is the clean event returned to the mobile app.
 type ClientTranscriptEvent struct {
 	Type      string  `json:"type"` // "transcript", "ready", "error", "activity"
@@ -359,7 +415,10 @@ func (lp *LiveProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 3. Connect upstream to Vertex AI Live API WebSocket
-	vertexURL := VertexLiveWSURLForLocation(lp.location)
+	vertexURL := lp.upstreamURL
+	if vertexURL == "" {
+		vertexURL = VertexLiveWSURLForLocation(lp.location)
+	}
 	modelPath := VertexModelPath(lp.projectID, lp.location, lp.liveModel)
 
 	dialOpts := &websocket.DialOptions{
@@ -516,43 +575,40 @@ func (lp *LiveProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 	// 7. Downstream relay: Client -> Vertex (with bounded PCM fallback buffer)
 	var fallbackPCM bytes.Buffer
 	for {
-		_, clientData, err := clientConn.Read(ctx)
+		msgType, clientData, err := clientConn.Read(ctx)
 		if err != nil {
 			break
 		}
 
-		// Try parsing simplified client frame first: {"audio": "<b64>"}
-		var frame ClientAudioFrame
-		if err := json.Unmarshal(clientData, &frame); err == nil && frame.Audio != "" {
-			if clientSessionID != "" && fallbackPCM.Len() < wavHeaderSize+maxLiveFallbackPCMBytes {
-				if decoded, decErr := base64.StdEncoding.DecodeString(frame.Audio); decErr == nil && len(decoded) > 0 {
-					appendFallbackPCM(&fallbackPCM, decoded)
-				}
+		audioB64, decodedPCM, mimeType, valErr := validateClientAudioFrame(msgType, clientData)
+		if valErr != nil {
+			log.Printf("[LiveProxy] Rejecting invalid client frame (session=%q): %v", clientSessionID, valErr)
+			if writeErr := writeClientJSON(ctx, clientConn, ClientTranscriptEvent{
+				Type:  "error",
+				Error: fmt.Sprintf("Invalid audio frame: %v", valErr),
+			}); writeErr != nil {
+				break
 			}
+			continue
+		}
 
-			mimeType := frame.MimeType
-			if mimeType == "" {
-				mimeType = "audio/pcm;rate=16000"
-			}
-			realtimeInput := map[string]any{
-				"realtimeInput": map[string]any{
-					"mediaChunks": []map[string]any{
-						{
-							"mimeType": mimeType,
-							"data":     frame.Audio,
-						},
+		if clientSessionID != "" && fallbackPCM.Len() < wavHeaderSize+maxLiveFallbackPCMBytes {
+			appendFallbackPCM(&fallbackPCM, decodedPCM)
+		}
+
+		realtimeInput := map[string]any{
+			"realtimeInput": map[string]any{
+				"mediaChunks": []map[string]any{
+					{
+						"mimeType": mimeType,
+						"data":     audioB64,
 					},
 				},
-			}
-			rtBytes, _ := json.Marshal(realtimeInput)
-			if err := vertexConn.Write(ctx, websocket.MessageText, rtBytes); err != nil {
-				break
-			}
-		} else {
-			// Direct passthrough if already formatted
-			if err := vertexConn.Write(ctx, websocket.MessageText, clientData); err != nil {
-				break
-			}
+			},
+		}
+		rtBytes, _ := json.Marshal(realtimeInput)
+		if err := vertexConn.Write(ctx, websocket.MessageText, rtBytes); err != nil {
+			break
 		}
 	}
 

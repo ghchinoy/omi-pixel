@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -580,4 +581,117 @@ func BenchmarkUploadAndPersist(b *testing.B) {
 	}
 	b.StopTimer()
 	b.ReportMetric(float64(store.SaveSessionCount())/float64(b.N), "save_sessions/op")
+}
+
+func TestDiarizeAudio_SmartInlineInteractionsStreaming(t *testing.T) {
+	t.Run("streams_valid_json_for_verbatim_and_smart", func(t *testing.T) {
+		wav := buildPCM16WAV(bytes.Repeat([]byte{0x12, 0x34}, 1600), 16000, 1)
+		wantB64 := base64.StdEncoding.EncodeToString(wav)
+
+		var mu sync.Mutex
+		var modesSeen []string
+		var dataSeen []string
+
+		gemini := NewGeminiClient(newTestVertexAuth(), "test-proj", "global", "gemini-transcribe-1", "", "")
+		gemini.httpClient = &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if !strings.Contains(req.URL.String(), "/interactions") {
+					_, _ = io.Copy(io.Discard, req.Body)
+					return newJSONHTTPResponse(http.StatusOK, mockGenerateTextJSON("Smart Test Title")), nil
+				}
+				var decoded interactionsCreateRequest
+				if err := json.NewDecoder(req.Body).Decode(&decoded); err != nil {
+					return nil, fmt.Errorf("failed to decode streamed interactions body: %w", err)
+				}
+				if len(decoded.Input) != 1 {
+					return nil, fmt.Errorf("expected 1 input item, got %d", len(decoded.Input))
+				}
+				if decoded.Input[0].URI != "" {
+					return nil, fmt.Errorf("expected empty URI on inline fallback, got %q", decoded.Input[0].URI)
+				}
+				modeType := ""
+				if decoded.GenerationConfig != nil && decoded.GenerationConfig.TranscriptionConfig != nil && decoded.GenerationConfig.TranscriptionConfig.Mode != nil {
+					modeType = decoded.GenerationConfig.TranscriptionConfig.Mode.Type
+				}
+
+				mu.Lock()
+				modesSeen = append(modesSeen, modeType)
+				dataSeen = append(dataSeen, decoded.Input[0].Data)
+				mu.Unlock()
+
+				if modeType == "smart" {
+					return newJSONHTTPResponse(http.StatusOK, `{"status":"completed","steps":[{"type":"model_output","content":[{"type":"text","text":"Cleaned smart transcript."}]}]}`), nil
+				}
+				return newJSONHTTPResponse(http.StatusOK, mockInteractionsDiarizeJSON()), nil
+			}),
+		}
+
+		res, err := gemini.DiarizeAudio(t.Context(), wav, "", "en", false, "", "smart")
+		if err != nil {
+			t.Fatalf("DiarizeAudio failed: %v", err)
+		}
+		if len(res.Segments) != 1 {
+			t.Errorf("len(res.Segments) = %d, want 1", len(res.Segments))
+		}
+		if res.SmartTranscript != "Cleaned smart transcript." {
+			t.Errorf("SmartTranscript = %q, want %q", res.SmartTranscript, "Cleaned smart transcript.")
+		}
+		if len(modesSeen) != 2 {
+			t.Fatalf("expected 2 interactions requests (verbatim + smart), got %d (%v)", len(modesSeen), modesSeen)
+		}
+		var sawVerbatim, sawSmart bool
+		for _, m := range modesSeen {
+			if m == "verbatim" {
+				sawVerbatim = true
+			}
+			if m == "smart" {
+				sawSmart = true
+			}
+		}
+		if !sawVerbatim || !sawSmart {
+			t.Errorf("modesSeen = %v, want both verbatim and smart", modesSeen)
+		}
+		for i, d := range dataSeen {
+			if d != wantB64 {
+				t.Errorf("request %d base64 data len = %d, want %d", i, len(d), len(wantB64))
+			}
+		}
+	})
+
+	t.Run("early_return_without_reading_body_unblocks_pipe", func(t *testing.T) {
+		// 256 KB WAV ensures io.Pipe writer would block indefinitely if pr.Close() is missing.
+		wav := buildPCM16WAV(make([]byte, 256<<10), 16000, 1)
+		gemini := NewGeminiClient(newTestVertexAuth(), "test-proj", "global", "gemini-transcribe-1", "", "")
+		gemini.httpClient = &http.Client{
+			Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				// Deliberately ignore req.Body and return immediately.
+				return newJSONHTTPResponse(http.StatusInternalServerError, `{"error":"upstream rejected"}`), nil
+			}),
+		}
+
+		_, err := gemini.DiarizeAudio(t.Context(), wav, "", "en", false, "", "verbatim")
+		if err == nil {
+			t.Fatalf("expected error on HTTP 500 response, got nil")
+		}
+	})
+}
+
+func BenchmarkDiarizeAudio_SmartInline10MB(b *testing.B) {
+	wav := buildPCM16WAV(make([]byte, 10<<20), 16000, 1)
+	gemini := NewGeminiClient(newTestVertexAuth(), "test-proj", "global", "gemini-transcribe-1", "", "")
+	gemini.httpClient = &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			_, _ = io.Copy(io.Discard, req.Body)
+			return newJSONHTTPResponse(http.StatusOK, mockInteractionsDiarizeJSON()), nil
+		}),
+	}
+
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := gemini.DiarizeAudio(ctx, wav, "", "en", false, "", "smart"); err != nil {
+			b.Fatalf("DiarizeAudio failed: %v", err)
+		}
+	}
 }
