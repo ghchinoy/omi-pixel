@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -2536,6 +2538,331 @@ func TestLiveProxyWaitAndRecoverAbortsWhenSupersededByReconnect(t *testing.T) {
 	if lp.isSessionActiveOrSuperseded(sessionID, gen2) {
 		t.Errorf("expected gen2 (%d) to be eligible for orphan recovery once unregistered", gen2)
 	}
+}
+
+func buildMultipartWAVPayload(tb testing.TB, wav []byte, extraFields map[string]string) ([]byte, string) {
+	tb.Helper()
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	for k, v := range extraFields {
+		if err := mw.WriteField(k, v); err != nil {
+			tb.Fatalf("WriteField(%q) failed: %v", k, err)
+		}
+	}
+	fw, err := mw.CreateFormFile("audio", "recording.wav")
+	if err != nil {
+		tb.Fatalf("CreateFormFile(audio) failed: %v", err)
+	}
+	if _, err := fw.Write(wav); err != nil {
+		tb.Fatalf("Write(wav) failed: %v", err)
+	}
+	if err := mw.Close(); err != nil {
+		tb.Fatalf("multipart.Writer.Close() failed: %v", err)
+	}
+	return buf.Bytes(), mw.FormDataContentType()
+}
+
+func TestHandleUploadAudio_MultipartStreaming(t *testing.T) {
+	wav := buildPCM16WAV(make([]byte, 3200), 16000, 1)
+	sum := sha256.Sum256(wav)
+	wantHash := hex.EncodeToString(sum[:])
+
+	newTestServer := func(t *testing.T) (*MemoryStore, http.Handler) {
+		t.Helper()
+		ctx := t.Context()
+		store := NewMemoryStore()
+		auth, err := NewAuthenticator(ctx, "test-proj", store, true)
+		if err != nil {
+			t.Fatalf("NewAuthenticator failed: %v", err)
+		}
+		spaTmpl, err := web.ParseTemplates()
+		if err != nil {
+			t.Fatalf("ParseTemplates failed: %v", err)
+		}
+		gemini := NewGeminiClient(newTestVertexAuth(), "test-proj", "global", "gemini-transcribe-1", "", "")
+		gemini.httpClient = &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				_, _ = io.Copy(io.Discard, req.Body)
+				return newJSONHTTPResponse(http.StatusOK, mockInteractionsDiarizeJSON()), nil
+			}),
+		}
+		server := NewServer(store, &stubAudioStore{}, gemini, nil, auth, spaTmpl, web.DefaultWebConfig)
+		return store, server.Routes()
+	}
+
+	t.Run("valid_multipart_with_extra_parts", func(t *testing.T) {
+		store, handler := newTestServer(t)
+		body, contentType := buildMultipartWAVPayload(t, wav, map[string]string{
+			"meta":   "ignored-value",
+			"source": "pixel",
+		})
+		req := httptest.NewRequest(http.MethodPost, "/api/sessions/sess-mp-valid/audio?summary=false", bytes.NewReader(body))
+		req.Header.Set("Content-Type", contentType)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want %d (body: %s)", rec.Code, http.StatusOK, rec.Body.String())
+		}
+		sess, err := store.GetSession(t.Context(), "sess-mp-valid")
+		if err != nil {
+			t.Fatalf("GetSession failed: %v", err)
+		}
+		if sess.AudioSHA256 != wantHash {
+			t.Errorf("AudioSHA256 = %q, want %q", sess.AudioSHA256, wantHash)
+		}
+		if sess.AudioBytes != int64(len(wav)) {
+			t.Errorf("AudioBytes = %d, want %d", sess.AudioBytes, len(wav))
+		}
+	})
+
+	t.Run("missing_audio_part_returns_400", func(t *testing.T) {
+		_, handler := newTestServer(t)
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		_ = mw.WriteField("other", "value")
+		_ = mw.Close()
+
+		req := httptest.NewRequest(http.MethodPost, "/api/sessions/sess-mp-missing/audio", bytes.NewReader(buf.Bytes()))
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("status = %d, want %d (body: %s)", rec.Code, http.StatusBadRequest, rec.Body.String())
+		}
+	})
+
+	t.Run("malformed_multipart_header_returns_400", func(t *testing.T) {
+		_, handler := newTestServer(t)
+		req := httptest.NewRequest(http.MethodPost, "/api/sessions/sess-mp-badhdr/audio", strings.NewReader("not-multipart"))
+		req.Header.Set("Content-Type", "multipart/form-data")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("status = %d, want %d (body: %s)", rec.Code, http.StatusBadRequest, rec.Body.String())
+		}
+	})
+
+	t.Run("oversized_multipart_returns_400", func(t *testing.T) {
+		_, handler := newTestServer(t)
+		pr, pw := io.Pipe()
+		mw := multipart.NewWriter(pw)
+		contentType := mw.FormDataContentType()
+
+		go func() {
+			defer func() { _ = pw.Close() }()
+			fw, err := mw.CreateFormFile("audio", "huge.wav")
+			if err != nil {
+				return
+			}
+			chunk := make([]byte, 1<<20)
+			written := 0
+			target := maxAudioBodyBytes + (1 << 20)
+			for written < target {
+				n, err := fw.Write(chunk)
+				if err != nil {
+					return
+				}
+				written += n
+			}
+			_ = mw.Close()
+		}()
+
+		req := httptest.NewRequest(http.MethodPost, "/api/sessions/sess-mp-huge/audio", pr)
+		req.Header.Set("Content-Type", contentType)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		_ = pr.Close()
+
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("status = %d, want %d (body: %s)", rec.Code, http.StatusBadRequest, rec.Body.String())
+		}
+	})
+}
+
+func TestHandleUploadAudio_GCSReleaseAndInlineFallback(t *testing.T) {
+	wav := buildPCM16WAV(make([]byte, 3200), 16000, 1)
+	wantB64 := base64.StdEncoding.EncodeToString(wav)
+
+	tests := []struct {
+		name       string
+		audioStore AudioStore
+		async      bool
+		wantURI    string
+		wantInline bool
+	}{
+		{
+			name:       "gcs_sync_uses_uri_and_preserves_audio_bytes",
+			audioStore: &stubAudioStore{},
+			async:      false,
+			wantURI:    "gs://test-bucket/sessions/sess-gcs-sync/audio.wav",
+			wantInline: false,
+		},
+		{
+			name:       "gcs_async_uses_uri_and_preserves_audio_bytes",
+			audioStore: &stubAudioStore{},
+			async:      true,
+			wantURI:    "gs://test-bucket/sessions/sess-gcs-async/audio.wav",
+			wantInline: false,
+		},
+		{
+			name:       "noop_memory_uri_falls_back_to_inline",
+			audioStore: &NoopAudioStore{},
+			async:      false,
+			wantURI:    "",
+			wantInline: true,
+		},
+		{
+			name:       "gcs_error_falls_back_to_inline",
+			audioStore: &stubAudioStore{err: errors.New("gcs unavailable")},
+			async:      false,
+			wantURI:    "",
+			wantInline: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			store := NewMemoryStore()
+			auth, err := NewAuthenticator(ctx, "test-proj", store, true)
+			if err != nil {
+				t.Fatalf("NewAuthenticator failed: %v", err)
+			}
+			spaTmpl, err := web.ParseTemplates()
+			if err != nil {
+				t.Fatalf("ParseTemplates failed: %v", err)
+			}
+
+			var gotInput interactionsAudioInput
+			var interactionsCalls atomic.Int32
+			gemini := NewGeminiClient(newTestVertexAuth(), "test-proj", "global", "gemini-transcribe-1", "", "")
+			gemini.httpClient = &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					if !strings.Contains(req.URL.String(), "/interactions") {
+						_, _ = io.Copy(io.Discard, req.Body)
+						return newJSONHTTPResponse(http.StatusOK, mockGenerateTextJSON("Test Title")), nil
+					}
+					interactionsCalls.Add(1)
+					var decoded interactionsCreateRequest
+					if err := json.NewDecoder(req.Body).Decode(&decoded); err != nil {
+						return nil, fmt.Errorf("decode interactions request: %w", err)
+					}
+					if len(decoded.Input) > 0 {
+						gotInput = decoded.Input[0]
+					}
+					return newJSONHTTPResponse(http.StatusOK, mockInteractionsDiarizeJSON()), nil
+				}),
+			}
+
+			server := NewServer(store, tc.audioStore, gemini, nil, auth, spaTmpl, web.DefaultWebConfig)
+			handler := server.Routes()
+
+			sessID := "sess-gcs-sync"
+			if tc.async {
+				sessID = "sess-gcs-async"
+			} else if tc.wantInline {
+				sessID = "sess-inline-fallback"
+			}
+			path := "/api/sessions/" + sessID + "/audio?summary=false"
+			if tc.async {
+				path += "&async=true"
+			}
+
+			body, contentType := buildMultipartWAVPayload(t, wav, nil)
+			req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
+			req.Header.Set("Content-Type", contentType)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			wantStatus := http.StatusOK
+			if tc.async {
+				wantStatus = http.StatusAccepted
+			}
+			if rec.Code != wantStatus {
+				t.Fatalf("status = %d, want %d (body: %s)", rec.Code, wantStatus, rec.Body.String())
+			}
+			if tc.async {
+				server.WaitForBackgroundJobs()
+			}
+
+			if interactionsCalls.Load() != 1 {
+				t.Fatalf("interactions calls = %d, want 1", interactionsCalls.Load())
+			}
+			if gotInput.URI != tc.wantURI {
+				t.Errorf("interactions input URI = %q, want %q", gotInput.URI, tc.wantURI)
+			}
+			if tc.wantInline {
+				if gotInput.Data != wantB64 {
+					t.Errorf("interactions input Data len = %d, want base64 len %d", len(gotInput.Data), len(wantB64))
+				}
+			} else if gotInput.Data != "" {
+				t.Errorf("interactions input Data = %d bytes, want empty when GCS URI is set", len(gotInput.Data))
+			}
+
+			sess, err := store.GetSession(ctx, sessID)
+			if err != nil {
+				t.Fatalf("GetSession(%q) failed: %v", sessID, err)
+			}
+			if sess.AudioBytes != int64(len(wav)) {
+				t.Errorf("session.AudioBytes = %d, want %d", sess.AudioBytes, len(wav))
+			}
+		})
+	}
+}
+
+func BenchmarkHandleUploadAudio_Multipart10MB(b *testing.B) {
+	ctx := context.Background()
+	wav := buildPCM16WAV(make([]byte, 10<<20), 16000, 1)
+	mpBody, contentType := buildMultipartWAVPayload(b, wav, map[string]string{"source": "pixel"})
+
+	runBench := func(b *testing.B, async bool) {
+		store := NewMemoryStore()
+		auth, err := NewAuthenticator(ctx, "test-proj", store, true)
+		if err != nil {
+			b.Fatalf("NewAuthenticator failed: %v", err)
+		}
+		spaTmpl, err := web.ParseTemplates()
+		if err != nil {
+			b.Fatalf("ParseTemplates failed: %v", err)
+		}
+		gemini := NewGeminiClient(newTestVertexAuth(), "test-proj", "global", "gemini-transcribe-1", "", "")
+		gemini.httpClient = &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				_, _ = io.Copy(io.Discard, req.Body)
+				return newJSONHTTPResponse(http.StatusOK, mockInteractionsDiarizeJSON()), nil
+			}),
+		}
+		server := NewServer(store, &stubAudioStore{}, gemini, nil, auth, spaTmpl, web.DefaultWebConfig)
+		handler := server.Routes()
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			sessID := fmt.Sprintf("bench-mp-%d", i)
+			path := "/api/sessions/" + sessID + "/audio?summary=false"
+			wantCode := http.StatusOK
+			if async {
+				path += "&async=true"
+				wantCode = http.StatusAccepted
+			}
+			req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(mpBody))
+			req.Header.Set("Content-Type", contentType)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != wantCode {
+				b.Fatalf("POST /audio status = %d, want %d (body: %s)", rec.Code, wantCode, rec.Body.String())
+			}
+			if async {
+				server.WaitForBackgroundJobs()
+			}
+		}
+	}
+
+	b.Run("SyncGCS", func(b *testing.B) { runBench(b, false) })
+	b.Run("AsyncGCS", func(b *testing.B) { runBench(b, true) })
 }
 
 func TestValidateClientAudioFrame(t *testing.T) {
