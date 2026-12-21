@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/services.dart';
@@ -7,11 +8,13 @@ import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 
+import '../models/backend_access_status.dart';
 import '../models/device.dart';
 import '../models/segment.dart';
 import '../models/session.dart';
 import 'api_client.dart';
 import 'audio_decoder.dart';
+import 'auth_service.dart';
 import 'ble_service.dart';
 import 'diagnostic_log_service.dart';
 import 'gemini_live_service.dart';
@@ -39,6 +42,58 @@ class RecordingAudioHealth {
   bool get hasWarning => !bleConnected || stalled;
 }
 
+class _FrozenTurnList extends ListBase<String> {
+  final List<String> _backing;
+  @override
+  final int length;
+
+  _FrozenTurnList(this._backing, this.length);
+
+  @override
+  String operator [](int index) {
+    RangeError.checkValidIndex(index, this, 'index', length);
+    return _backing[index];
+  }
+
+  @override
+  void operator []=(int index, String value) {
+    throw UnsupportedError('Cannot modify an unmodifiable list');
+  }
+
+  @override
+  set length(int newLength) {
+    throw UnsupportedError('Cannot change the length of an unmodifiable list');
+  }
+}
+
+/// Immutable snapshot of finalized live transcript turns and the current interim preview.
+class LiveTranscriptSnapshot {
+  final List<String> finalizedTurns;
+  final String interimText;
+
+  const LiveTranscriptSnapshot._({
+    this.finalizedTurns = const <String>[],
+    this.interimText = '',
+  });
+
+  factory LiveTranscriptSnapshot({
+    List<String> finalizedTurns = const <String>[],
+    String interimText = '',
+  }) {
+    return LiveTranscriptSnapshot._(
+      finalizedTurns: List<String>.unmodifiable(finalizedTurns),
+      interimText: interimText,
+    );
+  }
+
+  static const LiveTranscriptSnapshot empty = LiveTranscriptSnapshot._();
+
+  bool get isEmpty => finalizedTurns.isEmpty && interimText.isEmpty;
+  bool get isNotEmpty => !isEmpty;
+
+  int get itemCount => finalizedTurns.length + (interimText.isNotEmpty ? 1 : 0);
+}
+
 @pragma('vm:entry-point')
 void omiForegroundTaskCallback() {
   FlutterForegroundTask.setTaskHandler(_OmiRecordingTaskHandler());
@@ -62,7 +117,9 @@ class _OmiRecordingTaskHandler extends TaskHandler {
 
 class SessionManager with WidgetsBindingObserver {
   static final SessionManager instance = SessionManager._();
-  SessionManager._();
+  SessionManager._() {
+    AuthService.instance.addSessionInvalidatedListener(clearCachedSessions);
+  }
 
   bool _lifecycleObserverRegistered = false;
   AppLifecycleState? _lastLifecycleState;
@@ -84,8 +141,16 @@ class SessionManager with WidgetsBindingObserver {
   bool _isRecording = false;
   bool get isRecording => _isRecording;
 
-  final StringBuffer _liveTranscriptBuffer = StringBuffer();
-  String get liveTranscript => _liveTranscriptBuffer.toString();
+  List<String> _finalizedTranscriptTurns = <String>[];
+  List<String> _finalizedTranscriptView = const <String>[];
+  String _interimTranscript = '';
+  LiveTranscriptSnapshot _currentLiveTranscript = LiveTranscriptSnapshot.empty;
+
+  LiveTranscriptSnapshot get currentLiveTranscript => _currentLiveTranscript;
+  String get liveTranscript => _finalizedTranscriptTurns.join(' ');
+
+  final _liveTranscriptController = StreamController<LiveTranscriptSnapshot>.broadcast();
+  Stream<LiveTranscriptSnapshot> get liveTranscriptStream => _liveTranscriptController.stream;
 
   final _transcriptStreamController = StreamController<String>.broadcast();
   Stream<String> get transcriptStream => _transcriptStreamController.stream;
@@ -109,6 +174,16 @@ class SessionManager with WidgetsBindingObserver {
       StreamController<LiveTranscriptionState>.broadcast();
   Stream<LiveTranscriptionState> get liveTranscriptionStateStream =>
       _liveTranscriptionStateController.stream;
+
+  final _backendAccessStatusController =
+      StreamController<BackendAccessStatus>.broadcast();
+  Stream<BackendAccessStatus> get backendAccessStatusStream =>
+      _backendAccessStatusController.stream;
+
+  final _liveAuthErrorController =
+      StreamController<BackendAccessStatus?>.broadcast();
+  Stream<BackendAccessStatus?> get liveAuthErrorStream =>
+      _liveAuthErrorController.stream;
 
   final _pendingUploadsController = StreamController<List<PendingAudioUpload>>.broadcast();
   Stream<List<PendingAudioUpload>> get pendingUploadsStream => _pendingUploadsController.stream;
@@ -168,10 +243,86 @@ class SessionManager with WidgetsBindingObserver {
   LiveTranscriptionState _currentLiveTranscriptionState = LiveTranscriptionState.disabled;
   LiveTranscriptionState get currentLiveTranscriptionState => _currentLiveTranscriptionState;
 
+  BackendAccessStatus _backendAccessStatus = const BackendAccessStatus.unknown();
+  BackendAccessStatus get backendAccessStatus => _backendAccessStatus;
+
+  BackendAccessStatus? _currentLiveAuthError;
+  BackendAccessStatus? get currentLiveAuthError => _currentLiveAuthError;
+
+  void _setBackendAccessStatus(BackendAccessStatus status) {
+    _backendAccessStatus = status;
+    _backendAccessStatusController.add(status);
+  }
+
   @visibleForTesting
-  void setLiveTranscriptionStateForTesting(LiveTranscriptionState state) {
+  void setBackendAccessStatusForTesting(BackendAccessStatus status) {
+    _setBackendAccessStatus(status);
+  }
+
+  @visibleForTesting
+  void setLiveTranscriptionStateForTesting(
+    LiveTranscriptionState state, {
+    BackendAccessStatus? authError,
+  }) {
+    _currentLiveAuthError =
+        state == LiveTranscriptionState.authError ? authError : null;
+    _liveAuthErrorController.add(_currentLiveAuthError);
     _currentLiveTranscriptionState = state;
     _liveTranscriptionStateController.add(state);
+  }
+
+  void _ingestTranscriptEvent(LiveTranscriptEvent event) {
+    final text = event.text;
+    if (event.isTurnComplete) {
+      if (text.isNotEmpty) {
+        _finalizedTranscriptTurns.add(text);
+        _finalizedTranscriptView = _FrozenTurnList(
+          _finalizedTranscriptTurns,
+          _finalizedTranscriptTurns.length,
+        );
+      }
+      _interimTranscript = '';
+    } else {
+      _interimTranscript = text;
+    }
+
+    _currentLiveTranscript = LiveTranscriptSnapshot._(
+      finalizedTurns: _finalizedTranscriptView,
+      interimText: _interimTranscript,
+    );
+    _liveTranscriptController.add(_currentLiveTranscript);
+
+    if (_transcriptStreamController.hasListener) {
+      final finalized = _finalizedTranscriptTurns.join(' ');
+      if (_interimTranscript.isEmpty) {
+        _transcriptStreamController.add(finalized);
+      } else if (finalized.isEmpty) {
+        _transcriptStreamController.add(_interimTranscript);
+      } else {
+        _transcriptStreamController.add('$finalized $_interimTranscript');
+      }
+    }
+  }
+
+  void _resetLiveTranscript() {
+    _finalizedTranscriptTurns = <String>[];
+    _finalizedTranscriptView = const <String>[];
+    _interimTranscript = '';
+    _currentLiveTranscript = LiveTranscriptSnapshot.empty;
+    _liveTranscriptController.add(_currentLiveTranscript);
+    if (_transcriptStreamController.hasListener) {
+      _transcriptStreamController.add('');
+    }
+  }
+
+  @visibleForTesting
+  void ingestTranscriptEventForTesting(LiveTranscriptEvent event) {
+    _ingestTranscriptEvent(event);
+  }
+
+  @visibleForTesting
+  void resetLiveTranscriptForTesting() {
+    _resetLiveTranscript();
   }
 
   String? _lastForegroundServiceError;
@@ -187,6 +338,7 @@ class SessionManager with WidgetsBindingObserver {
   StreamSubscription? _audioStreamSub;
   StreamSubscription? _geminiTranscriptSub;
   StreamSubscription<LiveTranscriptionState>? _geminiStateSub;
+  StreamSubscription<BackendAccessStatus?>? _geminiAuthErrorSub;
   StreamSubscription<OmiDeviceInfo?>? _bleDeviceSub;
 
   List<Session> _cachedSessions = [];
@@ -500,14 +652,13 @@ class SessionManager with WidgetsBindingObserver {
     _bleDisconnectedDuringRecording = false;
     _stalledWarningEmitted = false;
     _lastUploadError = null;
-    _liveTranscriptBuffer.clear();
+    _resetLiveTranscript();
     _elapsedSeconds = 0;
     _isRecording = true;
     AudioDecoder.instance.resetStats();
     BleService.instance.resetAudioTelemetry();
     _emitAudioHealth(bleConnected: true, stalled: false, force: true);
     _recordingStateController.add(true);
-    _transcriptStreamController.add('');
 
     String batteryOptStatus = 'n/a';
     if (Platform.isAndroid) {
@@ -565,9 +716,21 @@ class SessionManager with WidgetsBindingObserver {
     _geminiTranscriptSub = null;
     await _geminiStateSub?.cancel();
     _geminiStateSub = null;
+    await _geminiAuthErrorSub?.cancel();
+    _geminiAuthErrorSub = null;
+    _currentLiveAuthError = null;
+    _liveAuthErrorController.add(null);
 
     final cloudRunUrl = SettingsService.instance.cloudRunUrl;
     if (cloudRunUrl.isNotEmpty) {
+      _geminiAuthErrorSub = _geminiLive.authErrorStream.listen((authErr) {
+        _currentLiveAuthError = authErr;
+        _liveAuthErrorController.add(authErr);
+        if (authErr != null && authErr.isAuthBlocked) {
+          _setBackendAccessStatus(authErr);
+        }
+      });
+
       _geminiStateSub = _geminiLive.stateStream.listen((state) {
         _currentLiveTranscriptionState = state;
         _liveTranscriptionStateController.add(state);
@@ -578,21 +741,7 @@ class SessionManager with WidgetsBindingObserver {
       });
 
       // Attach transcript listener unconditionally so reconnects stream captions immediately.
-      _geminiTranscriptSub = _geminiLive.transcriptStream.listen((event) {
-        if (event.isTurnComplete) {
-          if (_liveTranscriptBuffer.isNotEmpty) {
-            _liveTranscriptBuffer.write(' ');
-          }
-          _liveTranscriptBuffer.write(event.text);
-          _transcriptStreamController.add(_liveTranscriptBuffer.toString());
-        } else {
-          // Emit accumulated text plus interim preview
-          final preview = _liveTranscriptBuffer.isEmpty
-              ? event.text
-              : '${_liveTranscriptBuffer.toString()} ${event.text}';
-          _transcriptStreamController.add(preview);
-        }
-      });
+      _geminiTranscriptSub = _geminiLive.transcriptStream.listen(_ingestTranscriptEvent);
 
       await _geminiLive.connect(
         cloudRunUrl: cloudRunUrl,
@@ -856,7 +1005,7 @@ class SessionManager with WidgetsBindingObserver {
     final updatedSession = await finalizeStoppedSession(
       session: _activeSession!,
       wavFile: wavFile,
-      liveTranscript: _liveTranscriptBuffer.toString(),
+      liveTranscript: liveTranscript,
       finishTime: finishTime,
       durationSec: durationSec,
       awaitUpload: false,
@@ -869,7 +1018,7 @@ class SessionManager with WidgetsBindingObserver {
     _lastAudioHealthEmittedAt = null;
     _bleDisconnectedDuringRecording = false;
     _stalledWarningEmitted = false;
-    _liveTranscriptBuffer.clear();
+    _resetLiveTranscript();
 
     if (_activeDiarizingSessions.isNotEmpty) {
       await _updateForegroundNotificationForDiarization();
@@ -1224,19 +1373,82 @@ class SessionManager with WidgetsBindingObserver {
     return succeeded;
   }
 
-  Future<void> refreshSessions() async {
-    if (ApiClient.instance.isConfigured) {
-      try {
-        final remote = await ApiClient.instance.listSessions();
-        if (remote.isNotEmpty) {
-          _cachedSessions = remote;
-          _sessionsController.add(_cachedSessions);
-          _persistLocalSessions();
-          return;
-        }
-      } catch (_) {}
+  Future<BackendAccessStatus> refreshSessions({
+    @visibleForTesting Future<ApiResult<List<Session>>> Function()? listSessionsDetailed,
+    @visibleForTesting bool? isApiConfigured,
+    @visibleForTesting BackendAuthMode? authModeOverride,
+    @visibleForTesting bool? isSignedInOverride,
+    @visibleForTesting String? emailOverride,
+  }) async {
+    final configured = isApiConfigured ?? ApiClient.instance.isConfigured;
+    if (!configured) {
+      const status = BackendAccessStatus.unknown();
+      _setBackendAccessStatus(status);
+      _sessionsController.add(_cachedSessions);
+      return status;
     }
+
+    final authMode = authModeOverride ?? AuthService.instance.authMode;
+    final isSignedIn = isSignedInOverride ?? AuthService.instance.isSignedIn;
+    if (listSessionsDetailed == null &&
+        authMode == BackendAuthMode.firebaseConfigured &&
+        !isSignedIn) {
+      final status = BackendAccessStatus.unauthenticated(
+        email: emailOverride,
+        message: 'Sign in with your Google account to sync conversations.',
+      );
+      _setBackendAccessStatus(status);
+      _sessionsController.add(_cachedSessions);
+      return status;
+    }
+
+    try {
+      final result = await (listSessionsDetailed ?? ApiClient.instance.listSessionsDetailed)();
+      final status = result.accessStatus;
+      if (status.isAuthorized) {
+        _cachedSessions = result.data ?? [];
+        _sessionsController.add(_cachedSessions);
+        await _persistLocalSessions();
+        _setBackendAccessStatus(status);
+        return status;
+      }
+
+      _setBackendAccessStatus(status);
+      _sessionsController.add(_cachedSessions);
+      return status;
+    } catch (e) {
+      final status = BackendAccessStatus.networkError(
+        email: emailOverride ?? AuthService.instance.currentUser?.email,
+        message: 'Failed to refresh sessions: $e',
+      );
+      _setBackendAccessStatus(status);
+      _sessionsController.add(_cachedSessions);
+      return status;
+    }
+  }
+
+  /// Clears in-memory and persisted local sessions cache (e.g., on sign-out or
+  /// backend switch) so stale conversations never leak across accounts/backends.
+  Future<void> clearCachedSessions({BackendAccessStatus? nextStatus}) async {
+    _cachedSessions = [];
     _sessionsController.add(_cachedSessions);
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove('local_sessions_cache');
+    } catch (e) {
+      debugPrint('[SessionManager] Failed clearing local_sessions_cache: $e');
+    }
+    if (nextStatus != null) {
+      _setBackendAccessStatus(nextStatus);
+    } else if (AuthService.instance.isFirebaseConfigured && !AuthService.instance.isSignedIn) {
+      _setBackendAccessStatus(
+        const BackendAccessStatus.unauthenticated(
+          message: 'Sign in with your Google account to sync conversations.',
+        ),
+      );
+    } else {
+      _setBackendAccessStatus(const BackendAccessStatus.unknown());
+    }
   }
 
   void updateCachedSession(Session session) {

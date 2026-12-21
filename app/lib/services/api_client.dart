@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
+import '../models/backend_access_status.dart';
 import '../models/segment.dart';
 import '../models/session.dart';
 import 'auth_service.dart';
@@ -35,45 +36,152 @@ class ApiClient {
   Future<Map<String, String>> _authHeaders([
     Map<String, String>? extra,
     bool forceRefresh = false,
+    Future<String?> Function({bool forceRefresh})? tokenProvider,
   ]) async {
     final headers = <String, String>{};
     if (extra != null) {
       headers.addAll(extra);
     }
-    final token = await AuthService.instance.getIdToken(forceRefresh: forceRefresh);
+    final getToken = tokenProvider ??
+        ({bool forceRefresh = false}) =>
+            AuthService.instance.getIdToken(forceRefresh: forceRefresh);
+    final token = await getToken(forceRefresh: forceRefresh);
     if (token != null && token.isNotEmpty) {
       headers['Authorization'] = 'Bearer $token';
     }
     return headers;
   }
 
-  Future<Session?> createSession(Session session) async {
-    if (!isConfigured) return null;
+  /// Sends an HTTP request with Firebase ID token headers and retries once
+  /// with `forceRefresh: true` if the backend responds with HTTP 401.
+  Future<http.Response> _sendWithAuthRetry(
+    String operation,
+    Future<http.Response> Function(Map<String, String> headers) send, {
+    Map<String, String>? extraHeaders,
+    Future<String?> Function({bool forceRefresh})? tokenProvider,
+  }) async {
+    var headers = await _authHeaders(extraHeaders, false, tokenProvider);
+    var resp = await send(headers);
+    if (resp.statusCode == 401) {
+      DiagnosticLogService.instance.warn(
+        'ApiClient',
+        '$operation received HTTP 401; refreshing Firebase token and retrying once.',
+      );
+      headers = await _authHeaders(extraHeaders, true, tokenProvider);
+      resp = await send(headers);
+    }
+    return resp;
+  }
 
+  /// Classifies an HTTP response into a typed [BackendAccessStatus].
+  @visibleForTesting
+  static BackendAccessStatus classifyHttpResponse(
+    http.Response resp, {
+    String? email,
+  }) {
+    final extractedMessage = BackendAccessStatus.extractErrorMessage(resp.body);
+    final resolvedEmail = (email != null && email.trim().isNotEmpty)
+        ? email.trim()
+        : BackendAccessStatus.extractEmailFromMessage(extractedMessage);
+
+    if (resp.statusCode >= 200 && resp.statusCode < 300) {
+      return BackendAccessStatus.authorized(
+        statusCode: resp.statusCode,
+        email: resolvedEmail,
+      );
+    }
+    if (resp.statusCode == 401) {
+      return BackendAccessStatus.unauthenticated(
+        statusCode: 401,
+        email: resolvedEmail,
+        message: extractedMessage ??
+            'Authentication required (HTTP 401). Please sign in again.',
+      );
+    }
+    if (resp.statusCode == 403) {
+      return BackendAccessStatus.forbidden(
+        statusCode: 403,
+        email: resolvedEmail,
+        message: extractedMessage ??
+            'Access denied (HTTP 403). Your account is not on the authorized users allowlist.',
+      );
+    }
+    return BackendAccessStatus.networkError(
+      statusCode: resp.statusCode,
+      email: resolvedEmail,
+      message: extractedMessage ?? 'Backend returned HTTP ${resp.statusCode}.',
+    );
+  }
+
+  Future<Session?> createSession(Session session) async {
+    final result = await createSessionDetailed(session);
+    return result.data;
+  }
+
+  /// Creates a session on the backend, retrying once on HTTP 401 with a forced
+  /// token refresh and returning a typed [ApiResult].
+  Future<ApiResult<Session>> createSessionDetailed(
+    Session session, {
+    @visibleForTesting String? baseUrlOverride,
+    @visibleForTesting Future<String?> Function({bool forceRefresh})? tokenProvider,
+    @visibleForTesting
+    Future<http.Response> Function(
+      Uri url, {
+      Map<String, String>? headers,
+      Object? body,
+    })? httpPost,
+    @visibleForTesting String? emailOverride,
+  }) async {
+    final baseUrl = baseUrlOverride ?? _baseUrl;
+    if (baseUrl.isEmpty) {
+      return const ApiResult<Session>(
+        accessStatus: BackendAccessStatus.unknown(
+          message: 'Cloud Run URL is not configured.',
+        ),
+      );
+    }
+
+    final email = emailOverride ?? AuthService.instance.currentUser?.email;
     try {
-      final url = Uri.parse('$_baseUrl/api/sessions');
-      final headers = await _authHeaders({'Content-Type': 'application/json'});
-      final resp = await http.post(
-        url,
-        headers: headers,
-        body: jsonEncode({
-          'id': session.id,
-          'device_id': session.deviceId,
-          'title': session.title,
-          'language': session.language,
-          'transcription_mode': session.transcriptionMode,
-          'started_at': session.startedAt.toUtc().toIso8601String(),
-        }),
+      final url = Uri.parse('$baseUrl/api/sessions');
+      final body = jsonEncode({
+        'id': session.id,
+        'device_id': session.deviceId,
+        'title': session.title,
+        'language': session.language,
+        'transcription_mode': session.transcriptionMode,
+        'started_at': session.startedAt.toUtc().toIso8601String(),
+      });
+      final postFn = httpPost ??
+          (Uri u, {Map<String, String>? headers, Object? body}) =>
+              http.post(u, headers: headers, body: body);
+
+      final resp = await _sendWithAuthRetry(
+        'createSession',
+        (headers) => postFn(url, headers: headers, body: body),
+        extraHeaders: const {'Content-Type': 'application/json'},
+        tokenProvider: tokenProvider,
       );
 
+      final accessStatus = classifyHttpResponse(resp, email: email);
       if (resp.statusCode == 200 || resp.statusCode == 201) {
-        return Session.fromJson(jsonDecode(resp.body) as Map<String, dynamic>);
+        return ApiResult<Session>(
+          data: Session.fromJson(jsonDecode(resp.body) as Map<String, dynamic>),
+          accessStatus: accessStatus,
+        );
       }
-      debugPrint('[ApiClient] createSession failed: HTTP ${resp.statusCode} ${resp.body}');
-      return null;
+      debugPrint(
+        '[ApiClient] createSession failed: HTTP ${resp.statusCode} ${accessStatus.message ?? ''}',
+      );
+      return ApiResult<Session>(accessStatus: accessStatus);
     } catch (e) {
       debugPrint('[ApiClient] createSession error: $e');
-      return null;
+      return ApiResult<Session>(
+        accessStatus: BackendAccessStatus.networkError(
+          email: email,
+          message: 'Failed to create session: $e',
+        ),
+      );
     }
   }
 
@@ -209,41 +317,120 @@ class ApiClient {
   }
 
   Future<List<Session>> listSessions() async {
-    if (!isConfigured) return [];
+    final result = await listSessionsDetailed();
+    return result.data ?? [];
+  }
 
+  /// Lists sessions from `GET /api/sessions`, retrying once on HTTP 401 with a
+  /// forced Firebase token refresh and returning a typed [ApiResult].
+  Future<ApiResult<List<Session>>> listSessionsDetailed({
+    @visibleForTesting String? baseUrlOverride,
+    @visibleForTesting Future<String?> Function({bool forceRefresh})? tokenProvider,
+    @visibleForTesting
+    Future<http.Response> Function(Uri url, {Map<String, String>? headers})? httpGet,
+    @visibleForTesting String? emailOverride,
+  }) async {
+    final baseUrl = baseUrlOverride ?? _baseUrl;
+    if (baseUrl.isEmpty) {
+      return const ApiResult<List<Session>>(
+        accessStatus: BackendAccessStatus.unknown(
+          message: 'Cloud Run URL is not configured.',
+        ),
+      );
+    }
+
+    final email = emailOverride ?? AuthService.instance.currentUser?.email;
     try {
-      final url = Uri.parse('$_baseUrl/api/sessions');
-      final headers = await _authHeaders();
-      final resp = await http.get(url, headers: headers).timeout(const Duration(seconds: 10));
+      final url = Uri.parse('$baseUrl/api/sessions');
+      final getFn = httpGet ??
+          (Uri u, {Map<String, String>? headers}) =>
+              http.get(u, headers: headers).timeout(const Duration(seconds: 10));
 
+      final resp = await _sendWithAuthRetry(
+        'listSessions',
+        (headers) => getFn(url, headers: headers),
+        tokenProvider: tokenProvider,
+      );
+
+      final accessStatus = classifyHttpResponse(resp, email: email);
       if (resp.statusCode == 200) {
         final list = jsonDecode(resp.body) as List<dynamic>;
-        return list.map((s) => Session.fromJson(s as Map<String, dynamic>)).toList();
+        return ApiResult<List<Session>>(
+          data: list.map((s) => Session.fromJson(s as Map<String, dynamic>)).toList(),
+          accessStatus: accessStatus,
+        );
       }
-      debugPrint('[ApiClient] listSessions failed: HTTP ${resp.statusCode} ${resp.body}');
-      return [];
+      debugPrint(
+        '[ApiClient] listSessions failed: HTTP ${resp.statusCode} ${accessStatus.message ?? ''}',
+      );
+      return ApiResult<List<Session>>(accessStatus: accessStatus);
     } catch (e) {
       debugPrint('[ApiClient] listSessions error: $e');
-      return [];
+      return ApiResult<List<Session>>(
+        accessStatus: BackendAccessStatus.networkError(
+          email: email,
+          message: 'Failed to load sessions: $e',
+        ),
+      );
     }
   }
 
   Future<Session?> getSession(String sessionId) async {
-    if (!isConfigured) return null;
+    final result = await getSessionDetailed(sessionId);
+    return result.data;
+  }
 
+  /// Fetches a single session from `GET /api/sessions/{id}`, retrying once on
+  /// HTTP 401 with a forced token refresh and returning a typed [ApiResult].
+  Future<ApiResult<Session>> getSessionDetailed(
+    String sessionId, {
+    @visibleForTesting String? baseUrlOverride,
+    @visibleForTesting Future<String?> Function({bool forceRefresh})? tokenProvider,
+    @visibleForTesting
+    Future<http.Response> Function(Uri url, {Map<String, String>? headers})? httpGet,
+    @visibleForTesting String? emailOverride,
+  }) async {
+    final baseUrl = baseUrlOverride ?? _baseUrl;
+    if (baseUrl.isEmpty) {
+      return const ApiResult<Session>(
+        accessStatus: BackendAccessStatus.unknown(
+          message: 'Cloud Run URL is not configured.',
+        ),
+      );
+    }
+
+    final email = emailOverride ?? AuthService.instance.currentUser?.email;
     try {
-      final url = Uri.parse('$_baseUrl/api/sessions/$sessionId');
-      final headers = await _authHeaders();
-      final resp = await http.get(url, headers: headers).timeout(const Duration(seconds: 10));
+      final url = Uri.parse('$baseUrl/api/sessions/$sessionId');
+      final getFn = httpGet ??
+          (Uri u, {Map<String, String>? headers}) =>
+              http.get(u, headers: headers).timeout(const Duration(seconds: 10));
 
+      final resp = await _sendWithAuthRetry(
+        'getSession($sessionId)',
+        (headers) => getFn(url, headers: headers),
+        tokenProvider: tokenProvider,
+      );
+
+      final accessStatus = classifyHttpResponse(resp, email: email);
       if (resp.statusCode == 200) {
-        return Session.fromJson(jsonDecode(resp.body) as Map<String, dynamic>);
+        return ApiResult<Session>(
+          data: Session.fromJson(jsonDecode(resp.body) as Map<String, dynamic>),
+          accessStatus: accessStatus,
+        );
       }
-      debugPrint('[ApiClient] getSession($sessionId) failed: HTTP ${resp.statusCode}');
-      return null;
+      debugPrint(
+        '[ApiClient] getSession($sessionId) failed: HTTP ${resp.statusCode} ${accessStatus.message ?? ''}',
+      );
+      return ApiResult<Session>(accessStatus: accessStatus);
     } catch (e) {
       debugPrint('[ApiClient] getSession($sessionId) error: $e');
-      return null;
+      return ApiResult<Session>(
+        accessStatus: BackendAccessStatus.networkError(
+          email: email,
+          message: 'Failed to fetch session: $e',
+        ),
+      );
     }
   }
 
@@ -254,11 +441,47 @@ class ApiClient {
     String summary = '',
     String? status,
   }) async {
-    if (!isConfigured) return false;
+    final result = await saveSegmentsDetailed(
+      sessionId,
+      segments,
+      title: title,
+      summary: summary,
+      status: status,
+    );
+    return result.data == true;
+  }
 
+  /// Saves session segments to `POST /api/sessions/{id}/segments`, retrying
+  /// once on HTTP 401 with a forced token refresh and returning a typed [ApiResult].
+  Future<ApiResult<bool>> saveSegmentsDetailed(
+    String sessionId,
+    List<Segment> segments, {
+    String title = '',
+    String summary = '',
+    String? status,
+    @visibleForTesting String? baseUrlOverride,
+    @visibleForTesting Future<String?> Function({bool forceRefresh})? tokenProvider,
+    @visibleForTesting
+    Future<http.Response> Function(
+      Uri url, {
+      Map<String, String>? headers,
+      Object? body,
+    })? httpPost,
+    @visibleForTesting String? emailOverride,
+  }) async {
+    final baseUrl = baseUrlOverride ?? _baseUrl;
+    if (baseUrl.isEmpty) {
+      return const ApiResult<bool>(
+        data: false,
+        accessStatus: BackendAccessStatus.unknown(
+          message: 'Cloud Run URL is not configured.',
+        ),
+      );
+    }
+
+    final email = emailOverride ?? AuthService.instance.currentUser?.email;
     try {
-      final url = Uri.parse('$_baseUrl/api/sessions/$sessionId/segments');
-      final headers = await _authHeaders({'Content-Type': 'application/json'});
+      final url = Uri.parse('$baseUrl/api/sessions/$sessionId/segments');
       final payload = <String, dynamic>{
         'title': title,
         'summary': summary,
@@ -267,19 +490,35 @@ class ApiClient {
       if (status != null && status.isNotEmpty) {
         payload['status'] = status;
       }
-      final resp = await http.post(
-        url,
-        headers: headers,
-        body: jsonEncode(payload),
+      final body = jsonEncode(payload);
+      final postFn = httpPost ??
+          (Uri u, {Map<String, String>? headers, Object? body}) =>
+              http.post(u, headers: headers, body: body);
+
+      final resp = await _sendWithAuthRetry(
+        'saveSegments($sessionId)',
+        (headers) => postFn(url, headers: headers, body: body),
+        extraHeaders: const {'Content-Type': 'application/json'},
+        tokenProvider: tokenProvider,
       );
 
-      if (resp.statusCode != 200) {
-        debugPrint('[ApiClient] saveSegments failed: HTTP ${resp.statusCode}');
+      final accessStatus = classifyHttpResponse(resp, email: email);
+      if (resp.statusCode == 200) {
+        return ApiResult<bool>(data: true, accessStatus: accessStatus);
       }
-      return resp.statusCode == 200;
+      debugPrint(
+        '[ApiClient] saveSegments failed: HTTP ${resp.statusCode} ${accessStatus.message ?? ''}',
+      );
+      return ApiResult<bool>(data: false, accessStatus: accessStatus);
     } catch (e) {
       debugPrint('[ApiClient] saveSegments error: $e');
-      return false;
+      return ApiResult<bool>(
+        data: false,
+        accessStatus: BackendAccessStatus.networkError(
+          email: email,
+          message: 'Failed to save segments: $e',
+        ),
+      );
     }
   }
 
@@ -298,12 +537,10 @@ class ApiClient {
       final url = Uri.parse(
         '$_baseUrl/api/sessions/$sessionId/reprocess?summary=$shouldSummarize&summary_model=${Uri.encodeQueryComponent(selectedSummaryModel)}',
       );
-      var headers = await _authHeaders();
-      var resp = await http.post(url, headers: headers).timeout(const Duration(minutes: 3));
-      if (resp.statusCode == 401) {
-        headers = await _authHeaders(null, true);
-        resp = await http.post(url, headers: headers).timeout(const Duration(minutes: 3));
-      }
+      final resp = await _sendWithAuthRetry(
+        'reprocessSession($sessionId)',
+        (headers) => http.post(url, headers: headers).timeout(const Duration(minutes: 3)),
+      );
       if (resp.statusCode == 200 || resp.statusCode == 202) {
         return AudioUploadResult(
           session: Session.fromJson(jsonDecode(resp.body) as Map<String, dynamic>),
@@ -324,12 +561,10 @@ class ApiClient {
     if (!isConfigured) return true;
     try {
       final url = Uri.parse('$_baseUrl/api/sessions/$sessionId');
-      var headers = await _authHeaders();
-      var resp = await http.delete(url, headers: headers).timeout(const Duration(seconds: 15));
-      if (resp.statusCode == 401) {
-        headers = await _authHeaders(null, true);
-        resp = await http.delete(url, headers: headers).timeout(const Duration(seconds: 15));
-      }
+      final resp = await _sendWithAuthRetry(
+        'deleteSession($sessionId)',
+        (headers) => http.delete(url, headers: headers).timeout(const Duration(seconds: 15)),
+      );
       if (resp.statusCode == 200 || resp.statusCode == 404) {
         return true;
       }

@@ -373,6 +373,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ? OutlinedButton(
                       onPressed: () async {
                         await AuthService.instance.signOut();
+                        await SessionManager.instance.clearCachedSessions();
                         if (mounted) setState(() {});
                       },
                       child: const Text('Sign Out'),
