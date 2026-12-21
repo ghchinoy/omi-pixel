@@ -3846,6 +3846,9 @@ type discardAudioStore struct{}
 func (discardAudioStore) UploadWAV(_ context.Context, sessionID string, _ []byte) (string, error) {
 	return "gs://bench/" + sessionID + ".wav", nil
 }
+func (discardAudioStore) StatWAV(_ context.Context, _ string) (int64, error) {
+	return 0, fmt.Errorf("not implemented")
+}
 func (discardAudioStore) DownloadWAV(_ context.Context, _ string) (io.ReadCloser, int64, error) {
 	return nil, 0, fmt.Errorf("not implemented")
 }
@@ -4499,3 +4502,451 @@ func TestLiveProxyGetSessionFailClosedAndErrorSanitization(t *testing.T) {
 		}
 	})
 }
+
+type reprocessSpyAudioStore struct {
+	payload       []byte
+	statSize      int64
+	hasStatSize   bool
+	statErr       error
+	downloadErr   error
+	statCalls     atomic.Int64
+	downloadCalls atomic.Int64
+}
+
+func (s *reprocessSpyAudioStore) UploadWAV(_ context.Context, sessionID string, wavBytes []byte) (string, error) {
+	s.payload = append([]byte(nil), wavBytes...)
+	return fmt.Sprintf("gs://test-bucket/sessions/%s/audio.wav", sessionID), nil
+}
+
+func (s *reprocessSpyAudioStore) StatWAV(_ context.Context, _ string) (int64, error) {
+	s.statCalls.Add(1)
+	if s.statErr != nil {
+		return 0, s.statErr
+	}
+	if s.hasStatSize {
+		return s.statSize, nil
+	}
+	return int64(len(s.payload)), nil
+}
+
+func (s *reprocessSpyAudioStore) DownloadWAV(_ context.Context, _ string) (io.ReadCloser, int64, error) {
+	s.downloadCalls.Add(1)
+	if s.downloadErr != nil {
+		return nil, 0, s.downloadErr
+	}
+	return io.NopCloser(bytes.NewReader(s.payload)), int64(len(s.payload)), nil
+}
+
+func (s *reprocessSpyAudioStore) DeleteWAV(_ context.Context, _ string) error { return nil }
+func (s *reprocessSpyAudioStore) Close() error                                { return nil }
+
+func BenchmarkHandleReprocessSessionGCS(b *testing.B) {
+	prevLogOut := log.Writer()
+	log.SetOutput(io.Discard)
+	b.Cleanup(func() { log.SetOutput(prevLogOut) })
+
+	ctx := context.Background()
+	store := NewMemoryStore()
+	payload := buildPCM16WAV(make([]byte, 10<<20), 16000, 1) // ~10 MB WAV
+	spy := &reprocessSpyAudioStore{payload: payload}
+
+	if err := store.SaveSession(ctx, &Session{
+		ID:         "bench_reprocess_gcs",
+		OwnerUID:   "dev-user-uid",
+		OwnerEmail: "dev-user@localhost",
+		Status:     StatusCompleted,
+		HasAudio:   true,
+		AudioURL:   "gs://test-bucket/sessions/bench_reprocess_gcs/audio.wav",
+		AudioBytes: int64(len(payload)),
+	}); err != nil {
+		b.Fatalf("SaveSession failed: %v", err)
+	}
+
+	gemini := NewGeminiClient(newTestVertexAuth(), "test-proj", "global", "gemini-transcribe-1", "", "")
+	gemini.httpClient = &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			_, _ = io.Copy(io.Discard, req.Body)
+			return newJSONHTTPResponse(http.StatusOK, mockInteractionsDiarizeJSON()), nil
+		}),
+	}
+
+	auth, err := NewAuthenticator(ctx, "test-proj", store, true)
+	if err != nil {
+		b.Fatalf("NewAuthenticator failed: %v", err)
+	}
+	server := NewServer(store, spy, gemini, nil, auth, nil, web.DefaultWebConfig)
+	handler := server.Routes()
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/sessions/bench_reprocess_gcs/reprocess?async=true&summary=false", nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusAccepted {
+			b.Fatalf("POST /reprocess?async=true status = %d, want 202 (body: %s)", rec.Code, rec.Body.String())
+		}
+	}
+	b.StopTimer()
+	server.WaitForBackgroundJobs()
+	b.ReportMetric(float64(spy.downloadCalls.Load())/float64(b.N), "downloads/op")
+	b.ReportMetric(float64(spy.statCalls.Load())/float64(b.N), "stats/op")
+}
+
+func TestGCSStoreStatWAV(t *testing.T) {
+	t.Run("returns_object_size_without_body_download", func(t *testing.T) {
+		var reqCount atomic.Int32
+		gcs, ts := newFakeGCSStore(t, func(w http.ResponseWriter, r *http.Request) {
+			reqCount.Add(1)
+			if r.URL.Query().Get("alt") == "media" {
+				t.Errorf("StatWAV unexpectedly requested media download: %s", r.URL.String())
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"name":"sessions/sess_stat_1/audio.wav","size":"2097152"}`))
+		})
+		defer ts.Close()
+		defer func() { _ = gcs.Close() }()
+
+		size, err := gcs.StatWAV(t.Context(), "sess_stat_1")
+		if err != nil {
+			t.Fatalf("StatWAV error = %v", err)
+		}
+		if size != 2097152 {
+			t.Errorf("StatWAV size = %d, want 2097152", size)
+		}
+		if got := reqCount.Load(); got != 1 {
+			t.Errorf("HTTP request count = %d, want 1", got)
+		}
+	})
+
+	t.Run("not_found_wraps_err_audio_not_found", func(t *testing.T) {
+		var reqCount atomic.Int32
+		gcs, ts := newFakeGCSStore(t, func(w http.ResponseWriter, r *http.Request) {
+			reqCount.Add(1)
+			http.Error(w, "No such object", http.StatusNotFound)
+		})
+		defer ts.Close()
+		defer func() { _ = gcs.Close() }()
+
+		_, err := gcs.StatWAV(t.Context(), "sess_missing_stat")
+		if err == nil {
+			t.Fatalf("StatWAV expected error, got nil")
+		}
+		if got := reqCount.Load(); got != 1 {
+			t.Errorf("HTTP request count = %d, want 1", got)
+		}
+		if !errors.Is(err, ErrAudioNotFound) {
+			t.Errorf("err = %v, want errors.Is(_, ErrAudioNotFound)", err)
+		}
+		if !errors.Is(err, storage.ErrObjectNotExist) {
+			t.Errorf("err = %v, want errors.Is(_, storage.ErrObjectNotExist)", err)
+		}
+	})
+
+	t.Run("uninitialized_store_returns_error", func(t *testing.T) {
+		var nilStore *GCSStore
+		if _, err := nilStore.StatWAV(t.Context(), "sess_1"); err == nil {
+			t.Errorf("(*GCSStore)(nil).StatWAV expected error, got nil")
+		}
+		emptyStore := &GCSStore{}
+		if _, err := emptyStore.StatWAV(t.Context(), "sess_1"); err == nil {
+			t.Errorf("(&GCSStore{}).StatWAV expected error, got nil")
+		}
+	})
+}
+
+func TestNoopAudioStoreStatWAV(t *testing.T) {
+	ctx := t.Context()
+	store := &NoopAudioStore{}
+
+	if _, err := store.StatWAV(ctx, "missing"); !errors.Is(err, ErrAudioNotFound) {
+		t.Fatalf("StatWAV(missing) err = %v, want ErrAudioNotFound", err)
+	}
+
+	wav := buildPCM16WAV(make([]byte, 1600), 16000, 1)
+	if _, err := store.UploadWAV(ctx, "sess_mem_stat", wav); err != nil {
+		t.Fatalf("UploadWAV failed: %v", err)
+	}
+	size, err := store.StatWAV(ctx, "sess_mem_stat")
+	if err != nil {
+		t.Fatalf("StatWAV(sess_mem_stat) error = %v", err)
+	}
+	if size != int64(len(wav)) {
+		t.Errorf("StatWAV size = %d, want %d", size, len(wav))
+	}
+}
+
+func TestHandleReprocessSession_SkipsGCSDownload(t *testing.T) {
+	multiMBWAV := buildPCM16WAV(make([]byte, 2<<20), 16000, 1) // ~2 MB WAV
+
+	newReprocessHarness := func(t *testing.T, spy *reprocessSpyAudioStore, session *Session) (*Server, http.Handler, *[]byte, *sync.Mutex) {
+		t.Helper()
+		ctx := t.Context()
+		store := NewMemoryStore()
+		if err := store.SaveSession(ctx, session); err != nil {
+			t.Fatalf("SaveSession failed: %v", err)
+		}
+
+		var mu sync.Mutex
+		var capturedReqBody []byte
+		gemini := NewGeminiClient(newTestVertexAuth(), "test-proj", "global", "gemini-transcribe-1", "", "")
+		gemini.httpClient = &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				body, _ := io.ReadAll(req.Body)
+				if strings.Contains(req.URL.Path, "interactions") {
+					mu.Lock()
+					capturedReqBody = body
+					mu.Unlock()
+				}
+				return newJSONHTTPResponse(http.StatusOK, mockInteractionsDiarizeJSON()), nil
+			}),
+		}
+
+		auth, err := NewAuthenticator(ctx, "test-proj", store, true)
+		if err != nil {
+			t.Fatalf("NewAuthenticator failed: %v", err)
+		}
+		server := NewServer(store, spy, gemini, nil, auth, nil, web.DefaultWebConfig)
+		return server, server.Routes(), &capturedReqBody, &mu
+	}
+
+	assertGeminiUsedGCSURI := func(t *testing.T, reqBody []byte, wantURI string) {
+		t.Helper()
+		var payload struct {
+			Input []struct {
+				Type string `json:"type"`
+				URI  string `json:"uri"`
+				Data string `json:"data"`
+			} `json:"input"`
+		}
+		if err := json.Unmarshal(reqBody, &payload); err != nil {
+			t.Fatalf("failed to unmarshal Gemini request body: %v", err)
+		}
+		foundAudio := false
+		for _, item := range payload.Input {
+			if item.Type == "audio" {
+				foundAudio = true
+				if item.URI != wantURI {
+					t.Errorf("Gemini audio input URI = %q, want %q", item.URI, wantURI)
+				}
+				if item.Data != "" {
+					t.Errorf("Gemini audio input Data length = %d, want 0 (nil audioBytes)", len(item.Data))
+				}
+			}
+		}
+		if !foundAudio {
+			t.Errorf("Gemini request body missing audio input item: %s", string(reqBody))
+		}
+	}
+
+	t.Run("gcs_sync_uses_stat_and_skips_download", func(t *testing.T) {
+		const wantURI = "gs://test-bucket/sessions/sess_gcs_sync/audio.wav"
+		spy := &reprocessSpyAudioStore{payload: multiMBWAV}
+		_, handler, captured, mu := newReprocessHarness(t, spy, &Session{
+			ID:         "sess_gcs_sync",
+			OwnerUID:   "dev-user-uid",
+			Status:     StatusCompleted,
+			HasAudio:   true,
+			AudioURL:   wantURI,
+			AudioBytes: int64(len(multiMBWAV)),
+		})
+
+		req := httptest.NewRequest(http.MethodPost, "/api/sessions/sess_gcs_sync/reprocess?summary=false", nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /reprocess status = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+		}
+		if got := spy.statCalls.Load(); got != 1 {
+			t.Errorf("StatWAV calls = %d, want 1", got)
+		}
+		if got := spy.downloadCalls.Load(); got != 0 {
+			t.Errorf("DownloadWAV calls = %d, want 0", got)
+		}
+		mu.Lock()
+		body := append([]byte(nil), (*captured)...)
+		mu.Unlock()
+		assertGeminiUsedGCSURI(t, body, wantURI)
+	})
+
+	t.Run("gcs_async_uses_stat_and_skips_download", func(t *testing.T) {
+		const wantURI = "gs://test-bucket/sessions/sess_gcs_async/audio.wav"
+		spy := &reprocessSpyAudioStore{payload: multiMBWAV}
+		server, handler, captured, mu := newReprocessHarness(t, spy, &Session{
+			ID:         "sess_gcs_async",
+			OwnerUID:   "dev-user-uid",
+			Status:     StatusCompleted,
+			HasAudio:   true,
+			AudioURL:   wantURI,
+			AudioBytes: int64(len(multiMBWAV)),
+		})
+
+		req := httptest.NewRequest(http.MethodPost, "/api/sessions/sess_gcs_async/reprocess?async=true&summary=false", nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		server.WaitForBackgroundJobs()
+
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("POST /reprocess?async=true status = %d, want 202 (body: %s)", rec.Code, rec.Body.String())
+		}
+		if got := spy.statCalls.Load(); got != 1 {
+			t.Errorf("StatWAV calls = %d, want 1", got)
+		}
+		if got := spy.downloadCalls.Load(); got != 0 {
+			t.Errorf("DownloadWAV calls = %d, want 0", got)
+		}
+		mu.Lock()
+		body := append([]byte(nil), (*captured)...)
+		mu.Unlock()
+		assertGeminiUsedGCSURI(t, body, wantURI)
+	})
+
+	t.Run("gcs_missing_object_returns_404", func(t *testing.T) {
+		spy := &reprocessSpyAudioStore{
+			statErr: fmt.Errorf("%w: audio object not found: %w", ErrAudioNotFound, storage.ErrObjectNotExist),
+		}
+		_, handler, _, _ := newReprocessHarness(t, spy, &Session{
+			ID:       "sess_gcs_404",
+			OwnerUID: "dev-user-uid",
+			Status:   StatusCompleted,
+			HasAudio: true,
+			AudioURL: "gs://test-bucket/sessions/sess_gcs_404/audio.wav",
+		})
+
+		req := httptest.NewRequest(http.MethodPost, "/api/sessions/sess_gcs_404/reprocess", nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("POST /reprocess missing GCS status = %d, want 404 (body: %s)", rec.Code, rec.Body.String())
+		}
+		if strings.TrimSpace(rec.Body.String()) != "audio not found" {
+			t.Errorf("body = %q, want %q", strings.TrimSpace(rec.Body.String()), "audio not found")
+		}
+		if got := spy.statCalls.Load(); got != 1 {
+			t.Errorf("StatWAV calls = %d, want 1", got)
+		}
+		if got := spy.downloadCalls.Load(); got != 0 {
+			t.Errorf("DownloadWAV calls = %d, want 0", got)
+		}
+	})
+
+	t.Run("gcs_backend_stat_error_returns_500_sanitized", func(t *testing.T) {
+		spy := &reprocessSpyAudioStore{
+			statErr: errors.New("failed fetching attrs for sessions/sess_gcs_err/audio.wav: gs://secret-bucket permission denied"),
+		}
+		_, handler, _, _ := newReprocessHarness(t, spy, &Session{
+			ID:       "sess_gcs_err",
+			OwnerUID: "dev-user-uid",
+			Status:   StatusCompleted,
+			HasAudio: true,
+			AudioURL: "gs://secret-bucket/sessions/sess_gcs_err/audio.wav",
+		})
+
+		req := httptest.NewRequest(http.MethodPost, "/api/sessions/sess_gcs_err/reprocess", nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("POST /reprocess stat error status = %d, want 500 (body: %s)", rec.Code, rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), "secret-bucket") {
+			t.Errorf("response body leaked internal GCS details: %q", rec.Body.String())
+		}
+		if got := spy.statCalls.Load(); got != 1 {
+			t.Errorf("StatWAV calls = %d, want 1", got)
+		}
+		if got := spy.downloadCalls.Load(); got != 0 {
+			t.Errorf("DownloadWAV calls = %d, want 0", got)
+		}
+	})
+
+	t.Run("gcs_object_under_44_bytes_returns_500", func(t *testing.T) {
+		spy := &reprocessSpyAudioStore{
+			statSize:    43,
+			hasStatSize: true,
+		}
+		_, handler, _, _ := newReprocessHarness(t, spy, &Session{
+			ID:       "sess_gcs_small",
+			OwnerUID: "dev-user-uid",
+			Status:   StatusCompleted,
+			HasAudio: true,
+			AudioURL: "gs://test-bucket/sessions/sess_gcs_small/audio.wav",
+		})
+
+		req := httptest.NewRequest(http.MethodPost, "/api/sessions/sess_gcs_small/reprocess", nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("POST /reprocess small GCS object status = %d, want 500 (body: %s)", rec.Code, rec.Body.String())
+		}
+		if strings.TrimSpace(rec.Body.String()) != "stored audio is invalid or unreadable" {
+			t.Errorf("body = %q, want %q", strings.TrimSpace(rec.Body.String()), "stored audio is invalid or unreadable")
+		}
+		if got := spy.statCalls.Load(); got != 1 {
+			t.Errorf("StatWAV calls = %d, want 1", got)
+		}
+		if got := spy.downloadCalls.Load(); got != 0 {
+			t.Errorf("DownloadWAV calls = %d, want 0", got)
+		}
+	})
+
+	t.Run("memory_session_still_calls_download_wav", func(t *testing.T) {
+		smallWAV := buildPCM16WAV(make([]byte, 3200), 16000, 1)
+		spy := &reprocessSpyAudioStore{payload: smallWAV}
+		_, handler, captured, mu := newReprocessHarness(t, spy, &Session{
+			ID:         "sess_mem_reprocess",
+			OwnerUID:   "dev-user-uid",
+			Status:     StatusCompleted,
+			HasAudio:   true,
+			AudioURL:   "memory://sessions/sess_mem_reprocess/audio.wav",
+			AudioBytes: int64(len(smallWAV)),
+		})
+
+		req := httptest.NewRequest(http.MethodPost, "/api/sessions/sess_mem_reprocess/reprocess?summary=false", nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /reprocess memory session status = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+		}
+		if got := spy.downloadCalls.Load(); got != 1 {
+			t.Errorf("DownloadWAV calls = %d, want 1", got)
+		}
+		if got := spy.statCalls.Load(); got != 0 {
+			t.Errorf("StatWAV calls = %d, want 0", got)
+		}
+		mu.Lock()
+		body := append([]byte(nil), (*captured)...)
+		mu.Unlock()
+		var payload struct {
+			Input []struct {
+				Type string `json:"type"`
+				URI  string `json:"uri"`
+				Data string `json:"data"`
+			} `json:"input"`
+		}
+		if err := json.Unmarshal(body, &payload); err != nil {
+			t.Fatalf("failed to unmarshal Gemini request body: %v", err)
+		}
+		foundInline := false
+		for _, item := range payload.Input {
+			if item.Type == "audio" {
+				if item.URI != "" {
+					t.Errorf("memory session unexpectedly sent URI %q", item.URI)
+				}
+				if item.Data == "" {
+					t.Errorf("memory session expected inline base64 audio data, got empty")
+				} else {
+					foundInline = true
+				}
+			}
+		}
+		if !foundInline {
+			t.Errorf("memory session missing inline audio input in Gemini request")
+		}
+	})
+}
+
