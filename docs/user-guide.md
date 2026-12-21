@@ -31,7 +31,7 @@ Omi-Pixel connects your [Omi](https://www.omi.me/) wearable directly to your Goo
    - `make setup` automatically enables `firebase.googleapis.com`, attaches Firebase to your GCP project, locates or creates a Firebase Web App, and writes `FIREBASE_API_KEY`, `FIREBASE_APP_ID`, and `FIREBASE_MESSAGING_SENDER_ID` into `infra/.env`.
    - Enable the **Google** sign-in provider once in Firebase Console (Build > Authentication > Sign-in method).
    - `make release` automatically adds your deployed Cloud Run hostname (`*.a.run.app`) to **Firebase Console > Authentication > Settings > Authorized domains** (or prints a clear fallback warning with the exact Console link if your IAM role restricts patching).
-   - *(Optional — Local Flutter APK Builds Only)*: Run `make configure-firebase` to generate `app/lib/firebase_options.dart` and `app/android/app/google-services.json` for both `android` and `web` platforms.
+   - *(Optional — Local Flutter APK Builds Only)*: Run `make configure-firebase` to generate `app/lib/firebase_options.local.dart` and `app/android/app/google-services.json` for both `android` and `web` platforms.
 3. **Hardware**: An [Omi](https://www.omi.me/) DevKit or CV1 wearable powered on and charged, and a Google Pixel phone with Developer Options / USB Debugging enabled.
 
 ---
@@ -69,8 +69,8 @@ Run `make help` at any time for a summary. All targets automatically load variab
 | `make run-local-noauth` | `PORT=8080` | Starts Go backend locally in isolated offline mode (`AUTH_DISABLED=true`, in-memory stores; ignores `infra/.env` cloud vars) |
 | `make adb-reverse` | `PORT=8080` | Forwards `tcp:<PORT>` from a USB-connected Pixel to your local dev server |
 | `make run-app` | `FIREBASE_ANDROID_*` (from `infra/.env`) | Launches the Flutter companion app in debug mode on a connected Android device |
-| `make configure-firebase` | `GOOGLE_CLOUD_PROJECT` | *(Optional, local mobile builds only)* Runs `flutterfire configure --platforms=android,web` inside `app/` and auto-syncs keys to `infra/.env` |
-| `make sync-firebase-env` | — | Extracts Web & Android keys from `app/lib/firebase_options.dart` into `infra/.env` |
+| `make configure-firebase` | `GOOGLE_CLOUD_PROJECT` | *(Optional, local mobile builds only)* Runs `flutterfire configure --platforms=android,web --out=lib/firebase_options.local.dart` inside `app/` and auto-syncs keys to `infra/.env` |
+| `make sync-firebase-env` | — | Extracts Web & Android keys from `app/lib/firebase_options.local.dart` into `infra/.env` |
 
 #### User Authorization
 | Target | Parameters / Env Vars | Description |
@@ -119,7 +119,7 @@ No local Flutter, Dart, or Go installation is required — only `gcloud` and `cu
 
 3. **Enable Google Sign-In (One-Time)**:
    - Enable the **Google** sign-in provider in Firebase Console: `https://console.firebase.google.com/project/<your-project-id>/authentication/providers`
-   - *(Optional — Local Mobile Builds Only)*: If you plan to build the Android APK locally with Flutter instead of using the pre-built APK below, run `make configure-firebase` to also generate `app/lib/firebase_options.dart` and `app/android/app/google-services.json`.
+   - *(Optional — Local Mobile Builds Only)*: If you plan to build the Android APK locally with Flutter instead of using the pre-built APK below, run `make configure-firebase` to also generate `app/lib/firebase_options.local.dart` and `app/android/app/google-services.json`.
 
 4. **Run Preflight, Deploy, Authorize Domain & Verify**:
    ```bash
