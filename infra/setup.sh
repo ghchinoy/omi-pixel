@@ -89,7 +89,16 @@ gcloud firestore indexes composite create \
   --collection-group=omi_sessions \
   --field-config=field-path=owner_uid,order=ascending \
   --field-config=field-path=created_at,order=descending \
-  --quiet 2>/dev/null || echo "==> Firestore composite index on 'omi_sessions' already exists or is building."
+  --quiet 2>/dev/null || echo "==> Firestore composite index on 'omi_sessions' (owner_uid, created_at) already exists or is building."
+
+echo "==> Ensuring Firestore composite index on 'omi_sessions' (shared_with CONTAINS, created_at DESC)..."
+gcloud firestore indexes composite create \
+  --database="${DATABASE}" \
+  --project="${GOOGLE_CLOUD_PROJECT}" \
+  --collection-group=omi_sessions \
+  --field-config=field-path=shared_with,array-config=contains \
+  --field-config=field-path=created_at,order=descending \
+  --quiet 2>/dev/null || echo "==> Firestore composite index on 'omi_sessions' (shared_with, created_at) already exists or is building."
 
 echo "==> Checking Google Cloud Storage bucket '${BUCKET}'..."
 if ! gcloud storage buckets describe "gs://${BUCKET}" --project="${GOOGLE_CLOUD_PROJECT}" >/dev/null 2>&1; then
