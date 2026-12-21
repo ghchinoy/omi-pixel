@@ -18,7 +18,13 @@ endif
 FIREBASE_API_KEY ?=
 FIREBASE_APP_ID ?=
 FIREBASE_ANDROID_API_KEY ?= $(FIREBASE_API_KEY)
+ifeq ($(strip $(FIREBASE_ANDROID_API_KEY)),)
+  FIREBASE_ANDROID_API_KEY := $(FIREBASE_API_KEY)
+endif
 FIREBASE_ANDROID_APP_ID ?= $(FIREBASE_APP_ID)
+ifeq ($(strip $(FIREBASE_ANDROID_APP_ID)),)
+  FIREBASE_ANDROID_APP_ID := $(FIREBASE_APP_ID)
+endif
 FIREBASE_MESSAGING_SENDER_ID ?=
 PORT ?= 8080
 
@@ -79,14 +85,11 @@ run-local:
 	PORT=$(PORT) \
 	go run .
 
-## run-local-noauth: Run Go backend locally in offline bypass mode (AUTH_DISABLED=true)
+## run-local-noauth: Run Go backend locally in isolated offline mode (AUTH_DISABLED=true, in-memory stores)
 run-local-noauth:
-	@echo "==> Starting Omi-Pixel service on port $(PORT) (AUTH_DISABLED=true)..."
+	@echo "==> Starting Omi-Pixel service on port $(PORT) (Offline mode: AUTH_DISABLED=true, in-memory stores)..."
 	cd service && \
-	GOOGLE_CLOUD_PROJECT=$(GOOGLE_CLOUD_PROJECT) \
-	GOOGLE_CLOUD_LOCATION=$(GOOGLE_CLOUD_LOCATION) \
-	FIRESTORE_DATABASE=$(FIRESTORE_DATABASE) \
-	GCS_BUCKET=$(GCS_BUCKET) \
+	unset GOOGLE_CLOUD_PROJECT FIRESTORE_DATABASE GCS_BUCKET GOOGLE_APPLICATION_CREDENTIALS FIREBASE_API_KEY FIREBASE_APP_ID FIREBASE_MESSAGING_SENDER_ID FIREBASE_AUTH_DOMAIN FIREBASE_STORAGE_BUCKET && \
 	AUTH_DISABLED=true \
 	PORT=$(PORT) \
 	go run .
@@ -170,7 +173,7 @@ analyze:
 ## doctor-app: Verify Flutter, ADB, and Firebase config readiness for building/installing the Pixel app
 doctor-app:
 	@echo "==> Checking Pixel mobile app build readiness..."
-	@command -v flutter >/dev/null 2>&1 && echo "✓ flutter: $$(flutter --version | head -n 1)" || { echo "✗ flutter not found (install Flutter 3.44+ / Dart 3.12+)"; exit 1; }
+	@command -v flutter >/dev/null 2>&1 && echo "✓ flutter: $$(flutter --version | head -n 1)" || { echo "✗ flutter not found (install Flutter 3.50+ / Dart 3.14+)"; exit 1; }
 	@command -v adb >/dev/null 2>&1 && echo "✓ adb: $$(adb version | head -n 1)" || echo "! adb not found (needed only for USB/wireless Pixel sideloading)"
 	@if command -v adb >/dev/null 2>&1; then \
 		DEV_COUNT=$$(adb devices | awk 'NR>1 && $$2=="device" {c++} END {print c+0}'); \

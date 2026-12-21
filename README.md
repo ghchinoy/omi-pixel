@@ -99,7 +99,7 @@ make authorize EMAIL=teammate@gmail.com
 For **local development** over USB (with or without Firebase Auth):
 
 ```bash
-# Start Go backend locally (or `make run-local-noauth` for zero-config offline mode)
+# Start Go backend locally (or `make run-local-noauth` for isolated zero-config offline mode with in-memory stores)
 make run-local
 
 # In a second terminal, forward port 8080 from your Pixel to your Mac
