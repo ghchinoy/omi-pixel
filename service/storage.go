@@ -21,6 +21,7 @@ func isAudioNotFoundError(err error) bool {
 // AudioStore defines the interface for persisting and retrieving recorded session WAV audio.
 type AudioStore interface {
 	UploadWAV(ctx context.Context, sessionID string, wavBytes []byte) (string, error)
+	StatWAV(ctx context.Context, sessionID string) (int64, error)
 	DownloadWAV(ctx context.Context, sessionID string) (io.ReadCloser, int64, error)
 	DeleteWAV(ctx context.Context, sessionID string) error
 	Close() error
@@ -76,6 +77,24 @@ func (g *GCSStore) UploadWAV(ctx context.Context, sessionID string, wavBytes []b
 	gsURI := fmt.Sprintf("gs://%s/%s", g.bucket, objectPath)
 	log.Printf("[GCSStore] Uploaded %d bytes to %s", len(wavBytes), gsURI)
 	return gsURI, nil
+}
+
+// StatWAV fetches object metadata for gs://{bucket}/sessions/{sessionID}/audio.wav without downloading its contents.
+func (g *GCSStore) StatWAV(ctx context.Context, sessionID string) (int64, error) {
+	if g == nil || g.client == nil {
+		return 0, fmt.Errorf("gcs store is not initialized")
+	}
+
+	objectPath := fmt.Sprintf("sessions/%s/audio.wav", sessionID)
+	attrs, err := g.client.Bucket(g.bucket).Object(objectPath).Attrs(ctx)
+	if err != nil {
+		if errors.Is(err, storage.ErrObjectNotExist) {
+			return 0, fmt.Errorf("%w: audio object not found: %w", ErrAudioNotFound, err)
+		}
+		return 0, fmt.Errorf("failed fetching attrs for %s: %w", objectPath, err)
+	}
+
+	return attrs.Size, nil
 }
 
 // DownloadWAV opens a reader for gs://{bucket}/sessions/{sessionID}/audio.wav
@@ -144,6 +163,17 @@ func (n *NoopAudioStore) UploadWAV(_ context.Context, sessionID string, wavBytes
 	copy(copied, wavBytes)
 	n.files[sessionID] = copied
 	return fmt.Sprintf("memory://sessions/%s/audio.wav", sessionID), nil
+}
+
+func (n *NoopAudioStore) StatWAV(_ context.Context, sessionID string) (int64, error) {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	if n.files != nil {
+		if data, ok := n.files[sessionID]; ok {
+			return int64(len(data)), nil
+		}
+	}
+	return 0, fmt.Errorf("%w in memory store", ErrAudioNotFound)
 }
 
 func (n *NoopAudioStore) DownloadWAV(_ context.Context, sessionID string) (io.ReadCloser, int64, error) {
