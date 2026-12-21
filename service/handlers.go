@@ -579,6 +579,13 @@ func (s *Server) runDiarizationAndPersist(
 		_ = s.store.SaveSession(ctx, session)
 		return nil, err
 	}
+	if len(diarized.Segments) > maxSegmentsPerSession {
+		err := fmt.Errorf("diarization produced %d segments (limit %d): %w", len(diarized.Segments), maxSegmentsPerSession, ErrTooManySegments)
+		log.Printf("Gemini diarization exceeded segment limit for session %s: %v", session.ID, err)
+		session.Status = StatusFailed
+		_ = s.store.SaveSession(ctx, session)
+		return nil, err
+	}
 
 	now := time.Now().UTC()
 	session.Status = StatusCompleted
@@ -727,6 +734,10 @@ func (s *Server) handleSaveSegments(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid request body", http.StatusBadRequest)
 		return
 	}
+	if len(req.Segments) > maxSegmentsPerSession {
+		http.Error(w, fmt.Sprintf("too many segments: %d exceeds maximum of %d", len(req.Segments), maxSegmentsPerSession), http.StatusRequestEntityTooLarge)
+		return
+	}
 
 	targetStatus := StatusCompleted
 	if req.Status == StatusFailed {
@@ -768,6 +779,10 @@ func (s *Server) handleSaveSegments(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.store.SaveSegments(ctx, id, req.Segments); err != nil {
+		if errors.Is(err, ErrTooManySegments) {
+			http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
+			return
+		}
 		log.Printf("Failed to save segments for session %s: %v", id, err)
 		http.Error(w, "failed to save segments", http.StatusInternalServerError)
 		return
