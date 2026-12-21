@@ -3,21 +3,27 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
 
+import '../models/backend_access_status.dart';
 import '../models/device.dart';
 import '../models/session.dart';
+import '../services/auth_service.dart';
 import '../services/ble_service.dart';
 import '../services/recording_file_store.dart';
 import '../services/session_manager.dart';
 import '../services/settings_service.dart';
 import '../theme/lustrous_theme.dart';
 import 'live_screen.dart';
+import 'login_screen.dart';
 import 'session_detail_screen.dart';
 import 'settings_screen.dart';
 import 'setup_wizard_screen.dart';
 import 'widgets/selectable_option_card.dart';
 
 class HomeScreen extends StatefulWidget {
-  const HomeScreen({super.key});
+  @visibleForTesting
+  final bool autoRefreshOnInit;
+
+  const HomeScreen({super.key, this.autoRefreshOnInit = true});
 
   @override
   State<HomeScreen> createState() => _HomeScreenState();
@@ -31,7 +37,9 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void initState() {
     super.initState();
-    SessionManager.instance.refreshSessions();
+    if (widget.autoRefreshOnInit) {
+      SessionManager.instance.refreshSessions();
+    }
     BleService.instance.tryReconnectLastDevice();
     _diarizationDoneSub = SessionManager.instance.diarizationCompletedStream.listen((session) {
       if (!mounted) return;
@@ -137,12 +145,7 @@ class _HomeScreenState extends State<HomeScreen> {
           IconButton(
             icon: const Icon(Icons.settings),
             tooltip: 'Settings',
-            onPressed: () {
-              Navigator.push(
-                context,
-                MaterialPageRoute(builder: (_) => const SettingsScreen()),
-              );
-            },
+            onPressed: _openSettingsScreen,
           ),
         ],
       ),
@@ -167,6 +170,9 @@ class _HomeScreenState extends State<HomeScreen> {
 
             const SizedBox(height: 24),
 
+            // Auth / Allowlist Status Banner (Firebase mode only)
+            _buildAuthStatusBanner(context),
+
             // Recent Sessions Header
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -188,44 +194,86 @@ class _HomeScreenState extends State<HomeScreen> {
             const SizedBox(height: 8),
 
             // Sessions Stream List
-            StreamBuilder<Set<String>>(
-              stream: SessionManager.instance.diarizingSessionsStream,
-              initialData: SessionManager.instance.activeDiarizingSessions,
-              builder: (context, _) {
-                return StreamBuilder<List<Session>>(
-                  stream: SessionManager.instance.sessionsStream,
-                  initialData: SessionManager.instance.cachedSessions,
-                  builder: (context, snapshot) {
-                    final sessions = snapshot.data ?? [];
+            ValueListenableBuilder<String>(
+              valueListenable: SettingsService.instance.cloudRunUrlNotifier,
+              builder: (context, cloudRunUrl, _) {
+                return ValueListenableBuilder<BackendAuthMode>(
+                  valueListenable: AuthService.instance.authModeNotifier,
+                  builder: (context, authMode, _) {
+                    return StreamBuilder<BackendAccessStatus>(
+                      stream: SessionManager.instance.backendAccessStatusStream,
+                      initialData: SessionManager.instance.backendAccessStatus,
+                      builder: (context, accessSnap) {
+                        final accessStatus =
+                            accessSnap.data ?? const BackendAccessStatus.unknown();
+                        final isFirebaseMode = cloudRunUrl.isNotEmpty &&
+                            authMode == BackendAuthMode.firebaseConfigured;
+                        final isSignedOutInFirebase = isFirebaseMode &&
+                            !accessStatus.isAuthorized &&
+                            !AuthService.instance.isSignedIn;
+                        final authBlocked = isFirebaseMode &&
+                            (accessStatus.isAuthBlocked || isSignedOutInFirebase);
 
-                    if (sessions.isEmpty) {
-                      return Container(
-                        padding: const EdgeInsets.all(32.0),
-                        alignment: Alignment.center,
-                        child: Column(
-                          children: [
-                            Icon(
-                              Icons.speaker_notes_off,
-                              size: 48,
-                              color: theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.4),
-                            ),
-                            const SizedBox(height: 12),
-                            Text(
-                              'No conversations recorded yet.',
-                              style: TextStyle(color: theme.colorScheme.onSurfaceVariant),
-                            ),
-                            const SizedBox(height: 4),
-                            Text(
-                              'Tap "Start Conversation" to record and diarize.',
-                              style: TextStyle(color: theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.7), fontSize: 13),
-                            ),
-                          ],
-                        ),
-                      );
-                    }
+                        return StreamBuilder<Set<String>>(
+                          stream: SessionManager.instance.diarizingSessionsStream,
+                          initialData: SessionManager.instance.activeDiarizingSessions,
+                          builder: (context, _) {
+                            return StreamBuilder<List<Session>>(
+                              stream: SessionManager.instance.sessionsStream,
+                              initialData: SessionManager.instance.cachedSessions,
+                              builder: (context, snapshot) {
+                                final sessions = snapshot.data ?? [];
 
-                    return Column(
-                      children: sessions.map((s) => _buildSessionCard(context, s)).toList(),
+                                if (sessions.isEmpty) {
+                                  final emptyTitle = authBlocked
+                                      ? (accessStatus.isForbidden
+                                          ? 'Account not yet authorized.'
+                                          : 'Sign in to load your conversations.')
+                                      : 'No conversations recorded yet.';
+                                  final emptySubtitle = authBlocked
+                                      ? (accessStatus.isForbidden
+                                          ? 'Authorize your account above, then tap Retry.'
+                                          : 'You can still record locally via BLE and sync after signing in.')
+                                      : 'Tap "Start Conversation" to record and diarize.';
+                                  return Container(
+                                    padding: const EdgeInsets.all(32.0),
+                                    alignment: Alignment.center,
+                                    child: Column(
+                                      children: [
+                                        Icon(
+                                          authBlocked ? Icons.lock_outline : Icons.speaker_notes_off,
+                                          size: 48,
+                                          color: theme.colorScheme.onSurfaceVariant
+                                              .withValues(alpha: 0.4),
+                                        ),
+                                        const SizedBox(height: 12),
+                                        Text(
+                                          emptyTitle,
+                                          style: TextStyle(color: theme.colorScheme.onSurfaceVariant),
+                                        ),
+                                        const SizedBox(height: 4),
+                                        Text(
+                                          emptySubtitle,
+                                          textAlign: TextAlign.center,
+                                          style: TextStyle(
+                                            color: theme.colorScheme.onSurfaceVariant
+                                                .withValues(alpha: 0.7),
+                                            fontSize: 13,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  );
+                                }
+
+                                return Column(
+                                  children: sessions.map((s) => _buildSessionCard(context, s)).toList(),
+                                );
+                              },
+                            );
+                          },
+                        );
+                      },
                     );
                   },
                 );
@@ -234,6 +282,280 @@ class _HomeScreenState extends State<HomeScreen> {
           ],
         ),
       ),
+    );
+  }
+
+  Future<void> _openLoginScreen() async {
+    await Navigator.push(
+      context,
+      MaterialPageRoute(builder: (_) => const LoginScreen()),
+    );
+    if (!mounted) return;
+    await SessionManager.instance.refreshSessions();
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _openSettingsScreen() async {
+    await Navigator.push(
+      context,
+      MaterialPageRoute(builder: (_) => const SettingsScreen()),
+    );
+    if (!mounted) return;
+    await SessionManager.instance.refreshSessions();
+    if (mounted) setState(() {});
+  }
+
+  Widget _buildAuthStatusBanner(BuildContext context) {
+    final theme = Theme.of(context);
+    final lustrous = LustrousColors.of(context);
+
+    return ValueListenableBuilder<String>(
+      valueListenable: SettingsService.instance.cloudRunUrlNotifier,
+      builder: (context, cloudRunUrl, _) {
+        if (cloudRunUrl.isEmpty) {
+          return const SizedBox.shrink();
+        }
+        return ValueListenableBuilder<BackendAuthMode>(
+          valueListenable: AuthService.instance.authModeNotifier,
+          builder: (context, authMode, _) {
+            // Never show sign-in or allowlist banners in Local No-Auth Mode
+            if (authMode != BackendAuthMode.firebaseConfigured) {
+              return const SizedBox.shrink();
+            }
+            return StreamBuilder<BackendAccessStatus>(
+              stream: SessionManager.instance.backendAccessStatusStream,
+              initialData: SessionManager.instance.backendAccessStatus,
+              builder: (context, accessSnap) {
+                final status = accessSnap.data ?? const BackendAccessStatus.unknown();
+
+                // 1. HTTP 403 Forbidden (authenticated, not on allowlist)
+                if (status.isForbidden) {
+                  final email = status.email ?? AuthService.instance.currentUser?.email ?? '';
+                  final command = status.authorizeCommand;
+                  return Padding(
+                    padding: const EdgeInsets.only(bottom: 16.0),
+                    child: Card(
+                      color: lustrous.dangerContainer.withValues(alpha: 0.4),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14),
+                        side: BorderSide(color: lustrous.danger.withValues(alpha: 0.55)),
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.all(14.0),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                Icon(Icons.gpp_bad_outlined, color: lustrous.danger, size: 22),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                    'Access Denied — Not Allowlisted',
+                                    style: theme.textTheme.titleSmall?.copyWith(
+                                      fontWeight: FontWeight.bold,
+                                      color: lustrous.onDangerContainer,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 6),
+                            Text(
+                              'Your account (${email.isNotEmpty ? email : 'signed-in user'}) is not on the authorized users allowlist. Run:',
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: theme.colorScheme.onSurface,
+                              ),
+                            ),
+                            const SizedBox(height: 8),
+                            Container(
+                              width: double.infinity,
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                              decoration: BoxDecoration(
+                                color: theme.colorScheme.surfaceContainerHighest,
+                                borderRadius: BorderRadius.circular(8),
+                                border: Border.all(color: theme.colorScheme.outlineVariant),
+                              ),
+                              child: SelectableText(
+                                command,
+                                style: const TextStyle(
+                                  fontFamily: 'monospace',
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(height: 10),
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 6,
+                              children: [
+                                FilledButton.tonalIcon(
+                                  onPressed: () async {
+                                    await Clipboard.setData(ClipboardData(text: command));
+                                    if (!context.mounted) return;
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      const SnackBar(
+                                        content: Text('Copied allowlist command to clipboard'),
+                                        duration: Duration(seconds: 2),
+                                      ),
+                                    );
+                                  },
+                                  icon: const Icon(Icons.copy, size: 16),
+                                  label: const Text('Copy Command'),
+                                ),
+                                OutlinedButton.icon(
+                                  onPressed: () => SessionManager.instance.refreshSessions(),
+                                  icon: const Icon(Icons.refresh, size: 16),
+                                  label: const Text('Retry'),
+                                ),
+                                TextButton(
+                                  onPressed: _openSettingsScreen,
+                                  child: const Text('Settings'),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  );
+                }
+
+                // 2. HTTP 401 Unauthenticated (token expired / rejected after retry)
+                if (status.isUnauthenticated && status.statusCode == 401) {
+                  return Padding(
+                    padding: const EdgeInsets.only(bottom: 16.0),
+                    child: Card(
+                      color: lustrous.warningContainer.withValues(alpha: 0.45),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14),
+                        side: BorderSide(color: lustrous.warning.withValues(alpha: 0.55)),
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.all(14.0),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                Icon(Icons.lock_clock_outlined, color: lustrous.warning, size: 22),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                    'Re-sign In Required',
+                                    style: theme.textTheme.titleSmall?.copyWith(
+                                      fontWeight: FontWeight.bold,
+                                      color: lustrous.onWarningContainer,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 6),
+                            Text(
+                              status.message ??
+                                  'Your session expired or was rejected by the backend (HTTP 401). Sign in again to sync conversations.',
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: theme.colorScheme.onSurface,
+                              ),
+                            ),
+                            const SizedBox(height: 10),
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 6,
+                              children: [
+                                FilledButton.icon(
+                                  onPressed: _openLoginScreen,
+                                  icon: const Icon(Icons.login, size: 16),
+                                  label: const Text('Sign In'),
+                                ),
+                                OutlinedButton.icon(
+                                  onPressed: () => SessionManager.instance.refreshSessions(),
+                                  icon: const Icon(Icons.refresh, size: 16),
+                                  label: const Text('Retry'),
+                                ),
+                                TextButton(
+                                  onPressed: _openSettingsScreen,
+                                  child: const Text('Settings'),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  );
+                }
+
+                // 3. Signed out in Firebase mode
+                if (!status.isAuthorized &&
+                    (!AuthService.instance.isSignedIn || status.isUnauthenticated)) {
+                  return Padding(
+                    padding: const EdgeInsets.only(bottom: 16.0),
+                    child: Card(
+                      color: theme.colorScheme.primaryContainer.withValues(alpha: 0.45),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14),
+                        side: BorderSide(color: theme.colorScheme.primary.withValues(alpha: 0.4)),
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.all(14.0),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                Icon(Icons.account_circle_outlined,
+                                    color: theme.colorScheme.primary, size: 22),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                    'Sign In Required',
+                                    style: theme.textTheme.titleSmall?.copyWith(
+                                      fontWeight: FontWeight.bold,
+                                      color: theme.colorScheme.onPrimaryContainer,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 6),
+                            Text(
+                              'Sign in with your allowlisted Google account to sync and view conversations from Cloud Run.',
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: theme.colorScheme.onSurfaceVariant,
+                              ),
+                            ),
+                            const SizedBox(height: 10),
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 6,
+                              children: [
+                                FilledButton.icon(
+                                  onPressed: _openLoginScreen,
+                                  icon: const Icon(Icons.login, size: 16),
+                                  label: const Text('Sign In'),
+                                ),
+                                TextButton(
+                                  onPressed: _openSettingsScreen,
+                                  child: const Text('Settings'),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  );
+                }
+
+                return const SizedBox.shrink();
+              },
+            );
+          },
+        );
+      },
     );
   }
 
