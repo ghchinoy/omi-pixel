@@ -64,7 +64,9 @@ class _OmiRecordingTaskHandler extends TaskHandler {
 
 class SessionManager with WidgetsBindingObserver {
   static final SessionManager instance = SessionManager._();
-  SessionManager._();
+  SessionManager._() {
+    AuthService.instance.addSessionInvalidatedListener(clearCachedSessions);
+  }
 
   bool _lifecycleObserverRegistered = false;
   AppLifecycleState? _lastLifecycleState;

@@ -144,12 +144,7 @@ class _HomeScreenState extends State<HomeScreen> {
           IconButton(
             icon: const Icon(Icons.settings),
             tooltip: 'Settings',
-            onPressed: () {
-              Navigator.push(
-                context,
-                MaterialPageRoute(builder: (_) => const SettingsScreen()),
-              );
-            },
+            onPressed: _openSettingsScreen,
           ),
         ],
       ),
@@ -198,72 +193,84 @@ class _HomeScreenState extends State<HomeScreen> {
             const SizedBox(height: 8),
 
             // Sessions Stream List
-            StreamBuilder<BackendAccessStatus>(
-              stream: SessionManager.instance.backendAccessStatusStream,
-              initialData: SessionManager.instance.backendAccessStatus,
-              builder: (context, accessSnap) {
-                final accessStatus = accessSnap.data ?? const BackendAccessStatus.unknown();
-                final isFirebaseMode =
-                    SettingsService.instance.cloudRunUrl.isNotEmpty &&
-                    AuthService.instance.authMode == BackendAuthMode.firebaseConfigured;
-                final isSignedOutInFirebase = isFirebaseMode &&
-                    !accessStatus.isAuthorized &&
-                    !AuthService.instance.isSignedIn;
-                final authBlocked = isFirebaseMode &&
-                    (accessStatus.isAuthBlocked || isSignedOutInFirebase);
+            ValueListenableBuilder<String>(
+              valueListenable: SettingsService.instance.cloudRunUrlNotifier,
+              builder: (context, cloudRunUrl, _) {
+                return ValueListenableBuilder<BackendAuthMode>(
+                  valueListenable: AuthService.instance.authModeNotifier,
+                  builder: (context, authMode, _) {
+                    return StreamBuilder<BackendAccessStatus>(
+                      stream: SessionManager.instance.backendAccessStatusStream,
+                      initialData: SessionManager.instance.backendAccessStatus,
+                      builder: (context, accessSnap) {
+                        final accessStatus =
+                            accessSnap.data ?? const BackendAccessStatus.unknown();
+                        final isFirebaseMode = cloudRunUrl.isNotEmpty &&
+                            authMode == BackendAuthMode.firebaseConfigured;
+                        final isSignedOutInFirebase = isFirebaseMode &&
+                            !accessStatus.isAuthorized &&
+                            !AuthService.instance.isSignedIn;
+                        final authBlocked = isFirebaseMode &&
+                            (accessStatus.isAuthBlocked || isSignedOutInFirebase);
 
-                return StreamBuilder<Set<String>>(
-                  stream: SessionManager.instance.diarizingSessionsStream,
-                  initialData: SessionManager.instance.activeDiarizingSessions,
-                  builder: (context, _) {
-                    return StreamBuilder<List<Session>>(
-                      stream: SessionManager.instance.sessionsStream,
-                      initialData: SessionManager.instance.cachedSessions,
-                      builder: (context, snapshot) {
-                        final sessions = snapshot.data ?? [];
+                        return StreamBuilder<Set<String>>(
+                          stream: SessionManager.instance.diarizingSessionsStream,
+                          initialData: SessionManager.instance.activeDiarizingSessions,
+                          builder: (context, _) {
+                            return StreamBuilder<List<Session>>(
+                              stream: SessionManager.instance.sessionsStream,
+                              initialData: SessionManager.instance.cachedSessions,
+                              builder: (context, snapshot) {
+                                final sessions = snapshot.data ?? [];
 
-                        if (sessions.isEmpty) {
-                          final emptyTitle = authBlocked
-                              ? (accessStatus.isForbidden
-                                  ? 'Account not yet authorized.'
-                                  : 'Sign in to load your conversations.')
-                              : 'No conversations recorded yet.';
-                          final emptySubtitle = authBlocked
-                              ? (accessStatus.isForbidden
-                                  ? 'Authorize your account above, then tap Retry.'
-                                  : 'You can still record locally via BLE and sync after signing in.')
-                              : 'Tap "Start Conversation" to record and diarize.';
-                          return Container(
-                            padding: const EdgeInsets.all(32.0),
-                            alignment: Alignment.center,
-                            child: Column(
-                              children: [
-                                Icon(
-                                  authBlocked ? Icons.lock_outline : Icons.speaker_notes_off,
-                                  size: 48,
-                                  color: theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.4),
-                                ),
-                                const SizedBox(height: 12),
-                                Text(
-                                  emptyTitle,
-                                  style: TextStyle(color: theme.colorScheme.onSurfaceVariant),
-                                ),
-                                const SizedBox(height: 4),
-                                Text(
-                                  emptySubtitle,
-                                  textAlign: TextAlign.center,
-                                  style: TextStyle(
-                                    color: theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.7),
-                                    fontSize: 13,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          );
-                        }
+                                if (sessions.isEmpty) {
+                                  final emptyTitle = authBlocked
+                                      ? (accessStatus.isForbidden
+                                          ? 'Account not yet authorized.'
+                                          : 'Sign in to load your conversations.')
+                                      : 'No conversations recorded yet.';
+                                  final emptySubtitle = authBlocked
+                                      ? (accessStatus.isForbidden
+                                          ? 'Authorize your account above, then tap Retry.'
+                                          : 'You can still record locally via BLE and sync after signing in.')
+                                      : 'Tap "Start Conversation" to record and diarize.';
+                                  return Container(
+                                    padding: const EdgeInsets.all(32.0),
+                                    alignment: Alignment.center,
+                                    child: Column(
+                                      children: [
+                                        Icon(
+                                          authBlocked ? Icons.lock_outline : Icons.speaker_notes_off,
+                                          size: 48,
+                                          color: theme.colorScheme.onSurfaceVariant
+                                              .withValues(alpha: 0.4),
+                                        ),
+                                        const SizedBox(height: 12),
+                                        Text(
+                                          emptyTitle,
+                                          style: TextStyle(color: theme.colorScheme.onSurfaceVariant),
+                                        ),
+                                        const SizedBox(height: 4),
+                                        Text(
+                                          emptySubtitle,
+                                          textAlign: TextAlign.center,
+                                          style: TextStyle(
+                                            color: theme.colorScheme.onSurfaceVariant
+                                                .withValues(alpha: 0.7),
+                                            fontSize: 13,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  );
+                                }
 
-                        return Column(
-                          children: sessions.map((s) => _buildSessionCard(context, s)).toList(),
+                                return Column(
+                                  children: sessions.map((s) => _buildSessionCard(context, s)).toList(),
+                                );
+                              },
+                            );
+                          },
                         );
                       },
                     );

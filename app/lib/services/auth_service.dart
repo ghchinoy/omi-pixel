@@ -8,7 +8,10 @@ import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../firebase_options.dart';
-import 'session_manager.dart';
+
+/// Callback invoked when the active auth session or backend changes and
+/// cached user sessions must be invalidated.
+typedef SessionInvalidatedCallback = Future<void> Function();
 
 /// Explicit authentication mode derived from backend `GET /api/client-config`
 /// or baked-in `DefaultFirebaseOptions`.
@@ -72,6 +75,24 @@ class AuthService {
   BackendAuthMode get authMode => _authMode;
   final ValueNotifier<BackendAuthMode> authModeNotifier =
       ValueNotifier<BackendAuthMode>(BackendAuthMode.unconfigured);
+
+  final List<SessionInvalidatedCallback> _sessionInvalidatedListeners = [];
+
+  void addSessionInvalidatedListener(SessionInvalidatedCallback listener) {
+    if (!_sessionInvalidatedListeners.contains(listener)) {
+      _sessionInvalidatedListeners.add(listener);
+    }
+  }
+
+  void removeSessionInvalidatedListener(SessionInvalidatedCallback listener) {
+    _sessionInvalidatedListeners.remove(listener);
+  }
+
+  Future<void> _notifySessionInvalidated() async {
+    for (final listener in List<SessionInvalidatedCallback>.of(_sessionInvalidatedListeners)) {
+      await listener();
+    }
+  }
 
   String? _lastConfigError;
   String? get lastConfigError => _lastConfigError;
@@ -297,8 +318,7 @@ class AuthService {
     if (parsed.mode == BackendAuthMode.localNoAuth) {
       final hadFirebaseSession = _authMode == BackendAuthMode.firebaseConfigured || _isAvailable;
       if (hadFirebaseSession) {
-        await (signOutFn ?? signOut)();
-        await SessionManager.instance.clearCachedSessions();
+        await (signOutFn ?? _signOutProviderOnly)();
       }
       final previousApp = _activeApp;
       _activeApp = null;
@@ -312,6 +332,9 @@ class AuthService {
       _usedRuntimeConfig = false;
       _activeFirebaseOptions = null;
       _setAuthMode(BackendAuthMode.localNoAuth);
+      if (hadFirebaseSession) {
+        await _notifySessionInvalidated();
+      }
       debugPrint('[AuthService] Configured Local No-Auth Mode (auth_disabled=true).');
       return BackendBootstrapResult(
         reachable: true,
@@ -350,10 +373,7 @@ class AuthService {
 
       if (!isSameConfig) {
         if (_authMode == BackendAuthMode.firebaseConfigured || _isAvailable) {
-          await (signOutFn ?? signOut)();
-        }
-        if (switched) {
-          await SessionManager.instance.clearCachedSessions();
+          await (signOutFn ?? _signOutProviderOnly)();
         }
         await _initializeRuntimeFirebaseApp(
           options,
@@ -366,6 +386,9 @@ class AuthService {
       _isAvailable = true;
       _usedRuntimeConfig = true;
       _setAuthMode(BackendAuthMode.firebaseConfigured);
+      if (!isSameConfig && switched) {
+        await _notifySessionInvalidated();
+      }
       debugPrint('[AuthService] Configured Firebase at runtime for project ${options.projectId}');
       return BackendBootstrapResult(
         reachable: true,
@@ -539,9 +562,8 @@ class AuthService {
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove(_keyRuntimeFirebaseConfig);
     if (_isAvailable) {
-      await (signOutFn ?? signOut)();
+      await (signOutFn ?? _signOutProviderOnly)();
     }
-    await SessionManager.instance.clearCachedSessions();
     final previousApp = _activeApp;
     _activeApp = null;
     if (previousApp != null && previousApp.name != defaultFirebaseAppName) {
@@ -572,6 +594,7 @@ class AuthService {
       _activeApp = null;
       _setAuthMode(BackendAuthMode.unconfigured);
     }
+    await _notifySessionInvalidated();
   }
 
   /// Resets in-memory singleton state between unit/widget tests.
@@ -674,8 +697,7 @@ class AuthService {
     }
   }
 
-  /// Signs out of Firebase and Google.
-  Future<void> signOut() async {
+  Future<void> _signOutProviderOnly() async {
     try {
       if (_googleSignInInitialized) {
         await GoogleSignIn.instance.signOut();
@@ -684,8 +706,15 @@ class AuthService {
       debugPrint('[AuthService] User signed out');
     } catch (e) {
       debugPrint('[AuthService] Sign-out error: $e');
+    }
+  }
+
+  /// Signs out of Firebase and Google.
+  Future<void> signOut() async {
+    try {
+      await _signOutProviderOnly();
     } finally {
-      await SessionManager.instance.clearCachedSessions();
+      await _notifySessionInvalidated();
     }
   }
 }

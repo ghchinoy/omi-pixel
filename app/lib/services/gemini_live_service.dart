@@ -179,13 +179,14 @@ class GeminiLiveService {
     }
 
     final statusRegex = RegExp(
-      r'(?:HTTP\s+status\s+code\s*[:=]\s*|HTTP[/\s]+|status(?:\s+code)?\s*[:=]\s*|\b)(401|403)(?:\b|\s+(?:Unauthorized|Forbidden))',
+      r'(?:(?:HTTP\s+status\s+code|status(?:\s+code)?)\s*[:=]\s*|HTTP(?:/\d+(?:\.\d+)?)?\s+)(401|403)\b|\b(401)\s+Unauthorized\b|\b(403)\s+Forbidden\b',
       caseSensitive: false,
     );
     for (final text in candidates) {
       final match = statusRegex.firstMatch(text);
       if (match != null) {
-        final parsed = int.tryParse(match.group(1)!);
+        final rawCode = match.group(1) ?? match.group(2) ?? match.group(3);
+        final parsed = rawCode != null ? int.tryParse(rawCode) : null;
         if (parsed == 401 || parsed == 403) {
           return parsed;
         }

@@ -438,6 +438,34 @@ void main() {
       await AuthService.instance.clearRuntimeConfig(signOutFn: () async {});
       expect(sm.cachedSessions, isEmpty);
       expect(prefs.getString('local_sessions_cache'), isNull);
+
+      // 4. Switching Firebase -> localNoAuth clears cache AFTER updating authMode
+      // and never transiently emits unauthenticated.
+      await AuthService.instance.bootstrapFromBackend(
+        'https://proj-c.run.app',
+        httpGet: _mockBootstrapHttp(clientConfig: _firebaseConfigPayload('proj-c')),
+        initializeFirebase: (FirebaseOptions opts) async {},
+        signOutFn: () async {},
+      );
+      sm.updateCachedSession(_sampleSession('sess_proj_c'));
+      await Future<void>.delayed(Duration.zero);
+
+      final emittedDuringSwitch = <BackendAccessState>[];
+      final switchSub = sm.backendAccessStatusStream.listen((s) => emittedDuringSwitch.add(s.state));
+      addTearDown(switchSub.cancel);
+
+      await AuthService.instance.bootstrapFromBackend(
+        'http://localhost:8080',
+        httpGet: _mockBootstrapHttp(clientConfig: {'auth_disabled': true}),
+        signOutFn: () async {},
+      );
+      await Future<void>.delayed(Duration.zero);
+
+      expect(AuthService.instance.authMode, BackendAuthMode.localNoAuth);
+      expect(sm.cachedSessions, isEmpty);
+      expect(prefs.getString('local_sessions_cache'), isNull);
+      expect(emittedDuringSwitch, isNot(contains(BackendAccessState.unauthenticated)));
+      expect(sm.backendAccessStatus.state, BackendAccessState.unknown);
     });
   });
 
@@ -557,6 +585,100 @@ void main() {
       // Ensure no further background reconnects fire
       await Future<void>.delayed(const Duration(milliseconds: 50));
       expect(connectAttempts, 1);
+    });
+
+    test('extractHttpAuthStatusCode matches explicit HTTP auth patterns and ignores 401/403 in URLs, ports, session IDs, or errnos', () {
+      // Positive explicit HTTP status patterns
+      expect(
+        GeminiLiveService.extractHttpAuthStatusCode(
+          const WebSocketException(
+            "Connection to 'https://omi.example.com/api/live' was not upgraded to websocket, HTTP status code: 401",
+          ),
+        ),
+        401,
+      );
+      expect(
+        GeminiLiveService.extractHttpAuthStatusCode('HTTP/1.1 403 Forbidden'),
+        403,
+      );
+      expect(
+        GeminiLiveService.extractHttpAuthStatusCode('HTTP/2 401'),
+        401,
+      );
+      expect(
+        GeminiLiveService.extractHttpAuthStatusCode('Unexpected status code: 401'),
+        401,
+      );
+      expect(
+        GeminiLiveService.extractHttpAuthStatusCode('401 Unauthorized'),
+        401,
+      );
+      expect(
+        GeminiLiveService.extractHttpAuthStatusCode('403 Forbidden'),
+        403,
+      );
+
+      // Negative cases that must NOT be misclassified as HTTP 401/403
+      expect(
+        GeminiLiveService.extractHttpAuthStatusCode(
+          const SocketException(
+            "Failed host lookup: 'omi-403-uc.a.run.app'",
+          ),
+        ),
+        isNull,
+      );
+      expect(
+        GeminiLiveService.extractHttpAuthStatusCode(
+          "Connection to 'https://omi-403-uc.a.run.app/api/live?session=sess-401' timed out",
+        ),
+        isNull,
+      );
+      expect(
+        GeminiLiveService.extractHttpAuthStatusCode(
+          'SocketException: Connection refused (OS Error: Connection refused, errno = 401), address = 127.0.0.1, port = 403',
+        ),
+        isNull,
+      );
+      expect(
+        GeminiLiveService.extractHttpAuthStatusCode(
+          const WebSocketException(
+            "Connection to 'https://omi-403-uc.a.run.app/api/live' was not upgraded to websocket, HTTP status code: 503",
+          ),
+        ),
+        isNull,
+      );
+    });
+
+    test('transient socket error on URL containing 403 does not trigger authError and keeps reconnecting', () async {
+      int connectAttempts = 0;
+
+      final live = GeminiLiveService(
+        reconnectDelays: const [Duration(milliseconds: 10)],
+        tokenProvider: ({bool forceRefresh = false}) async => 'valid-token',
+        channelFactory: (uri, headers) {
+          connectAttempts++;
+          return _AuthTestWebSocketChannel(
+            readyError: WebSocketChannelException.from(
+              const SocketException(
+                "Connection failed to https://omi-403-uc.a.run.app/api/live",
+              ),
+            ),
+          );
+        },
+      );
+      addTearDown(live.disconnect);
+
+      final ok = await live.connect(
+        cloudRunUrl: 'https://omi-403-uc.a.run.app',
+        sessionId: 'sess-401',
+      );
+      expect(ok, isFalse);
+      expect(live.state, LiveTranscriptionState.reconnecting);
+      expect(live.authErrorStatus, isNull);
+
+      await Future<void>.delayed(const Duration(milliseconds: 35));
+      expect(connectAttempts, greaterThan(1));
+      expect(live.state, isNot(LiveTranscriptionState.authError));
     });
   });
 
@@ -703,6 +825,38 @@ void main() {
       expect(find.text('Sign In Required'), findsNothing);
       expect(find.text('Re-sign In Required'), findsNothing);
       expect(find.text('Access Denied — Not Allowlisted'), findsNothing);
+      expect(find.text('No conversations recorded yet.'), findsOneWidget);
+    });
+
+    testWidgets('empty-state copy reacts when authModeNotifier switches from Firebase to Local No-Auth', (tester) async {
+      SharedPreferences.setMockInitialValues({
+        'cloud_run_url': 'https://my-omi.run.app',
+      });
+      await SettingsService.instance.init();
+      AuthService.instance.resetForTesting(
+        mode: BackendAuthMode.firebaseConfigured,
+        isAvailable: true,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: LustrousTheme.light(),
+          home: const HomeScreen(autoRefreshOnInit: false),
+        ),
+      );
+      await tester.pump();
+
+      expect(find.text('Sign in to load your conversations.'), findsOneWidget);
+      expect(find.text('No conversations recorded yet.'), findsNothing);
+
+      // Switch authModeNotifier to localNoAuth without recreating HomeScreen
+      AuthService.instance.resetForTesting(
+        mode: BackendAuthMode.localNoAuth,
+        isAvailable: false,
+      );
+      await tester.pump();
+
+      expect(find.text('Sign in to load your conversations.'), findsNothing);
       expect(find.text('No conversations recorded yet.'), findsOneWidget);
     });
   });
