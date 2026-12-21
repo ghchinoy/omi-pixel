@@ -3944,7 +3944,17 @@ func TestWebSPASecurityHeadersAndSRI(t *testing.T) {
 	handler := server.Routes()
 
 	externalTagRe := regexp.MustCompile(`(?i)<(?:script|link)\b[^>]*\b(?:src|href)="https://[^"]+"[^>]*>`)
-	cspNonceRe := regexp.MustCompile(`'nonce-([A-Za-z0-9+/=]+)'`)
+	cspNonceRe := regexp.MustCompile(`'nonce-([A-Za-z0-9_-]+)'`)
+	rawURLBase64Re := regexp.MustCompile(`^[A-Za-z0-9_-]{22}$`)
+	for range 32 {
+		n, err := generateCSPNonce()
+		if err != nil {
+			t.Fatalf("generateCSPNonce() error = %v", err)
+		}
+		if !rawURLBase64Re.MatchString(n) {
+			t.Fatalf("generateCSPNonce() = %q, want 22-char RawURLEncoding base64", n)
+		}
+	}
 
 	var seenNonces []string
 	for _, path := range []string{"/", "/sessions/test"} {

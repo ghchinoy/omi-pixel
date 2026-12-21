@@ -1200,7 +1200,9 @@ func generateCSPNonce() (string, error) {
 	if _, err := rand.Read(buf[:]); err != nil {
 		return "", err
 	}
-	return base64.StdEncoding.EncodeToString(buf[:]), nil
+	// Use RawURLEncoding ([A-Za-z0-9_-]): valid CSP3 base64-value that avoids
+	// '+' being HTML-escaped to '&#43;' by html/template in attribute context.
+	return base64.RawURLEncoding.EncodeToString(buf[:]), nil
 }
 
 func buildSPACSP(nonce, authDomain string) string {
