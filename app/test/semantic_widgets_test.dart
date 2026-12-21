@@ -99,8 +99,24 @@ void main() {
 
       final slider = tester.widget<Slider>(find.byType(Slider));
       expect(slider.max, 1.0);
-      expect(slider.value, 1.0);
-      expect(slider.semanticFormatterCallback!(0.0), '00:00 of 00:00');
+      expect(slider.value, 0.0);
+      expect(slider.semanticFormatterCallback!(slider.value), '00:00 of 00:00');
+      expect(
+        tester.getSemantics(find.byType(AccessibleAudioScrubber)),
+        matchesSemantics(
+          label: 'Playback position',
+          value: '00:00 of 00:00',
+          isSlider: true,
+          hasIncreaseAction: true,
+          hasDecreaseAction: true,
+          hasFocusAction: true,
+          isFocusable: true,
+          hasEnabledState: true,
+          isEnabled: true,
+          increasedValue: '00:00 of 00:00',
+          decreasedValue: '00:00 of 00:00',
+        ),
+      );
 
       handle.dispose();
     });
@@ -288,9 +304,9 @@ void main() {
         matchesSemantics(
           label: 'Speaker 1, 00:05 to 00:12. Let us deploy the Go service on Cloud Run.',
           isButton: false,
-          hasEnabledState: true,
+          hasEnabledState: false,
           isEnabled: false,
-          hasSelectedState: true,
+          hasSelectedState: false,
           isSelected: false,
           hasTapAction: false,
         ),
@@ -343,7 +359,7 @@ void main() {
           of: find.byIcon(Icons.play_arrow),
           matching: find.byType(ExcludeSemantics),
         ),
-        findsWidgets,
+        findsOneWidget,
       );
 
       final semanticsWidget = tester.widget<Semantics>(
@@ -435,9 +451,9 @@ void main() {
         matchesSemantics(
           label: 'Speaker 1, 00:05 to 00:12. Let us deploy the Go service on Cloud Run.',
           isButton: false,
-          hasEnabledState: true,
+          hasEnabledState: false,
           isEnabled: false,
-          hasSelectedState: true,
+          hasSelectedState: false,
           isSelected: false,
           hasTapAction: false,
         ),

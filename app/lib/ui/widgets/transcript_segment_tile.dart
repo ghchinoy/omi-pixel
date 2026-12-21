@@ -55,8 +55,8 @@ class TranscriptSegmentTile extends StatelessWidget {
     return Semantics(
       container: true,
       button: audioAvailable,
-      enabled: audioAvailable,
-      selected: isPlaying,
+      enabled: audioAvailable ? true : null,
+      selected: audioAvailable ? isPlaying : null,
       label: semanticLabel,
       onTapHint: audioAvailable ? 'Play from $startFormatted' : null,
       child: InkWell(
@@ -100,12 +100,10 @@ class TranscriptSegmentTile extends StatelessWidget {
                     Row(
                       children: [
                         if (audioAvailable) ...[
-                          ExcludeSemantics(
-                            child: Icon(
-                              Icons.play_arrow,
-                              size: 14,
-                              color: theme.colorScheme.onSurfaceVariant,
-                            ),
+                          Icon(
+                            Icons.play_arrow,
+                            size: 14,
+                            color: theme.colorScheme.onSurfaceVariant,
                           ),
                           const SizedBox(width: 2),
                         ],

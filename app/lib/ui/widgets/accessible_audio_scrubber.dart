@@ -39,7 +39,7 @@ class AccessibleAudioScrubber extends StatelessWidget {
     final theme = Theme.of(context);
     final effectiveMax = max > 0 ? max : 1.0;
     final displayMax = max > 0 ? max : 0.0;
-    final clampedValue = value.clamp(0.0, effectiveMax);
+    final clampedValue = max > 0 ? value.clamp(0.0, max) : 0.0;
 
     return MergeSemantics(
       child: Semantics(
