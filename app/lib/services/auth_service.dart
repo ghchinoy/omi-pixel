@@ -104,6 +104,8 @@ class AuthService {
   FirebaseApp? _activeApp;
   @visibleForTesting
   FirebaseApp? get activeAppForTesting => _activeApp;
+  FirebaseAuth? _authOverrideForTesting;
+  Future<OAuthCredential?> Function()? _nativeCredentialProviderForTesting;
   int _runtimeAppCounter = 0;
 
   bool get isLocalNoAuth => _authMode == BackendAuthMode.localNoAuth;
@@ -119,6 +121,9 @@ class AuthService {
   FirebaseAuth? get _auth {
     if (!_isAvailable || _authMode != BackendAuthMode.firebaseConfigured) {
       return null;
+    }
+    if (_authOverrideForTesting != null) {
+      return _authOverrideForTesting;
     }
     try {
       return _activeApp != null
@@ -207,7 +212,9 @@ class AuthService {
     );
   }
 
-  Future<void> init() async {
+  Future<void> init({
+    @visibleForTesting Future<void> Function(FirebaseOptions options)? initializeFirebase,
+  }) async {
     try {
       final persisted = await _loadPersistedClientConfig();
       if (persisted != null) {
@@ -217,20 +224,27 @@ class AuthService {
           _activeFirebaseOptions = null;
           _activeApp = null;
           _setAuthMode(BackendAuthMode.localNoAuth);
-          debugPrint('[AuthService] Restored Local No-Auth Mode from persisted backend config.');
+          if (kDebugMode) {
+            debugPrint('[AuthService] Restored Local No-Auth Mode from persisted backend config.');
+          }
           return;
         }
         if (persisted.mode == BackendAuthMode.firebaseConfigured &&
             persisted.firebaseOptions != null) {
-          await _initializeRuntimeFirebaseApp(persisted.firebaseOptions!);
+          await _initializeRuntimeFirebaseApp(
+            persisted.firebaseOptions!,
+            initializeFirebase: initializeFirebase,
+          );
           _isAvailable = true;
           _usedRuntimeConfig = true;
           _activeFirebaseOptions = persisted.firebaseOptions;
           _setAuthMode(BackendAuthMode.firebaseConfigured);
-          debugPrint(
-            '[AuthService] Restored runtime Firebase Auth for project ${persisted.firebaseOptions!.projectId}. '
-            'Signed-in user: ${currentUser?.email ?? "none"}',
-          );
+          if (kDebugMode) {
+            debugPrint(
+              '[AuthService] Restored runtime Firebase Auth for project ${persisted.firebaseOptions!.projectId}. '
+              'Signed in: ${currentUser != null}',
+            );
+          }
           return;
         }
       }
@@ -246,23 +260,29 @@ class AuthService {
       }
       _isAvailable = true;
       _setAuthMode(BackendAuthMode.firebaseConfigured);
-      debugPrint(
-        '[AuthService] Firebase Auth initialized (runtime=$_usedRuntimeConfig). '
-        'Signed-in user: ${currentUser?.email ?? "none"}',
-      );
+      if (kDebugMode) {
+        debugPrint(
+          '[AuthService] Firebase Auth initialized (runtime=$_usedRuntimeConfig). '
+          'Signed in: ${currentUser != null}',
+        );
+      }
     } on UnsupportedError {
       _isAvailable = false;
       _usedRuntimeConfig = false;
       _activeFirebaseOptions = null;
       _activeApp = null;
       _setAuthMode(BackendAuthMode.unconfigured);
-      debugPrint('[AuthService] Firebase not configured on device. Waiting for backend URL setup.');
+      if (kDebugMode) {
+        debugPrint('[AuthService] Firebase not configured on device. Waiting for backend URL setup.');
+      }
     } catch (e) {
       _isAvailable = false;
       _activeFirebaseOptions = null;
       _activeApp = null;
       _setAuthMode(BackendAuthMode.unconfigured);
-      debugPrint('[AuthService] Firebase not configured on device ($e). Running in unconfigured mode.');
+      if (kDebugMode) {
+        debugPrint('[AuthService] Firebase not configured on device ($e). Running in unconfigured mode.');
+      }
     }
   }
 
@@ -605,12 +625,16 @@ class AuthService {
     bool usedRuntimeConfig = false,
     FirebaseOptions? activeFirebaseOptions,
     FirebaseApp? activeApp,
+    FirebaseAuth? authOverride,
+    Future<OAuthCredential?> Function()? nativeCredentialProvider,
     String? lastConfigError,
   }) {
     _isAvailable = isAvailable;
     _usedRuntimeConfig = usedRuntimeConfig;
     _activeFirebaseOptions = activeFirebaseOptions;
     _activeApp = activeApp;
+    _authOverrideForTesting = authOverride;
+    _nativeCredentialProviderForTesting = nativeCredentialProvider;
     _googleSignInInitialized = false;
     _setAuthMode(mode, error: lastConfigError);
   }
@@ -654,45 +678,64 @@ class AuthService {
       try {
         final provider = GoogleAuthProvider();
         final cred = await a.signInWithProvider(provider);
-        debugPrint('[AuthService] Signed in via OAuth provider: ${cred.user?.email}');
+        if (kDebugMode) {
+          debugPrint('[AuthService] Signed in via OAuth provider (signedIn=${cred.user != null}).');
+        }
         return cred;
       } catch (e) {
-        debugPrint('[AuthService] Browser OAuth Sign-In failed: $e');
+        if (kDebugMode) {
+          debugPrint('[AuthService] Browser OAuth Sign-In failed: $e');
+        }
         rethrow;
       }
     }
 
     try {
-      final googleSignIn = GoogleSignIn.instance;
-      if (!_googleSignInInitialized) {
-        await googleSignIn.initialize();
-        _googleSignInInitialized = true;
-      }
-
-      final GoogleSignInAccount googleUser;
-      try {
-        googleUser = await googleSignIn.authenticate();
-      } on GoogleSignInException catch (e) {
-        if (e.code == GoogleSignInExceptionCode.canceled) {
+      final OAuthCredential credential;
+      if (_nativeCredentialProviderForTesting != null) {
+        final injected = await _nativeCredentialProviderForTesting!();
+        if (injected == null) {
           return null;
         }
-        if (e.code == GoogleSignInExceptionCode.clientConfigurationError) {
-          debugPrint('[AuthService] Native GoogleSignIn config error; falling back to browser OAuth provider.');
-          return await a.signInWithProvider(GoogleAuthProvider());
+        credential = injected;
+      } else {
+        final googleSignIn = GoogleSignIn.instance;
+        if (!_googleSignInInitialized) {
+          await googleSignIn.initialize();
+          _googleSignInInitialized = true;
         }
-        rethrow;
+
+        final GoogleSignInAccount googleUser;
+        try {
+          googleUser = await googleSignIn.authenticate();
+        } on GoogleSignInException catch (e) {
+          if (e.code == GoogleSignInExceptionCode.canceled) {
+            return null;
+          }
+          if (e.code == GoogleSignInExceptionCode.clientConfigurationError) {
+            if (kDebugMode) {
+              debugPrint('[AuthService] Native GoogleSignIn config error; falling back to browser OAuth provider.');
+            }
+            return await a.signInWithProvider(GoogleAuthProvider());
+          }
+          rethrow;
+        }
+
+        final GoogleSignInAuthentication googleAuth = googleUser.authentication;
+        credential = GoogleAuthProvider.credential(
+          idToken: googleAuth.idToken,
+        );
       }
 
-      final GoogleSignInAuthentication googleAuth = googleUser.authentication;
-      final OAuthCredential credential = GoogleAuthProvider.credential(
-        idToken: googleAuth.idToken,
-      );
-
       final userCredential = await a.signInWithCredential(credential);
-      debugPrint('[AuthService] Successfully signed in: ${userCredential.user?.email}');
+      if (kDebugMode) {
+        debugPrint('[AuthService] Successfully signed in (signedIn=${userCredential.user != null}).');
+      }
       return userCredential;
     } catch (e) {
-      debugPrint('[AuthService] Google Sign-In failed: $e');
+      if (kDebugMode) {
+        debugPrint('[AuthService] Google Sign-In failed: $e');
+      }
       rethrow;
     }
   }
@@ -703,9 +746,13 @@ class AuthService {
         await GoogleSignIn.instance.signOut();
       }
       await _auth?.signOut();
-      debugPrint('[AuthService] User signed out');
+      if (kDebugMode) {
+        debugPrint('[AuthService] User signed out');
+      }
     } catch (e) {
-      debugPrint('[AuthService] Sign-out error: $e');
+      if (kDebugMode) {
+        debugPrint('[AuthService] Sign-out error: $e');
+      }
     }
   }
 

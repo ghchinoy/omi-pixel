@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 
@@ -13,7 +14,15 @@ import 'ui/setup_wizard_screen.dart';
 
 final GlobalKey<NavigatorState> appNavigatorKey = GlobalKey<NavigatorState>();
 
+@visibleForTesting
+void configureDebugPrintForMode({bool isReleaseMode = kReleaseMode}) {
+  if (isReleaseMode) {
+    debugPrint = (String? message, {int? wrapWidth}) {};
+  }
+}
+
 void main() async {
+  configureDebugPrintForMode();
   WidgetsFlutterBinding.ensureInitialized();
   await DiagnosticLogService.instance.init();
   await BleService.instance.init();
