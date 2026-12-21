@@ -625,45 +625,124 @@ func TestNoopAudioStoreDownloadWAVRange(t *testing.T) {
 	})
 }
 
+func hasVaryToken(h http.Header, want string) bool {
+	for _, v := range h.Values("Vary") {
+		for token := range strings.SplitSeq(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(token), want) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func TestCORS_AudioRangeAndETagHeaders(t *testing.T) {
+	ctx := t.Context()
+	wav, hash := makeDistinctWAVPayload(4096)
+	etag := fmt.Sprintf("%q", hash)
+
 	store := NewMemoryStore()
-	auth, err := NewAuthenticator(context.Background(), "test-proj", store, true)
+	audioStore := &NoopAudioStore{}
+	audioURL, err := audioStore.UploadWAV(ctx, "sess_cors", wav)
+	if err != nil {
+		t.Fatalf("UploadWAV failed: %v", err)
+	}
+	if err := store.SaveSession(ctx, &Session{
+		ID:          "sess_cors",
+		OwnerUID:    "dev-user-uid",
+		Status:      StatusCompleted,
+		AudioURL:    audioURL,
+		AudioSHA256: hash,
+		AudioBytes:  int64(len(wav)),
+		CreatedAt:   time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("SaveSession failed: %v", err)
+	}
+
+	auth, err := NewAuthenticator(ctx, "test-proj", store, true)
 	if err != nil {
 		t.Fatalf("NewAuthenticator failed: %v", err)
 	}
-	srv := NewServer(store, &NoopAudioStore{}, nil, nil, auth, nil, web.DefaultWebConfig)
+	srv := NewServer(store, audioStore, nil, nil, auth, nil, web.DefaultWebConfig)
 	srv.SetAllowedOrigins([]string{"https://example.com"})
 	handler := srv.Routes()
 
-	req := httptest.NewRequest(http.MethodOptions, "/api/sessions/sess_cors/audio", nil)
-	req.Header.Set("Origin", "https://example.com")
-	req.Header.Set("Access-Control-Request-Method", "GET")
-	req.Header.Set("Access-Control-Request-Headers", "Authorization, Range, If-None-Match")
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
+	t.Run("preflight_options", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodOptions, "/api/sessions/sess_cors/audio", nil)
+		req.Header.Set("Origin", "https://example.com")
+		req.Header.Set("Access-Control-Request-Method", "GET")
+		req.Header.Set("Access-Control-Request-Headers", "Authorization, Range, If-None-Match")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
 
-	if rec.Code != http.StatusOK {
-		t.Fatalf("OPTIONS status = %d, want 200", rec.Code)
-	}
-	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "https://example.com" {
-		t.Errorf("Access-Control-Allow-Origin = %q, want %q", got, "https://example.com")
-	}
-	if got := rec.Header().Get("Vary"); !strings.Contains(got, "Origin") {
-		t.Errorf("Vary = %q, want to contain Origin", got)
-	}
-
-	allowHeaders := rec.Header().Get("Access-Control-Allow-Headers")
-	for _, want := range []string{"Content-Type", "Authorization", "Range", "If-None-Match"} {
-		if !strings.Contains(allowHeaders, want) {
-			t.Errorf("Access-Control-Allow-Headers = %q, missing %q", allowHeaders, want)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("OPTIONS status = %d, want 200", rec.Code)
 		}
+		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "https://example.com" {
+			t.Errorf("Access-Control-Allow-Origin = %q, want %q", got, "https://example.com")
+		}
+		if !hasVaryToken(rec.Header(), "Origin") {
+			t.Errorf("Vary = %v, want to contain Origin", rec.Header().Values("Vary"))
+		}
+
+		allowHeaders := rec.Header().Get("Access-Control-Allow-Headers")
+		for _, want := range []string{"Content-Type", "Authorization", "Range", "If-None-Match"} {
+			if !strings.Contains(allowHeaders, want) {
+				t.Errorf("Access-Control-Allow-Headers = %q, missing %q", allowHeaders, want)
+			}
+		}
+
+		exposeHeaders := rec.Header().Get("Access-Control-Expose-Headers")
+		for _, want := range []string{"Accept-Ranges", "Content-Range", "Content-Length", "ETag"} {
+			if !strings.Contains(exposeHeaders, want) {
+				t.Errorf("Access-Control-Expose-Headers = %q, missing %q", exposeHeaders, want)
+			}
+		}
+	})
+
+	getCases := []struct {
+		name        string
+		rangeHeader string
+		ifNoneMatch string
+		wantStatus  int
+	}{
+		{name: "full_200", wantStatus: http.StatusOK},
+		{name: "range_206", rangeHeader: "bytes=0-1023", wantStatus: http.StatusPartialContent},
+		{name: "not_modified_304", ifNoneMatch: etag, wantStatus: http.StatusNotModified},
 	}
 
-	exposeHeaders := rec.Header().Get("Access-Control-Expose-Headers")
-	for _, want := range []string{"Accept-Ranges", "Content-Range", "Content-Length", "ETag"} {
-		if !strings.Contains(exposeHeaders, want) {
-			t.Errorf("Access-Control-Expose-Headers = %q, missing %q", exposeHeaders, want)
-		}
+	for _, tc := range getCases {
+		t.Run("cross_origin_get_"+tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/api/sessions/sess_cors/audio", nil)
+			req.Header.Set("Origin", "https://example.com")
+			if tc.rangeHeader != "" {
+				req.Header.Set("Range", tc.rangeHeader)
+			}
+			if tc.ifNoneMatch != "" {
+				req.Header.Set("If-None-Match", tc.ifNoneMatch)
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("GET /audio (%s) status = %d, want %d", tc.name, rec.Code, tc.wantStatus)
+			}
+			if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "https://example.com" {
+				t.Errorf("Access-Control-Allow-Origin = %q, want %q", got, "https://example.com")
+			}
+			exposeHeaders := rec.Header().Get("Access-Control-Expose-Headers")
+			for _, want := range []string{"Accept-Ranges", "Content-Range", "Content-Length", "ETag"} {
+				if !strings.Contains(exposeHeaders, want) {
+					t.Errorf("Access-Control-Expose-Headers = %q, missing %q", exposeHeaders, want)
+				}
+			}
+			if !hasVaryToken(rec.Header(), "Origin") {
+				t.Errorf("Vary = %v, missing Origin", rec.Header().Values("Vary"))
+			}
+			if !hasVaryToken(rec.Header(), "Authorization") {
+				t.Errorf("Vary = %v, missing Authorization", rec.Header().Values("Vary"))
+			}
+		})
 	}
 }
 

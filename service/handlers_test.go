@@ -5199,13 +5199,17 @@ func TestHTTPOriginAllowlist(t *testing.T) {
 			t.Errorf("OPTIONS Vary = %q, want to contain Origin", got)
 		}
 
-		// Untrusted origin is still denied even when other origins are allowlisted.
+		// Untrusted origin is still denied even when other origins are allowlisted,
+		// and Vary: Origin is still emitted so caches vary by Origin.
 		badReq := httptest.NewRequest(http.MethodGet, "/api/sessions", nil)
 		badReq.Header.Set("Origin", "https://untrusted.example")
 		badRec := httptest.NewRecorder()
 		handler.ServeHTTP(badRec, badReq)
 		if got := badRec.Header().Get("Access-Control-Allow-Origin"); got != "" {
 			t.Errorf("untrusted origin Access-Control-Allow-Origin = %q, want empty", got)
+		}
+		if !hasVaryToken(badRec.Header(), "Origin") {
+			t.Errorf("untrusted origin Vary = %v, want Origin when ALLOWED_ORIGINS is non-empty", badRec.Header().Values("Vary"))
 		}
 	})
 
@@ -5234,7 +5238,134 @@ func TestHTTPOriginAllowlist(t *testing.T) {
 		if got := sameOriginRec.Header().Get("Access-Control-Allow-Origin"); got != "" {
 			t.Errorf("Same-origin Access-Control-Allow-Origin = %q, want empty without ALLOWED_ORIGINS", got)
 		}
+
+		// Same-origin OPTIONS preflight succeeds when ALLOWED_ORIGINS is unset.
+		sameOriginOpt := httptest.NewRequest(http.MethodOptions, "https://omi.example.com/api/sessions", nil)
+		sameOriginOpt.Header.Set("Origin", "https://omi.example.com")
+		sameOriginOptRec := httptest.NewRecorder()
+		handler.ServeHTTP(sameOriginOptRec, sameOriginOpt)
+		if sameOriginOptRec.Code != http.StatusOK {
+			t.Fatalf("Same-origin OPTIONS /api/sessions status = %d, want 200", sameOriginOptRec.Code)
+		}
+
+		// Cloud Run TLS-terminated same-origin OPTIONS (r.TLS == nil, X-Forwarded-Proto: https).
+		cloudRunOpt := httptest.NewRequest(http.MethodOptions, "http://omi-svc.run.app/api/sessions", nil)
+		cloudRunOpt.Header.Set("X-Forwarded-Proto", "https")
+		cloudRunOpt.Header.Set("Origin", "https://omi-svc.run.app")
+		cloudRunOptRec := httptest.NewRecorder()
+		handler.ServeHTTP(cloudRunOptRec, cloudRunOpt)
+		if cloudRunOptRec.Code != http.StatusOK {
+			t.Fatalf("Cloud Run same-origin OPTIONS status = %d, want 200", cloudRunOptRec.Code)
+		}
+
+		// Scheme-downgraded OPTIONS behind Cloud Run TLS termination is rejected with 403.
+		downgradedOpt := httptest.NewRequest(http.MethodOptions, "http://omi-svc.run.app/api/sessions", nil)
+		downgradedOpt.Header.Set("X-Forwarded-Proto", "https")
+		downgradedOpt.Header.Set("Origin", "http://omi-svc.run.app")
+		downgradedOptRec := httptest.NewRecorder()
+		handler.ServeHTTP(downgradedOptRec, downgradedOpt)
+		if downgradedOptRec.Code != http.StatusForbidden {
+			t.Fatalf("Cloud Run scheme-downgraded OPTIONS status = %d, want 403", downgradedOptRec.Code)
+		}
 	})
+}
+
+func TestIsSameOriginRequest(t *testing.T) {
+	cases := []struct {
+		name           string
+		target         string
+		forwardedProto string
+		origin         string
+		want           bool
+	}{
+		{
+			name:           "cloud_run_tls_terminated_allows_https",
+			target:         "http://omi-pixel.run.app/api/live",
+			forwardedProto: "https",
+			origin:         "https://omi-pixel.run.app",
+			want:           true,
+		},
+		{
+			name:           "cloud_run_tls_terminated_rejects_http_downgrade",
+			target:         "http://omi-pixel.run.app/api/live",
+			forwardedProto: "https",
+			origin:         "http://omi-pixel.run.app",
+			want:           false,
+		},
+		{
+			name:           "cloud_run_multi_hop_xfp_uses_first_token",
+			target:         "http://omi-pixel.run.app/api/live",
+			forwardedProto: "https, http",
+			origin:         "https://omi-pixel.run.app",
+			want:           true,
+		},
+		{
+			name:           "cloud_run_multi_hop_xfp_rejects_http_downgrade",
+			target:         "http://omi-pixel.run.app/api/live",
+			forwardedProto: "https, http",
+			origin:         "http://omi-pixel.run.app",
+			want:           false,
+		},
+		{
+			name:           "normalizes_default_https_port_443",
+			target:         "http://omi-pixel.run.app:443/api/live",
+			forwardedProto: "https",
+			origin:         "https://omi-pixel.run.app",
+			want:           true,
+		},
+		{
+			name:           "normalizes_default_https_port_on_origin",
+			target:         "http://omi-pixel.run.app/api/live",
+			forwardedProto: "https",
+			origin:         "https://omi-pixel.run.app:443",
+			want:           true,
+		},
+		{
+			name:   "normalizes_default_http_port_80",
+			target: "http://localhost:80/api/live",
+			origin: "http://localhost",
+			want:   true,
+		},
+		{
+			name:           "rejects_non_default_port_mismatch",
+			target:         "http://omi-pixel.run.app/api/live",
+			forwardedProto: "https",
+			origin:         "https://omi-pixel.run.app:8443",
+			want:           false,
+		},
+		{
+			name:   "direct_tls_allows_https",
+			target: "https://omi-pixel.example.com/api/live",
+			origin: "https://omi-pixel.example.com",
+			want:   true,
+		},
+		{
+			name:   "direct_tls_rejects_http",
+			target: "https://omi-pixel.example.com/api/live",
+			origin: "http://omi-pixel.example.com",
+			want:   false,
+		},
+		{
+			name:           "ipv6_normalizes_default_https_port",
+			target:         "http://[::1]:443/api/live",
+			forwardedProto: "https",
+			origin:         "https://[::1]",
+			want:           true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, tc.target, nil)
+			if tc.forwardedProto != "" {
+				req.Header.Set("X-Forwarded-Proto", tc.forwardedProto)
+			}
+			if got := isSameOriginRequest(req, tc.origin); got != tc.want {
+				t.Errorf("isSameOriginRequest(target=%q, XFP=%q, origin=%q) = %v, want %v",
+					tc.target, tc.forwardedProto, tc.origin, got, tc.want)
+			}
+		})
+	}
 }
 
 func TestLiveWebSocketOriginAllowlist(t *testing.T) {
@@ -5364,6 +5495,44 @@ func TestLiveWebSocketOriginAllowlist(t *testing.T) {
 			t.Fatalf("expected Origin-less native WebSocket dial to succeed, got err: %v", err)
 		}
 		_ = conn.Close(websocket.StatusNormalClosure, "ok")
+	})
+
+	t.Run("cloud_run_tls_terminated_ws_allows_https_and_rejects_http_downgrade", func(t *testing.T) {
+		srv := newProxyServer(t, "")
+		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/live"
+		host := strings.TrimPrefix(srv.URL, "http://")
+
+		dialWithXFP := func(origin string) (*websocket.Conn, *http.Response, error) {
+			dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			return websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{
+				HTTPHeader: http.Header{
+					"Origin":            []string{origin},
+					"X-Forwarded-Proto": []string{"https"},
+				},
+			})
+		}
+
+		// https://<host> is allowed behind Cloud Run TLS termination.
+		conn, _, err := dialWithXFP("https://" + host)
+		if err != nil {
+			t.Fatalf("expected https://%s WebSocket dial behind X-Forwarded-Proto: https to succeed, got err: %v", host, err)
+		}
+		_ = conn.Close(websocket.StatusNormalClosure, "ok")
+
+		// Scheme-downgraded http://<host> is rejected with 403 Forbidden.
+		badConn, resp, err := dialWithXFP("http://" + host)
+		if err == nil {
+			_ = badConn.Close(websocket.StatusNormalClosure, "unexpected")
+			t.Fatalf("expected scheme-downgraded http://%s WebSocket dial to fail, but succeeded", host)
+		}
+		if resp == nil || resp.StatusCode != http.StatusForbidden {
+			status := 0
+			if resp != nil {
+				status = resp.StatusCode
+			}
+			t.Fatalf("scheme-downgraded WS status = %d, want %d (err=%v)", status, http.StatusForbidden, err)
+		}
 	})
 }
 

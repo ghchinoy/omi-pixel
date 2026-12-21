@@ -171,21 +171,35 @@ func withSecurityHeaders(next http.Handler) http.Handler {
 	})
 }
 
+func addVaryHeader(h http.Header, value string) {
+	for _, existing := range h.Values("Vary") {
+		for token := range strings.SplitSeq(existing, ",") {
+			if strings.EqualFold(strings.TrimSpace(token), value) {
+				return
+			}
+		}
+	}
+	h.Add("Vary", value)
+}
+
 func (s *Server) withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if len(s.allowedOrigins) > 0 {
+			addVaryHeader(w.Header(), "Origin")
+		}
+
 		origin := strings.TrimSpace(r.Header.Get("Origin"))
 		matchedOrigin, allowed := isAllowedOrigin(origin, s.allowedOrigins)
 
 		if allowed {
 			w.Header().Set("Access-Control-Allow-Origin", matchedOrigin)
-			w.Header().Add("Vary", "Origin")
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, Range, If-None-Match")
 			w.Header().Set("Access-Control-Expose-Headers", "Accept-Ranges, Content-Range, Content-Length, ETag")
 		}
 
 		if r.Method == http.MethodOptions {
-			if allowed {
+			if allowed || isSameOriginRequest(r, origin) {
 				w.WriteHeader(http.StatusOK)
 				return
 			}
@@ -1275,7 +1289,7 @@ func ifNoneMatchMatches(headers []string, etag string) bool {
 func setAudioCacheHeaders(w http.ResponseWriter, etag string) {
 	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("Cache-Control", audioCacheControl)
-	w.Header().Set("Vary", "Authorization")
+	addVaryHeader(w.Header(), "Authorization")
 	if etag != "" {
 		w.Header().Set("ETag", etag)
 	}

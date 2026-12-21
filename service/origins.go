@@ -93,17 +93,78 @@ func isAllowedOrigin(rawOrigin string, allowedOrigins []string) (string, bool) {
 	return "", false
 }
 
-// isSameOriginRequest reports whether rawOrigin shares the request host (case-insensitive).
+// requestScheme derives the effective request scheme, accounting for TLS termination
+// proxies such as Cloud Run (X-Forwarded-Proto).
+func requestScheme(r *http.Request) string {
+	if r == nil {
+		return "http"
+	}
+	if r.TLS != nil {
+		return "https"
+	}
+	if xfp := r.Header.Get("X-Forwarded-Proto"); xfp != "" {
+		first, _, _ := strings.Cut(xfp, ",")
+		switch strings.ToLower(strings.TrimSpace(first)) {
+		case "https":
+			return "https"
+		case "http":
+			return "http"
+		}
+	}
+	return "http"
+}
+
+// parseHostWithDefaultPort parses a host[:port] value for the given http/https scheme
+// and returns the lowercased hostname and effective port (defaulting to 443/80).
+func parseHostWithDefaultPort(rawHost, scheme string) (hostname, port string, ok bool) {
+	trimmed := strings.TrimSpace(rawHost)
+	if trimmed == "" || strings.ContainsAny(trimmed, " \t\r\n") {
+		return "", "", false
+	}
+	u, err := url.Parse(scheme + "://" + trimmed)
+	if err != nil || u.Hostname() == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return "", "", false
+	}
+	hostname = strings.ToLower(u.Hostname())
+	port = u.Port()
+	if port == "" {
+		switch scheme {
+		case "https":
+			port = "443"
+		case "http":
+			port = "80"
+		default:
+			return "", "", false
+		}
+	}
+	return hostname, port, true
+}
+
+// isSameOriginRequest reports whether rawOrigin matches both the effective request scheme
+// (derived from r.TLS or the first token of X-Forwarded-Proto) and the request host
+// (case-insensitive, normalizing default :443/:80 ports).
 func isSameOriginRequest(r *http.Request, rawOrigin string) bool {
 	canonical, ok := normalizeOrigin(rawOrigin)
 	if !ok || r == nil || r.Host == "" {
 		return false
 	}
-	u, err := url.Parse(canonical)
+	originURL, err := url.Parse(canonical)
 	if err != nil {
 		return false
 	}
-	return strings.EqualFold(r.Host, u.Host)
+	expectedScheme := requestScheme(r)
+	if originURL.Scheme != expectedScheme {
+		return false
+	}
+	originHost, originPort, ok := parseHostWithDefaultPort(originURL.Host, originURL.Scheme)
+	if !ok {
+		return false
+	}
+	reqHost, reqPort, ok := parseHostWithDefaultPort(r.Host, expectedScheme)
+	if !ok {
+		return false
+	}
+	return originHost == reqHost && originPort == reqPort
 }
 
 // websocketOriginPatterns converts canonical allowed origins into github.com/coder/websocket
