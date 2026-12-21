@@ -20,7 +20,7 @@ A standalone, self-hosted **Flutter companion app for Google Pixel** and **Go Cl
 - **⏯️ Tap-to-Seek Audio Review (Mobile & Web)**: Toggle between **Smart Transcript** and **Diarized Turns**, and tap any speaker turn card on your phone or in the Lustrous Web Review Dashboard to seek the 16kHz WAV player directly to that timestamp.
 
 > [!TIP]
-> **Bounded Idle Costs & Easy Teardown**: The Go backend deploys to Google Cloud Run with `--min-instances=0`, so idle compute scales to zero (`$0.00/mo`). To keep idle storage within the Google Cloud Free Tier, `make setup` configures an Artifact Registry cleanup policy (`IMAGE_KEEP_COUNT=3` by default) and a Cloud Storage lifecycle rule (`AUDIO_RETENTION_DAYS=90` by default; `0` disables expiration) for uncompressed 16kHz WAV recordings (`~1.9 MB/min`). Expiring WAV files removes audio playback for expired sessions while keeping Firestore transcripts readable. When evaluating Omi-Pixel, run `make teardown` anytime to preview and remove cloud resources cleanly.
+> **Bounded Idle Costs & Easy Teardown**: The Go backend deploys to Google Cloud Run with `--min-instances=0`, so idle compute scales to zero (`$0.00/mo`). To keep idle storage bounded, `make setup` configures an Artifact Registry cleanup policy (`IMAGE_KEEP_COUNT=3` by default) and supports an opt-in Cloud Storage WAV lifecycle rule (`AUDIO_RETENTION_DAYS=0` by default; set a positive number of days such as `90` in `infra/.env` to auto-delete uncompressed 16kHz WAV recordings, `~1.9 MB/min`). Expiring WAV files removes audio playback for expired sessions while keeping Firestore transcripts readable. When evaluating Omi-Pixel, run `make teardown` anytime to preview and remove cloud resources cleanly.
 
 ---
 

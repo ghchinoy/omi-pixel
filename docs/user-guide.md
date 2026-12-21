@@ -81,8 +81,8 @@ Run `make help` at any time for a summary. All targets automatically load variab
 #### Cloud Infrastructure & Deployment
 | Target | Parameters / Env Vars | Description |
 |---|---|---|
-| `make setup` | `infra/.env` (`GOOGLE_CLOUD_PROJECT`, `GCP_REGION`, `FIRESTORE_DATABASE`, `GCS_BUCKET`, `AUDIO_RETENTION_DAYS=90`, `IMAGE_KEEP_COUNT=3`) | Enables GCP & Firebase APIs, provisions Firebase Web App keys into `infra/.env`, creates `sa-omi-pixel` SA + IAM bindings, Firestore DB, GCS bucket with WAV lifecycle rule, Artifact Registry `omi-pixel` repo with image cleanup policy, and seeds active user |
-| `make preflight` | `infra/.env` | Read-only pre-deploy check: `gcloud`, GCP project, APIs (`firebase`, `cloudbuild`, `aiplatform`, etc.), Firestore, GCS, Firebase Web keys, allowlist, SA (local `go` is optional) |
+| `make setup` | `infra/.env` (`GOOGLE_CLOUD_PROJECT`, `GCP_REGION`, `FIRESTORE_DATABASE`, `GCS_BUCKET`, `AUDIO_RETENTION_DAYS=0`, `IMAGE_KEEP_COUNT=3`) | Enables GCP & Firebase APIs, provisions Firebase Web App keys into `infra/.env`, creates `sa-omi-pixel` SA + IAM bindings, Firestore DB, GCS bucket (with opt-in WAV lifecycle rule when `AUDIO_RETENTION_DAYS>0`), Artifact Registry `omi-pixel` repo with image cleanup policy, and seeds active user |
+| `make preflight` | `infra/.env` | Read-only pre-deploy check: `gcloud`, GCP project, APIs (`firebase`, `cloudbuild`, `aiplatform`, etc.), Firestore, GCS, Artifact Registry (`omi-pixel`), Firebase Web keys, allowlist, SA (local `go` is optional) |
 | `make deploy` | `infra/.env` (`SUMMARY_MODEL`, `FIREBASE_*`, `IMAGE_TAG`, etc.) | Builds `service/Dockerfile` via Cloud Build into the `omi-pixel` Artifact Registry repository, deploys that `--image` to Cloud Run (`--min-instances=0`), and registers the Cloud Run hostname in Firebase Authorized Domains |
 | `make postflight` | `infra/.env` (or `./infra/postflight.sh --url https://...`) | Verifies live `/api/health`, `/`, `401` auth enforcement, Firestore, and GCS bindings |
 | `make release` | `infra/.env` | Runs the full deployment pipeline in sequence: `preflight` → `deploy` → `postflight` |
@@ -111,7 +111,7 @@ No local Flutter, Dart, or Go installation is required — only `gcloud` and `cu
    # Set GOOGLE_CLOUD_PROJECT=your-gcp-project-id
    # (GCS_BUCKET auto-derives as <GOOGLE_CLOUD_PROJECT>-omi-pixel-audio when left blank)
    # Optional retention controls:
-   #   AUDIO_RETENTION_DAYS=90  (auto-delete sessions/*.wav after 90 days; set 0 to disable)
+   #   AUDIO_RETENTION_DAYS=0   (opt-in: set e.g. 90 to auto-delete sessions/*.wav after N days; 0 leaves existing bucket lifecycle untouched)
    #   IMAGE_KEEP_COUNT=3       (keep latest 3 container images in Artifact Registry)
    ```
 
@@ -119,7 +119,7 @@ No local Flutter, Dart, or Go installation is required — only `gcloud` and `cu
    ```bash
    make setup
    ```
-   Enables required APIs (`run`, `firestore`, `storage`, `aiplatform`, `identitytoolkit`, `firebase`, `artifactregistry`, `cloudbuild`), creates the dedicated least-privilege service account `sa-omi-pixel`, provisions the Firestore `omi-pixel` database and GCS audio bucket (with the `AUDIO_RETENTION_DAYS` lifecycle rule on `sessions/*.wav`), creates the `omi-pixel` Artifact Registry repository with an automatic cleanup policy keeping the latest `IMAGE_KEEP_COUNT` images, attaches Firebase to your project, locates or creates a Firebase Web App and writes `FIREBASE_API_KEY`, `FIREBASE_APP_ID`, and `FIREBASE_MESSAGING_SENDER_ID` into `infra/.env`, and authorizes your active `gcloud` email.
+   Enables required APIs (`run`, `firestore`, `storage`, `aiplatform`, `identitytoolkit`, `firebase`, `artifactregistry`, `cloudbuild`), creates the dedicated least-privilege service account `sa-omi-pixel`, provisions the Firestore `omi-pixel` database and GCS audio bucket (applying a lifecycle rule on `sessions/*.wav` when `AUDIO_RETENTION_DAYS > 0`), creates the `omi-pixel` Artifact Registry repository with an automatic cleanup policy keeping the latest `IMAGE_KEEP_COUNT` images, attaches Firebase to your project, locates or creates a Firebase Web App and writes `FIREBASE_API_KEY`, `FIREBASE_APP_ID`, and `FIREBASE_MESSAGING_SENDER_ID` into `infra/.env`, and authorizes your active `gcloud` email.
 
 3. **Enable Google Sign-In (One-Time)**:
    - Enable the **Google** sign-in provider in Firebase Console: `https://console.firebase.google.com/project/<your-project-id>/authentication/providers`
@@ -129,15 +129,15 @@ No local Flutter, Dart, or Go installation is required — only `gcloud` and `cu
    ```bash
    make release
    ```
-   `preflight` validates `gcloud`, APIs, Firestore, GCS, allowlist, and Firebase Web keys before deploying (without requiring local `go` or `flutter`); `deploy` builds `service/Dockerfile` via Cloud Build into `${GCP_REGION}-docker.pkg.dev/${GOOGLE_CLOUD_PROJECT}/omi-pixel/${SERVICE_NAME}`, deploys that image to Cloud Run with `--min-instances=0`, forwards all model and Firebase Web settings, prints your live Cloud Run URL (`https://omi-pixel-service-xyz.a.run.app`), and automatically adds the Cloud Run hostname to Firebase Authorized Domains (printing a clear manual fallback link if IAM permissions disallow patching); `postflight` verifies `/api/health`, `/`, and `401` auth enforcement.
+   `preflight` validates `gcloud`, APIs, Firestore, GCS, the `omi-pixel` Artifact Registry repository, allowlist, and Firebase Web keys before deploying (without requiring local `go` or `flutter`); `deploy` builds `service/Dockerfile` via Cloud Build into `${GCP_REGION}-docker.pkg.dev/${GOOGLE_CLOUD_PROJECT}/omi-pixel/${SERVICE_NAME}`, deploys that image to Cloud Run with `--min-instances=0`, forwards all model and Firebase Web settings, prints your live Cloud Run URL (`https://omi-pixel-service-xyz.a.run.app`), and automatically adds the Cloud Run hostname to Firebase Authorized Domains (printing a clear manual fallback link if IAM permissions disallow patching); `postflight` verifies `/api/health`, `/`, and `401` auth enforcement.
 
 ### Storage Retention & Idle Cost Expectations
 
 - **Idle Compute (`$0.00/mo`)**: Cloud Run deploys with `--min-instances=0`, so you pay nothing for compute when no recordings or review requests are active.
 - **Container Image Pruning (`IMAGE_KEEP_COUNT`, default `3`)**: `make deploy` pushes images to the dedicated `omi-pixel` Artifact Registry repository (instead of accumulating unpruned images in `cloud-run-source-deploy`). `make setup` attaches a cleanup policy that keeps only the latest `IMAGE_KEEP_COUNT` versions and deletes older versions automatically.
-- **WAV Audio Retention (`AUDIO_RETENTION_DAYS`, default `90`)**: Raw 16kHz 16-bit mono WAV files consume `~1.9 MB/min` in Cloud Storage (`sessions/{sessionID}/audio.wav`). By default, `make setup` applies a GCS lifecycle rule to delete `sessions/*.wav` objects after `90` days (set `AUDIO_RETENTION_DAYS=0` in `infra/.env` and re-run `make setup` to disable automatic expiration).
+- **WAV Audio Retention (`AUDIO_RETENTION_DAYS`, default `0` — opt-in)**: Raw 16kHz 16-bit mono WAV files consume `~1.9 MB/min` in Cloud Storage (`sessions/{sessionID}/audio.wav`). By default (`AUDIO_RETENTION_DAYS=0`), `make setup` leaves existing bucket lifecycle rules untouched so personal recordings are never silently expired. To opt into automatic expiration, set a positive value (for example `AUDIO_RETENTION_DAYS=90`) in `infra/.env` and re-run `make setup`. To later clear existing bucket lifecycle rules, set `AUDIO_RETENTION_DAYS=0` and run `./infra/setup.sh --clear-audio-lifecycle`.
   - **Important**: Expiring WAV files in Cloud Storage removes audio playback for expired sessions, while **all Firestore transcripts, speaker turns, titles, and summaries remain intact and readable**.
-- **Personal Free-Tier Fit**: With `--min-instances=0`, bounded container image count, and WAV retention enabled, idle Firestore + Cloud Storage + Artifact Registry usage for personal self-hosting typically stays within Google Cloud Free Tier limits (active Vertex AI transcription/summarization calls are billed per usage).
+- **Personal Free-Tier Fit**: With `--min-instances=0`, bounded container image count, and optional WAV retention, idle Firestore + Cloud Storage + Artifact Registry usage for personal self-hosting typically stays within Google Cloud Free Tier limits (active Vertex AI transcription/summarization calls are billed per usage).
 
 ### Teardown & Cleanup (`make teardown`)
 

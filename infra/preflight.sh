@@ -144,6 +144,15 @@ else
   warn "GCS Bucket 'gs://${BUCKET}' not found. Run ./setup.sh to create it (audio will fall back to inline processing)."
 fi
 
+# 6a. Artifact Registry repository exists
+echo ""
+echo "-- Artifact Registry Repository --"
+if gcloud artifacts repositories describe omi-pixel --location="${REGION}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+  pass "Artifact Registry repository 'omi-pixel' exists in ${REGION}"
+else
+  fail "Artifact Registry repository 'omi-pixel' not found in ${REGION} (project ${PROJECT_ID}). Run ./setup.sh to create it."
+fi
+
 # 6b. Firebase Web SPA client keys check
 echo ""
 echo "-- Firebase Web SPA Configuration --"
