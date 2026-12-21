@@ -4,6 +4,7 @@ import (
 	"embed"
 	"io/fs"
 	"net/http"
+	"path"
 	"strings"
 )
 
@@ -20,6 +21,16 @@ func StaticHandler() http.Handler {
 	fileServer := http.FileServer(http.FS(sub))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "" || strings.HasSuffix(r.URL.Path, "/") {
+			http.NotFound(w, r)
+			return
+		}
+		cleanPath := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
+		if cleanPath == "" || !fs.ValidPath(cleanPath) {
+			http.NotFound(w, r)
+			return
+		}
+		info, err := fs.Stat(sub, cleanPath)
+		if err != nil || info.IsDir() {
 			http.NotFound(w, r)
 			return
 		}

@@ -9,7 +9,7 @@ import (
 )
 
 var (
-	moduleScriptRe = regexp.MustCompile(`(?s)<script type="module">(.*?)</script>`)
+	moduleScriptRe = regexp.MustCompile(`(?s)<script type="module"(?:\s+nonce="[^"]*")?>(.*?)</script>`)
 	esmImportRe    = regexp.MustCompile(`(?s)import\s*\{.*?\}\s*from\s*"[^"]+";`)
 )
 

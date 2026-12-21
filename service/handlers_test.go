@@ -4045,16 +4045,24 @@ func TestWebSPASecurityHeadersAndSRI(t *testing.T) {
 	if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
 		t.Errorf("static asset X-Content-Type-Options = %q, want nosniff", got)
 	}
+	if got := rec.Header().Get("Cache-Control"); got != "public, max-age=31536000, immutable" {
+		t.Errorf("static asset Cache-Control = %q, want %q", got, "public, max-age=31536000, immutable")
+	}
 	if rec.Body.Len() == 0 {
 		t.Errorf("GET /static/lustrous-lit-0.3.1.bundle.js returned empty body")
 	}
 
-	// Verify /static/ directory listing is disabled.
-	req = httptest.NewRequest(http.MethodGet, "/static/", nil)
-	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusNotFound {
-		t.Errorf("GET /static/ status = %d, want %d", rec.Code, http.StatusNotFound)
+	// Verify /static/ directory listing is disabled and missing assets are not immutable-cached.
+	for _, missingPath := range []string{"/static/", "/static/missing.js"} {
+		req = httptest.NewRequest(http.MethodGet, missingPath, nil)
+		rec = httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("GET %s status = %d, want %d", missingPath, rec.Code, http.StatusNotFound)
+		}
+		if cc := rec.Header().Get("Cache-Control"); strings.Contains(cc, "immutable") || cc != "" {
+			t.Errorf("GET %s Cache-Control = %q, want empty (404s must not be immutable-cached)", missingPath, cc)
+		}
 	}
 
 	// Verify API endpoints also receive base security headers.

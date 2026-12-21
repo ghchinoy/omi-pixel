@@ -33,7 +33,7 @@ DART_DEFINES := --dart-define=FIREBASE_PROJECT_ID=$(GOOGLE_CLOUD_PROJECT) \
 	--dart-define=FIREBASE_APP_ID=$(FIREBASE_ANDROID_APP_ID) \
 	--dart-define=FIREBASE_MESSAGING_SENDER_ID=$(FIREBASE_MESSAGING_SENDER_ID)
 
-.PHONY: help run-local run-local-noauth run-app adb-reverse configure-firebase sync-firebase-env doctor-app authorize deauthorize setup preflight deploy postflight release test analyze build-apk install-apk icons clean
+.PHONY: help run-local run-local-noauth run-app adb-reverse configure-firebase sync-firebase-env doctor-app authorize deauthorize setup preflight deploy postflight release test analyze build-apk install-apk icons vendor-lustrous clean
 
 ## help: Display this help message
 help:
@@ -67,6 +67,7 @@ help:
 	@echo "  make build-apk         Build release Android APK (app-release.apk)"
 	@echo "  make install-apk         Build and install release APK onto connected Pixel"
 	@echo "  make icons               Regenerate all Android/iOS app launcher icons"
+	@echo "  make vendor-lustrous     Rebuild vendored @ghchinoy/lustrous-lit ES module bundle"
 	@echo "  make clean               Clean Flutter/Gradle build caches and Go binary"
 	@echo ""
 
@@ -208,6 +209,11 @@ install-apk: build-apk
 icons:
 	@echo "==> Regenerating launcher icons..."
 	cd app && dart run flutter_launcher_icons
+
+## vendor-lustrous: Rebuild vendored @ghchinoy/lustrous-lit ES module bundle (LUSTROUS_VERSION=0.3.1)
+vendor-lustrous:
+	@echo "==> Vendoring @ghchinoy/lustrous-lit@$(or $(LUSTROUS_VERSION),0.3.1)..."
+	@./service/web/vendor-lustrous.sh $(or $(LUSTROUS_VERSION),0.3.1)
 
 ## clean: Clean build artifacts
 clean:
