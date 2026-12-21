@@ -1285,6 +1285,10 @@ func (s *Server) handleDownloadAudio(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if !session.HasAudio {
+		http.Error(w, "audio not found", http.StatusNotFound)
+		return
+	}
 
 	etag := audioETag(session.AudioSHA256)
 	if ifNoneMatchMatches(r.Header.Values("If-None-Match"), etag) {

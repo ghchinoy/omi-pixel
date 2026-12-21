@@ -64,13 +64,15 @@ func TestHandleDownloadAudio_ETagAndCaching(t *testing.T) {
 
 	store := NewMemoryStore()
 	backing := &NoopAudioStore{}
-	if _, err := backing.UploadWAV(ctx, "sess_cache", wav); err != nil {
+	cacheAudioURL, err := backing.UploadWAV(ctx, "sess_cache", wav)
+	if err != nil {
 		t.Fatalf("UploadWAV failed: %v", err)
 	}
 	if err := store.SaveSession(ctx, &Session{
 		ID:          "sess_cache",
 		OwnerUID:    "dev-user-uid",
 		Status:      StatusCompleted,
+		AudioURL:    cacheAudioURL,
 		AudioSHA256: hash,
 		AudioBytes:  int64(len(wav)),
 		CreatedAt:   time.Now().UTC(),
@@ -79,15 +81,31 @@ func TestHandleDownloadAudio_ETagAndCaching(t *testing.T) {
 	}
 
 	// Legacy session without AudioSHA256.
-	if _, err := backing.UploadWAV(ctx, "sess_no_hash", wav); err != nil {
+	noHashAudioURL, err := backing.UploadWAV(ctx, "sess_no_hash", wav)
+	if err != nil {
 		t.Fatalf("UploadWAV failed: %v", err)
 	}
 	if err := store.SaveSession(ctx, &Session{
 		ID:         "sess_no_hash",
 		OwnerUID:   "dev-user-uid",
 		Status:     StatusCompleted,
+		AudioURL:   noHashAudioURL,
 		AudioBytes: int64(len(wav)),
 		CreatedAt:  time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("SaveSession failed: %v", err)
+	}
+
+	// Failed-upload session: AudioSHA256 and AudioBytes were saved before UploadWAV failed,
+	// leaving AudioURL empty (HasAudio == false).
+	if err := store.SaveSession(ctx, &Session{
+		ID:          "sess_failed_upload",
+		OwnerUID:    "dev-user-uid",
+		Status:      StatusFailed,
+		AudioURL:    "",
+		AudioSHA256: hash,
+		AudioBytes:  int64(len(wav)),
+		CreatedAt:   time.Now().UTC(),
 	}); err != nil {
 		t.Fatalf("SaveSession failed: %v", err)
 	}
@@ -203,6 +221,47 @@ func TestHandleDownloadAudio_ETagAndCaching(t *testing.T) {
 			t.Errorf("Cache-Control = %q, want private, max-age=3600, must-revalidate", got)
 		}
 	})
+
+	t.Run("failed_upload_session_returns_404_before_etag_and_range_checks", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			ifNoneMatch string
+			rangeHeader string
+		}{
+			{name: "matching_etag", ifNoneMatch: wantETag},
+			{name: "wildcard_etag", ifNoneMatch: "*"},
+			{name: "out_of_bounds_range", rangeHeader: fmt.Sprintf("bytes=%d-", len(wav)+100)},
+			{name: "valid_range", rangeHeader: "bytes=0-1023"},
+			{name: "plain_get"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				beforeFull := audioStore.fullCalls.Load()
+				beforeRange := audioStore.rangeCalls.Load()
+
+				req := httptest.NewRequest(http.MethodGet, "/api/sessions/sess_failed_upload/audio", nil)
+				if tc.ifNoneMatch != "" {
+					req.Header.Set("If-None-Match", tc.ifNoneMatch)
+				}
+				if tc.rangeHeader != "" {
+					req.Header.Set("Range", tc.rangeHeader)
+				}
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+
+				if rec.Code != http.StatusNotFound {
+					t.Fatalf("status = %d, want 404 (body=%q)", rec.Code, rec.Body.String())
+				}
+				if got := strings.TrimSpace(rec.Body.String()); got != "audio not found" {
+					t.Errorf("body = %q, want %q", got, "audio not found")
+				}
+				if audioStore.fullCalls.Load() != beforeFull || audioStore.rangeCalls.Load() != beforeRange {
+					t.Errorf("AudioStore should not be called when HasAudio is false: full=%d->%d range=%d->%d",
+						beforeFull, audioStore.fullCalls.Load(), beforeRange, audioStore.rangeCalls.Load())
+				}
+			})
+		}
+	})
 }
 
 func TestHandleDownloadAudio_ByteRanges(t *testing.T) {
@@ -213,15 +272,19 @@ func TestHandleDownloadAudio_ByteRanges(t *testing.T) {
 
 	store := NewMemoryStore()
 	backing := &NoopAudioStore{}
-	for _, id := range []string{"sess_range", "sess_legacy_range"} {
-		if _, err := backing.UploadWAV(ctx, id, wav); err != nil {
-			t.Fatalf("UploadWAV(%s) failed: %v", id, err)
-		}
+	rangeAudioURL, err := backing.UploadWAV(ctx, "sess_range", wav)
+	if err != nil {
+		t.Fatalf("UploadWAV(sess_range) failed: %v", err)
+	}
+	legacyAudioURL, err := backing.UploadWAV(ctx, "sess_legacy_range", wav)
+	if err != nil {
+		t.Fatalf("UploadWAV(sess_legacy_range) failed: %v", err)
 	}
 	if err := store.SaveSession(ctx, &Session{
 		ID:          "sess_range",
 		OwnerUID:    "dev-user-uid",
 		Status:      StatusCompleted,
+		AudioURL:    rangeAudioURL,
 		AudioSHA256: hash,
 		AudioBytes:  int64(total),
 		CreatedAt:   time.Now().UTC(),
@@ -232,6 +295,7 @@ func TestHandleDownloadAudio_ByteRanges(t *testing.T) {
 		ID:          "sess_legacy_range",
 		OwnerUID:    "dev-user-uid",
 		Status:      StatusCompleted,
+		AudioURL:    legacyAudioURL,
 		AudioSHA256: hash,
 		AudioBytes:  0, // Legacy session without AudioBytes metadata
 		CreatedAt:   time.Now().UTC(),
@@ -599,13 +663,15 @@ func BenchmarkHandleDownloadAudio(b *testing.B) {
 
 	store := NewMemoryStore()
 	backing := &NoopAudioStore{}
-	if _, err := backing.UploadWAV(ctx, "bench_audio", wav); err != nil {
+	benchAudioURL, err := backing.UploadWAV(ctx, "bench_audio", wav)
+	if err != nil {
 		b.Fatalf("UploadWAV failed: %v", err)
 	}
 	if err := store.SaveSession(ctx, &Session{
 		ID:          "bench_audio",
 		OwnerUID:    "dev-user-uid",
 		Status:      StatusCompleted,
+		AudioURL:    benchAudioURL,
 		AudioSHA256: hash,
 		AudioBytes:  int64(len(wav)),
 		CreatedAt:   time.Now().UTC(),

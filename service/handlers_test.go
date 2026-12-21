@@ -936,8 +936,17 @@ func TestSessionOwnershipIsolationAcrossUsers(t *testing.T) {
 	}
 
 	wavA := buildPCM16WAV(make([]byte, 3200), 16000, 1)
-	if _, err := audioStore.UploadWAV(ctx, "sess_owner_a", wavA); err != nil {
+	audioURLA, err := audioStore.UploadWAV(ctx, "sess_owner_a", wavA)
+	if err != nil {
 		t.Fatalf("UploadWAV(sess_owner_a) error = %v", err)
+	}
+	if sessA, err := store.GetSession(ctx, "sess_owner_a"); err != nil {
+		t.Fatalf("GetSession(sess_owner_a) error = %v", err)
+	} else {
+		sessA.AudioURL = audioURLA
+		if err := store.SaveSession(ctx, sessA); err != nil {
+			t.Fatalf("SaveSession(sess_owner_a) error = %v", err)
+		}
 	}
 
 	// User B creates their own session to verify list isolation and resolve-duplicate atomicity.
@@ -1277,8 +1286,17 @@ func TestSessionTranscriptSharing(t *testing.T) {
 		{Speaker: "Speaker 1", SpeakerID: 0, Text: "Shared transcript content", Start: 0, End: 2},
 	})
 	wav := buildPCM16WAV(make([]byte, 3200), 16000, 1)
-	if _, err := audioStore.UploadWAV(ctx, "sess_shared_1", wav); err != nil {
+	sharedAudioURL, err := audioStore.UploadWAV(ctx, "sess_shared_1", wav)
+	if err != nil {
 		t.Fatalf("UploadWAV failed: %v", err)
+	}
+	if sessShared, err := store.GetSession(ctx, "sess_shared_1"); err != nil {
+		t.Fatalf("GetSession(sess_shared_1) failed: %v", err)
+	} else {
+		sessShared.AudioURL = sharedAudioURL
+		if err := store.SaveSession(ctx, sessShared); err != nil {
+			t.Fatalf("SaveSession(sess_shared_1) failed: %v", err)
+		}
 	}
 
 	// Non-owner User B cannot share User A's session (uniform 404 since User B has no read access)
@@ -1467,19 +1485,21 @@ func TestLegacySessionSharedWithNonAdmin(t *testing.T) {
 	}
 
 	// Seed a legacy un-backfilled session (empty OwnerUID) with segments and audio
+	wav := buildPCM16WAV(make([]byte, 3200), 16000, 1)
+	legacyAudioURL, err := audioStore.UploadWAV(ctx, "sess_legacy_shared", wav)
+	if err != nil {
+		t.Fatalf("UploadWAV failed: %v", err)
+	}
 	_ = store.SaveSession(ctx, &Session{
 		ID:       "sess_legacy_shared",
 		OwnerUID: "",
 		Title:    "Legacy Recording",
 		Status:   StatusCompleted,
+		AudioURL: legacyAudioURL,
 	})
 	_ = store.SaveSegments(ctx, "sess_legacy_shared", []Segment{
 		{Speaker: "Speaker 1", SpeakerID: 0, Text: "Legacy shared transcript", Start: 0, End: 2},
 	})
-	wav := buildPCM16WAV(make([]byte, 3200), 16000, 1)
-	if _, err := audioStore.UploadWAV(ctx, "sess_legacy_shared", wav); err != nil {
-		t.Fatalf("UploadWAV failed: %v", err)
-	}
 
 	// Before sharing, non-admin member gets uniform 404
 	preReq := asCaller(httptest.NewRequest(http.MethodGet, "/api/sessions/sess_legacy_shared", nil), "uid-member", "member@example.com", "member")
@@ -4282,6 +4302,7 @@ func TestHTTPErrorsSanitizedAndLoggedServerSide(t *testing.T) {
 			OwnerUID:   "uid-alice",
 			OwnerEmail: "alice@example.com",
 			Status:     StatusCompleted,
+			AudioURL:   "memory://sessions/sess_alice_err/audio.wav",
 		})
 
 		// 1. GET /audio when missing from NoopAudioStore must return generic 404
@@ -4353,6 +4374,7 @@ func TestHTTPErrorsSanitizedAndLoggedServerSide(t *testing.T) {
 			OwnerUID:   "uid-alice",
 			OwnerEmail: "alice@example.com",
 			Status:     StatusCompleted,
+			AudioURL:   "gs://secret-prod-bucket/sessions/sess_backend_err/audio.wav",
 		})
 		audioErr := errors.New("failed creating reader for sessions/sess_backend_err/audio.wav: gs://secret-prod-bucket permission denied")
 		audioStore := &failingAudioStore{AudioStore: &NoopAudioStore{}, downloadErr: audioErr}
@@ -4545,6 +4567,10 @@ func (s *reprocessSpyAudioStore) DownloadWAV(_ context.Context, _ string) (io.Re
 		return nil, 0, s.downloadErr
 	}
 	return io.NopCloser(bytes.NewReader(s.payload)), int64(len(s.payload)), nil
+}
+
+func (s *reprocessSpyAudioStore) DownloadWAVRange(_ context.Context, _ string, _, _ int64) (io.ReadCloser, AudioRange, error) {
+	return nil, AudioRange{}, ErrAudioNotFound
 }
 
 func (s *reprocessSpyAudioStore) DeleteWAV(_ context.Context, _ string) error { return nil }
