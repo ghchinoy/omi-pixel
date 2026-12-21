@@ -431,6 +431,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         title: const Text('Settings'),
         actions: [
           IconButton(
+            tooltip: _savingSettings ? 'Saving settings' : 'Save settings',
             icon: _savingSettings
                 ? const SizedBox(
                     width: 18,

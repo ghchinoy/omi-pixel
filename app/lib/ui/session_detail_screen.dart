@@ -20,6 +20,9 @@ class SessionDetailScreen extends StatefulWidget {
   final Session session;
 
   @visibleForTesting
+  final Stream<PlayerState>? playerStateStreamForTesting;
+
+  @visibleForTesting
   final Future<void> Function(String audioUrl, {Map<String, String>? headers})? audioLoader;
 
   @visibleForTesting
@@ -28,6 +31,7 @@ class SessionDetailScreen extends StatefulWidget {
   const SessionDetailScreen({
     super.key,
     required this.session,
+    this.playerStateStreamForTesting,
     this.audioLoader,
     this.tokenProvider,
   });
@@ -88,7 +92,11 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
       }
     });
     _fetchFullSessionDetail();
-    _initAudio();
+    if (widget.playerStateStreamForTesting != null) {
+      _audioAvailable = true;
+    } else {
+      _initAudio();
+    }
     _startProcessingPollIfNeeded();
   }
 
@@ -653,7 +661,7 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
                       Row(
                         children: [
                           StreamBuilder<PlayerState>(
-                            stream: _audioPlayer.playerStateStream,
+                            stream: widget.playerStateStreamForTesting ?? _audioPlayer.playerStateStream,
                             builder: (context, snapshot) {
                               final playerState = snapshot.data;
                               final processingState = playerState?.processingState;
@@ -669,18 +677,21 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
                               } else if (!playing) {
                                 return IconButton(
                                   icon: const Icon(Icons.play_circle_fill, size: 36),
+                                  tooltip: 'Play audio',
                                   color: theme.colorScheme.primary,
                                   onPressed: _audioPlayer.play,
                                 );
                               } else if (processingState != ProcessingState.completed) {
                                 return IconButton(
                                   icon: const Icon(Icons.pause_circle_filled, size: 36),
+                                  tooltip: 'Pause audio',
                                   color: theme.colorScheme.primary,
                                   onPressed: _audioPlayer.pause,
                                 );
                               } else {
                                 return IconButton(
                                   icon: const Icon(Icons.replay_circle_filled, size: 36),
+                                  tooltip: 'Replay audio',
                                   color: theme.colorScheme.primary,
                                   onPressed: () => _audioPlayer.seek(Duration.zero),
                                 );

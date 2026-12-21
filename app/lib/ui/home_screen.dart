@@ -186,6 +186,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
                 IconButton(
                   icon: const Icon(Icons.refresh, size: 20),
+                  tooltip: 'Refresh conversations',
                   onPressed: () => SessionManager.instance.refreshSessions(),
                 ),
               ],
