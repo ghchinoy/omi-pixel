@@ -426,16 +426,24 @@ class GeminiLiveService {
         final ts = (json['timestamp'] as num?)?.toDouble() ?? 0.0;
 
         if (text != null && text.trim().isNotEmpty) {
-          debugPrint('[GeminiLive] >>> [${isFinal ? "Final" : "Interim"}] "$text"');
+          final trimmed = text.trim();
+          if (kDebugMode) {
+            debugPrint(
+              '[GeminiLive] >>> [${isFinal ? "Final" : "Interim"}] '
+              'transcript received (${trimmed.length} chars)',
+            );
+          }
           _transcriptController.add(LiveTranscriptEvent(
-            text: text.trim(),
+            text: trimmed,
             isTurnComplete: isFinal,
             timestamp: ts,
           ));
         }
       }
     } catch (e) {
-      debugPrint('[GeminiLive] Error parsing proxy message: $e');
+      if (kDebugMode) {
+        debugPrint('[GeminiLive] Error parsing proxy message: $e');
+      }
     }
   }
 
