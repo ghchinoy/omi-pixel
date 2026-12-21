@@ -86,12 +86,16 @@ function makeMockElement(id = "") {
 
 function createSpaContext(initialSessions = []) {
   let apiSessions = initialSessions;
+  let customFetch = null;
+  const snackCalls = [];
   const elements = new Map();
   for (const id of [
     "app-view",
     "app-live-region",
     "dup-live-region",
     "dup-compare-dialog",
+    "dup-dialog-content",
+    "dup-dialog-error",
     "header-actions",
     "theme-switcher",
     "brand-home-btn",
@@ -103,6 +107,14 @@ function createSpaContext(initialSessions = []) {
   ]) {
     elements.set(id, makeMockElement(id));
   }
+  const dupDialog = elements.get("dup-compare-dialog");
+  dupDialog.showModal = function () {
+    this.open = true;
+  };
+  dupDialog.close = function () {
+    this.open = false;
+    if (typeof this.onclose === "function") this.onclose();
+  };
 
   let dateParseCalls = 0;
   const RealDate = Date;
@@ -139,12 +151,19 @@ function createSpaContext(initialSessions = []) {
     requestAnimationFrame: (cb) => cb(),
     readLustrousThemePreference: () => "system",
     setLustrousTheme: () => {},
-    showSnack: () => {},
-    fetch: async () => ({
-      ok: true,
-      status: 200,
-      json: async () => apiSessions,
-    }),
+    showSnack: (msg, opts) => {
+      snackCalls.push({ msg, opts: opts || null, dialogOpen: dupDialog.open });
+    },
+    fetch: async (...args) => {
+      if (typeof customFetch === "function") {
+        return customFetch(...args);
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => apiSessions,
+      };
+    },
     document: {
       title: "",
       activeElement: null,
@@ -184,6 +203,9 @@ function createSpaContext(initialSessions = []) {
       paintSessionList,
       updateSessionCards,
       activateView,
+      openDuplicateCompareModal,
+      renderDuplicateCompareContent,
+      resolveDuplicatePair,
       findDuplicatePairs: __origFindDuplicatePairs,
       getCachedDuplicatePairs: () => cachedDuplicatePairs,
       getCachedDuplicateSessionIds: () => cachedDuplicateSessionIds,
@@ -205,6 +227,9 @@ function createSpaContext(initialSessions = []) {
     elements,
     document: sandbox.document,
     setApiSessions(next) { apiSessions = next; },
+    setFetchImpl(fn) { customFetch = fn; },
+    getSnackCalls() { return snackCalls.slice(); },
+    resetSnackCalls() { snackCalls.length = 0; },
     getDateParseCalls() { return dateParseCalls; },
     resetDateParseCalls() { dateParseCalls = 0; },
   };
@@ -1252,6 +1277,121 @@ func TestSessionDetailPollingFocusAndNavigationRaceGuard(t *testing.T) {
 
   assert.equal(ctx.document.activeElement.tagName, "LUSTROUS-TEXT");
   assert.equal(ctx.document.activeElement.getAttribute("heading"), "2", "stale list RAF must not steal focus from newly navigated detail view");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+	runNodeScript(t, harness)
+}
+
+func TestDuplicateCompareModalErrorBannerAndLiveRegion(t *testing.T) {
+	inlineScript := extractInlineScript(t)
+	harness := buildHarnessPrefix(inlineScript) + `
+(async () => {
+  const ctx = createSpaContext([]);
+  const dialog = ctx.elements.get("dup-compare-dialog");
+  const content = ctx.elements.get("dup-dialog-content");
+  const errorSlot = ctx.elements.get("dup-dialog-error");
+  const dupLiveRegion = ctx.elements.get("dup-live-region");
+
+  const detailA = {
+    id: "sess-a",
+    title: "Standup A",
+    status: "completed",
+    duration_seconds: 120,
+    has_audio: false,
+    segments: [{ speaker: "Speaker 1", text: "Hello" }],
+  };
+  const detailB = {
+    id: "sess-b",
+    title: "Standup B",
+    status: "completed",
+    duration_seconds: 118,
+    has_audio: false,
+    segments: [{ speaker: "Speaker 1", text: "Hello" }],
+  };
+
+  // 1. Opening compare modal for recordings without audio updates #dup-live-region to ready state
+  //    and renders #dup-dialog-error directly above .dup-actions.
+  ctx.setFetchImpl(async (url) => {
+    if (url === "/api/sessions/sess-a") return { ok: true, status: 200, json: async () => detailA };
+    if (url === "/api/sessions/sess-b") return { ok: true, status: 200, json: async () => detailB };
+    return { ok: true, status: 200, json: async () => [] };
+  });
+
+  await ctx.spa.openDuplicateCompareModal("sess-a", "sess-b", "Overlapping recording window");
+  assert.equal(dialog.open, true, "compare dialog should remain open");
+  assert.equal(
+    dupLiveRegion.getAttribute("message"),
+    "Comparison details ready.",
+    "#dup-live-region must clear stale loading text when neither recording has audio"
+  );
+  const errorSlotIdx = content.innerHTML.indexOf('<div id="dup-dialog-error"></div>');
+  const actionsIdx = content.innerHTML.indexOf('<div class="dup-actions">');
+  assert.ok(errorSlotIdx !== -1, "expected #dup-dialog-error slot inside compare dialog");
+  assert.ok(actionsIdx > errorSlotIdx, "#dup-dialog-error must appear directly above .dup-actions");
+
+  // 2. Failed resolveDuplicatePair renders role="alert" banner inside #dup-dialog-error,
+  //    updates #dup-live-region, keeps dialog open, and skips showSnack.
+  ctx.resetSnackCalls();
+  const readyKey = Number(dupLiveRegion.getAttribute("announcement-key"));
+  ctx.setFetchImpl(async (url) => {
+    if (url === "/api/sessions/resolve-duplicate") {
+      return { ok: false, status: 500, json: async () => ({}) };
+    }
+    return { ok: true, status: 200, json: async () => [] };
+  });
+
+  await ctx.spa.resolveDuplicatePair(dialog, ["sess-a"], ["sess-b"], "Kept Recording A and deleted Recording B.");
+  assert.equal(dialog.open, true, "compare dialog must stay open on resolve error");
+  assert.equal(ctx.getSnackCalls().length, 0, "showSnack must not be called while modal is open on error");
+  assert.match(
+    errorSlot.innerHTML,
+    /<lustrous-banner[^>]*role="alert"[^>]*variant="error"[^>]*icon="warning"[^>]*>Failed to resolve duplicate: API error: HTTP 500<\/lustrous-banner>/,
+    "expected role=alert error banner inside #dup-dialog-error"
+  );
+  assert.equal(
+    dupLiveRegion.getAttribute("message"),
+    "Failed to resolve duplicate: API error: HTTP 500",
+    "#dup-live-region must announce duplicate resolution error"
+  );
+  const firstErrKey = Number(dupLiveRegion.getAttribute("announcement-key"));
+  assert.ok(firstErrKey > readyKey, "announcement-key must increment on error");
+
+  // 3. Repeated failure clears #dup-dialog-error before sending request and re-announces the same error.
+  let clearedBeforeRequest = false;
+  ctx.setFetchImpl(async (url) => {
+    if (url === "/api/sessions/resolve-duplicate") {
+      clearedBeforeRequest = errorSlot.innerHTML === "";
+      return { ok: false, status: 500, json: async () => ({}) };
+    }
+    return { ok: true, status: 200, json: async () => [] };
+  });
+
+  await ctx.spa.resolveDuplicatePair(dialog, ["sess-a"], ["sess-b"], "Kept Recording A and deleted Recording B.");
+  assert.equal(clearedBeforeRequest, true, "#dup-dialog-error must be cleared before retrying resolveDuplicatePair");
+  assert.equal(ctx.getSnackCalls().length, 0, "showSnack must still not be called on repeated error");
+  assert.match(errorSlot.innerHTML, /role="alert"/, "error banner must be re-inserted on repeated failure");
+  const secondErrKey = Number(dupLiveRegion.getAttribute("announcement-key"));
+  assert.ok(secondErrKey > firstErrKey, "announcement-key must increment again on repeated identical error");
+
+  // 4. Successful resolution clears #dup-dialog-error, closes the dialog before calling showSnack,
+  //    and shows the success snackbar.
+  ctx.setFetchImpl(async (url) => {
+    if (url === "/api/sessions/resolve-duplicate") {
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }
+    return { ok: true, status: 200, json: async () => [] };
+  });
+
+  await ctx.spa.resolveDuplicatePair(dialog, ["sess-a"], ["sess-b"], "Kept Recording A and deleted Recording B.");
+  assert.equal(errorSlot.innerHTML, "", "#dup-dialog-error must be cleared on retry/success");
+  assert.equal(dialog.open, false, "dialog must close on successful resolution");
+  const snacks = ctx.getSnackCalls();
+  assert.equal(snacks.length, 1, "showSnack must be called once on success");
+  assert.equal(snacks[0].msg, "Kept Recording A and deleted Recording B.");
+  assert.equal(snacks[0].dialogOpen, false, "dialog.close() must run before showSnack()");
 })().catch((err) => {
   console.error(err);
   process.exit(1);
