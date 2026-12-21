@@ -128,6 +128,7 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final lustrous = LustrousColors.of(context);
 
     return Scaffold(
       appBar: AppBar(
@@ -244,8 +245,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                         Icon(
                                           authBlocked ? Icons.lock_outline : Icons.speaker_notes_off,
                                           size: 48,
-                                          color: theme.colorScheme.onSurfaceVariant
-                                              .withValues(alpha: 0.4),
+                                          color: lustrous.subtleIcon,
                                         ),
                                         const SizedBox(height: 12),
                                         Text(
@@ -257,8 +257,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                           emptySubtitle,
                                           textAlign: TextAlign.center,
                                           style: TextStyle(
-                                            color: theme.colorScheme.onSurfaceVariant
-                                                .withValues(alpha: 0.7),
+                                            color: lustrous.subtleText,
                                             fontSize: 13,
                                           ),
                                         ),
@@ -922,9 +921,8 @@ class _HomeScreenState extends State<HomeScreen> {
                     width: double.infinity,
                     height: 48,
                     child: FilledButton.icon(
-                      style: FilledButton.styleFrom(
-                        backgroundColor: Colors.red.shade600,
-                        foregroundColor: Colors.white,
+                      style: LustrousTheme.destructiveButtonStyle(
+                        context,
                         shape: RoundedRectangleBorder(
                           borderRadius: BorderRadius.circular(12),
                         ),
@@ -1278,6 +1276,7 @@ class _ScanBottomSheetContentState extends State<_ScanBottomSheetContent> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final lustrous = LustrousColors.of(context);
 
     return StreamBuilder<bool>(
       stream: BleService.instance.scanningStream,
@@ -1313,7 +1312,7 @@ class _ScanBottomSheetContentState extends State<_ScanBottomSheetContent> {
                 isScanning
                     ? 'Scanning for nearby BLE devices...'
                     : (_devices.isEmpty ? 'No devices found.' : 'Select your Omi device to connect.'),
-                style: const TextStyle(color: Colors.grey, fontSize: 13),
+                style: TextStyle(color: lustrous.subtleText, fontSize: 13),
               ),
               const SizedBox(height: 16),
               Expanded(
@@ -1325,14 +1324,14 @@ class _ScanBottomSheetContentState extends State<_ScanBottomSheetContent> {
                             Icon(
                               Icons.bluetooth_searching,
                               size: 40,
-                              color: theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.4),
+                              color: lustrous.subtleIcon,
                             ),
                             const SizedBox(height: 12),
                             Text(
                               isScanning
                                   ? 'Listening for Bluetooth signals...'
                                   : 'No devices found. Ensure device is blinking red.',
-                              style: const TextStyle(color: Colors.grey),
+                              style: TextStyle(color: lustrous.subtleText),
                               textAlign: TextAlign.center,
                             ),
                           ],
@@ -1354,7 +1353,9 @@ class _ScanBottomSheetContentState extends State<_ScanBottomSheetContent> {
                                   : theme.colorScheme.surfaceContainerHighest,
                               child: Icon(
                                 Icons.bluetooth,
-                                color: isOmi ? theme.colorScheme.primary : Colors.grey,
+                                color: isOmi
+                                    ? theme.colorScheme.primary
+                                    : theme.colorScheme.onSurfaceVariant,
                               ),
                             ),
                             title: Text(

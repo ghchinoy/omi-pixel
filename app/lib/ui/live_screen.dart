@@ -8,6 +8,7 @@ import '../services/gemini_live_service.dart';
 import '../services/session_manager.dart';
 import '../theme/lustrous_theme.dart';
 import 'session_detail_screen.dart';
+import 'widgets/live_status_dot.dart';
 
 class LiveScreen extends StatefulWidget {
   static bool isActive = false;
@@ -32,11 +33,10 @@ class LiveScreen extends StatefulWidget {
   State<LiveScreen> createState() => _LiveScreenState();
 }
 
-class _LiveScreenState extends State<LiveScreen> with SingleTickerProviderStateMixin {
+class _LiveScreenState extends State<LiveScreen> {
   static const double _autoScrollBottomThreshold = 80.0;
 
   final ScrollController _scrollController = ScrollController();
-  late AnimationController _pulseController;
   StreamSubscription<LiveTranscriptSnapshot>? _transcriptSub;
   StreamSubscription? _warningSub;
   StreamSubscription<RecordingAudioHealth>? _audioHealthSub;
@@ -54,21 +54,16 @@ class _LiveScreenState extends State<LiveScreen> with SingleTickerProviderStateM
   void initState() {
     super.initState();
     LiveScreen.isActive = true;
-    _pulseController = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 1200),
-    )..repeat(reverse: true);
 
     _foregroundWarning = SessionManager.instance.lastForegroundServiceError;
     _warningSub = SessionManager.instance.warningStream.listen((msg) {
       if (!mounted) return;
       setState(() => _foregroundWarning = msg);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(msg),
-          backgroundColor: Colors.orange.shade800,
-          duration: const Duration(seconds: 6),
-        ),
+      showLustrousSnackBar(
+        context,
+        message: msg,
+        severity: LustrousSnackBarSeverity.warning,
+        duration: const Duration(seconds: 6),
       );
     });
 
@@ -191,7 +186,6 @@ class _LiveScreenState extends State<LiveScreen> with SingleTickerProviderStateM
   @override
   void dispose() {
     LiveScreen.isActive = false;
-    _pulseController.dispose();
     _transcriptSub?.cancel();
     _warningSub?.cancel();
     _audioHealthSub?.cancel();
@@ -238,10 +232,7 @@ class _LiveScreenState extends State<LiveScreen> with SingleTickerProviderStateM
               child: const Text('Minimize'),
             ),
             FilledButton(
-              style: FilledButton.styleFrom(
-                backgroundColor: Colors.red.shade600,
-                foregroundColor: Colors.white,
-              ),
+              style: LustrousTheme.destructiveButtonStyle(ctx),
               onPressed: () => Navigator.pop(ctx, 'finish'),
               child: const Text('Finish & Diarize'),
             ),
@@ -496,20 +487,7 @@ class _LiveScreenState extends State<LiveScreen> with SingleTickerProviderStateM
                             Row(
                               mainAxisAlignment: MainAxisAlignment.center,
                               children: [
-                                AnimatedBuilder(
-                                  animation: _pulseController,
-                                  builder: (context, child) {
-                                    final dotColor = isDisconnected ? Colors.amber : Colors.red;
-                                    return Container(
-                                      width: 10,
-                                      height: 10,
-                                      decoration: BoxDecoration(
-                                        shape: BoxShape.circle,
-                                        color: dotColor.withValues(alpha: 0.4 + (_pulseController.value * 0.6)),
-                                      ),
-                                    );
-                                  },
-                                ),
+                                LiveStatusDot(isDisconnected: isDisconnected),
                                 const SizedBox(width: 8),
                                 StreamBuilder<LiveTranscriptionState>(
                                   stream: SessionManager.instance.liveTranscriptionStateStream,
@@ -600,7 +578,7 @@ class _LiveScreenState extends State<LiveScreen> with SingleTickerProviderStateM
                               Icon(
                                 Icons.mic_none,
                                 size: 48,
-                                color: theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.4),
+                                color: lustrous.subtleIcon,
                               ),
                               const SizedBox(height: 12),
                               Text(
@@ -614,7 +592,7 @@ class _LiveScreenState extends State<LiveScreen> with SingleTickerProviderStateM
                               Text(
                                 'Speech will appear live in real-time',
                                 style: TextStyle(
-                                  color: theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.7),
+                                  color: lustrous.subtleText,
                                   fontSize: 13,
                                 ),
                               ),
@@ -672,19 +650,21 @@ class _LiveScreenState extends State<LiveScreen> with SingleTickerProviderStateM
                   width: double.infinity,
                   height: 56,
                   child: FilledButton.icon(
-                    style: FilledButton.styleFrom(
-                      backgroundColor: Colors.red.shade600,
-                      foregroundColor: Colors.white,
+                    style: LustrousTheme.destructiveButtonStyle(
+                      context,
                       shape: RoundedRectangleBorder(
                         borderRadius: BorderRadius.circular(16),
                       ),
                     ),
                     onPressed: _stopping ? null : _stopAndProcess,
                     icon: _stopping
-                        ? const SizedBox(
+                        ? SizedBox(
                             width: 20,
                             height: 20,
-                            child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: theme.colorScheme.onError,
+                            ),
                           )
                         : const Icon(Icons.stop),
                     label: Text(

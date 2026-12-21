@@ -298,11 +298,10 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
           const SnackBar(content: Text('Audio uploaded and diarized.')),
         );
       } else {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(result.error ?? 'Upload retry failed.'),
-            backgroundColor: Colors.orange.shade800,
-          ),
+        showLustrousSnackBar(
+          context,
+          message: result.error ?? 'Upload retry failed.',
+          severity: LustrousSnackBarSeverity.warning,
         );
       }
     } finally {
@@ -324,10 +323,7 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
             child: const Text('Cancel'),
           ),
           FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: Colors.red.shade600,
-              foregroundColor: Colors.white,
-            ),
+            style: LustrousTheme.destructiveButtonStyle(ctx),
             onPressed: () => Navigator.pop(ctx, true),
             child: const Text('Delete'),
           ),
@@ -344,11 +340,10 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
         const SnackBar(content: Text('Conversation deleted')),
       );
     } else {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: const Text('Failed to delete conversation from server'),
-          backgroundColor: Colors.red.shade700,
-        ),
+      showLustrousSnackBar(
+        context,
+        message: 'Failed to delete conversation from server',
+        severity: LustrousSnackBarSeverity.danger,
       );
     }
   }
