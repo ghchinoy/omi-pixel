@@ -27,6 +27,7 @@ const (
 	orphanUploadTimeout         = 60 * time.Second
 	orphanFirestoreSaveTimeout  = 15 * time.Second
 	defaultMaxSessionGenEntries = 4096
+	defaultMaxLiveSessions      = 6
 	defaultLiveAudioMimeType    = "audio/pcm;rate=16000"
 )
 
@@ -47,6 +48,7 @@ type LiveProxy struct {
 	audioStore        AudioStore
 	orphanGracePeriod time.Duration
 	bgWg              sync.WaitGroup
+	liveSem           chan struct{}
 
 	sessionMu            sync.Mutex
 	nextGen              uint64
@@ -74,12 +76,41 @@ func NewLiveProxy(auth *VertexAuth, projectID, location, liveModel string) *Live
 		location:             location,
 		liveModel:            liveModel,
 		orphanGracePeriod:    defaultOrphanGrace,
+		liveSem:              make(chan struct{}, defaultMaxLiveSessions),
 		sessionGen:           make(map[string]uint64),
 		activeConns:          make(map[string]int),
 		pendingWaiters:       make(map[string]int),
 		orphanCancel:         make(map[string]chan struct{}),
 		maxSessionGenEntries: defaultMaxSessionGenEntries,
 	}
+}
+
+// SetMaxLiveSessions configures the maximum number of concurrent live WebSocket
+// sessions (including in-flight orphan recovery). Must be called before serving
+// requests. Values <= 0 are ignored.
+func (lp *LiveProxy) SetMaxLiveSessions(limit int) {
+	if limit > 0 {
+		lp.liveSem = make(chan struct{}, limit)
+	}
+}
+
+func (lp *LiveProxy) tryAcquireLiveSlot() bool {
+	if lp.liveSem == nil {
+		return true
+	}
+	select {
+	case lp.liveSem <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (lp *LiveProxy) releaseLiveSlot() {
+	if lp.liveSem == nil {
+		return
+	}
+	<-lp.liveSem
 }
 
 func (lp *LiveProxy) registerLiveSession(sessionID string) uint64 {
@@ -378,6 +409,13 @@ func (lp *LiveProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "live transcription service unavailable", http.StatusServiceUnavailable)
 		return
 	}
+
+	if !lp.tryAcquireLiveSlot() {
+		w.Header().Set("Retry-After", "5")
+		http.Error(w, "too many concurrent live sessions; please retry shortly", http.StatusTooManyRequests)
+		return
+	}
+	defer lp.releaseLiveSlot()
 
 	// 1. Upgrade client connection
 	clientConn, err := websocket.Accept(w, r, &websocket.AcceptOptions{

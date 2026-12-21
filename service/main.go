@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -23,6 +24,19 @@ func isPlaceholderProjectID(projectID string) bool {
 func isEnvTrue(key string) bool {
 	v := strings.TrimSpace(os.Getenv(key))
 	return strings.EqualFold(v, "true") || v == "1"
+}
+
+func parsePositiveIntEnv(key string, fallback int) int {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v <= 0 {
+		log.Printf("Warning: Ignoring invalid %s=%q; using default %d", key, raw, fallback)
+		return fallback
+	}
+	return v
 }
 
 func initStoreAndAuth(
@@ -243,10 +257,15 @@ func main() {
 		log.Printf("Vertex AI ADC initialized (Project: %s, Location: %s)", projectID, location)
 	}
 
+	maxAsyncJobs := parsePositiveIntEnv("MAX_ASYNC_JOBS", defaultMaxAsyncJobs)
+	maxLiveSessions := parsePositiveIntEnv("MAX_LIVE_SESSIONS", defaultMaxLiveSessions)
+	maxResolveDuplicateIDs := parsePositiveIntEnv("MAX_RESOLVE_DUPLICATE_IDS", defaultMaxResolveDuplicateIDs)
+
 	geminiClient := NewGeminiClient(vertexAuth, projectID, location, geminiModel, titleModel, summaryModel)
 	geminiClient.SetTranscribeLocation(transcribeLocation)
 	liveProxy := NewLiveProxy(vertexAuth, projectID, transcribeLocation, liveModel)
 	liveProxy.SetPersistence(store, audioStore)
+	liveProxy.SetMaxLiveSessions(maxLiveSessions)
 
 	log.Printf("Gemini Transcribe configured: Batch=%s, Live=%s (TranscribeLoc=%s), Title=%s, Summary=%s (VertexLoc=%s)",
 		geminiModel, liveModel, transcribeLocation, titleModel, summaryModel, location)
@@ -259,6 +278,8 @@ func main() {
 	webConfig := buildWebConfig(projectID, authDisabled, os.Getenv)
 
 	server := NewServer(store, audioStore, geminiClient, liveProxy, authenticator, spaTmpl, webConfig)
+	server.SetMaxAsyncJobs(maxAsyncJobs)
+	server.SetMaxResolveDuplicateIDs(maxResolveDuplicateIDs)
 	httpServer := &http.Server{
 		Addr:         ":" + port,
 		Handler:      server.Routes(),
