@@ -94,7 +94,7 @@ make authorize EMAIL=teammate@gmail.com
 ```
 
 > [!NOTE]
-> **Optional (Local Mobile Builds Only)**: Only run `make configure-firebase` if you plan to build the Flutter Android APK locally from source (`make build-apk` / `make run-app`). Self-hosters using the [pre-built universal APK](docs/user-guide.md#option-a-pre-built-universal-apk-zero-local-flutter-install) do not need Flutter, Dart, or Go installed locally.
+> **Optional (Local Mobile Builds Only)**: Only run `make configure-firebase` (which generates gitignored `app/lib/firebase_options.local.dart` and `app/android/app/google-services.json` and syncs keys to `infra/.env`) if you plan to build the Flutter Android APK locally from source (`make build-apk` / `make run-app`). Self-hosters using the [pre-built universal APK](docs/user-guide.md#option-a-pre-built-universal-apk-zero-local-flutter-install) do not need Flutter, Dart, or Go installed locally.
 
 For **local development** over USB (with or without Firebase Auth):
 

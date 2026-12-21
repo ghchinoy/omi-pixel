@@ -24,6 +24,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	grpcstatus "google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"omi-pixel-service/web"
 )
@@ -38,6 +39,7 @@ type resolveTestStore struct {
 	mu              sync.Mutex
 	getDelaysByID   map[string]time.Duration
 	getErrsByID     map[string]error
+	cancelErrsByID  map[string]error
 	deleteErrsByID  map[string]error
 	saveErrsByID    map[string]error
 	getCallsByID    map[string]int
@@ -69,6 +71,7 @@ func newResolveTestStore(getDelay, deleteDelay, saveDelay time.Duration, sharedW
 		saveDelay:        saveDelay,
 		getDelaysByID:    make(map[string]time.Duration),
 		getErrsByID:      make(map[string]error),
+		cancelErrsByID:   make(map[string]error),
 		deleteErrsByID:   make(map[string]error),
 		saveErrsByID:     make(map[string]error),
 		getCallsByID:     make(map[string]int),
@@ -102,6 +105,7 @@ func (s *resolveTestStore) GetSession(ctx context.Context, id string) (*Session,
 		delay = override
 	}
 	injectedErr := s.getErrsByID[id]
+	cancelErr := s.cancelErrsByID[id]
 	s.mu.Unlock()
 
 	cur := s.getInFlight.Add(1)
@@ -110,6 +114,9 @@ func (s *resolveTestStore) GetSession(ctx context.Context, id string) (*Session,
 
 	if err := waitDelayCtx(ctx, delay); err != nil {
 		s.canceledGets.Add(1)
+		if cancelErr != nil {
+			return nil, cancelErr
+		}
 		return nil, err
 	}
 	if injectedErr != nil {
@@ -388,7 +395,7 @@ func withTestCaller(req *http.Request, uid, email, role string) *http.Request {
 }
 
 func TestHandleResolveDuplicate_FailFastAuthAndCancellation(t *testing.T) {
-	t.Run("deterministic_input_order_precedence", func(t *testing.T) {
+	t.Run("deterministic_input_order_precedence_and_anti_enumeration", func(t *testing.T) {
 		ctx := t.Context()
 		store := newResolveTestStore(0, 0, 0, nil, nil)
 		audioStore := newResolveTestAudioStore(0, nil, nil)
@@ -397,34 +404,51 @@ func TestHandleResolveDuplicate_FailFastAuthAndCancellation(t *testing.T) {
 
 		_ = store.MemoryStore.SaveSession(ctx, &Session{ID: "owned_1", OwnerUID: "uid-a", Status: StatusCompleted})
 		_ = store.MemoryStore.SaveSession(ctx, &Session{ID: "unowned_1", OwnerUID: "uid-b", Status: StatusCompleted})
+		_ = store.MemoryStore.SaveSession(ctx, &Session{
+			ID:         "shared_readonly_1",
+			OwnerUID:   "uid-b",
+			SharedWith: []string{"a@example.com"},
+			Status:     StatusCompleted,
+		})
 
-		// When both missing_1 and unowned_1 complete without mid-flight cancellation,
-		// input order (delete_ids then keep_ids) deterministically picks the first failure:
-		// ["missing_1", "unowned_1"] -> 404; ["unowned_1", "missing_1"] -> 403.
+		// Missing and unreadable private sessions both return uniform 404 ("session not found")
+		// to prevent cross-user session ID enumeration, while shared read-only sessions return 403 ("forbidden").
+		// Input order (delete_ids then keep_ids) deterministically picks the first failure.
 		cases := []struct {
 			name       string
 			payload    string
 			wantStatus int
+			wantBody   string
 		}{
 			{
-				name:       "missing_before_unowned_returns_404",
-				payload:    `{"delete_ids":["missing_1"],"keep_ids":["unowned_1"]}`,
+				name:       "missing_before_shared_readonly_returns_404",
+				payload:    `{"delete_ids":["missing_1"],"keep_ids":["shared_readonly_1"]}`,
 				wantStatus: http.StatusNotFound,
+				wantBody:   "session not found",
 			},
 			{
-				name:       "unowned_before_missing_returns_403",
-				payload:    `{"delete_ids":["unowned_1"],"keep_ids":["missing_1"]}`,
+				name:       "shared_readonly_before_missing_returns_403",
+				payload:    `{"delete_ids":["shared_readonly_1"],"keep_ids":["missing_1"]}`,
 				wantStatus: http.StatusForbidden,
+				wantBody:   "forbidden",
 			},
 			{
 				name:       "owned_then_missing_returns_404",
 				payload:    `{"delete_ids":["owned_1"],"keep_ids":["missing_1"]}`,
 				wantStatus: http.StatusNotFound,
+				wantBody:   "session not found",
 			},
 			{
-				name:       "owned_then_unowned_returns_403",
+				name:       "owned_then_unowned_private_returns_uniform_404",
 				payload:    `{"delete_ids":["owned_1"],"keep_ids":["unowned_1"]}`,
+				wantStatus: http.StatusNotFound,
+				wantBody:   "session not found",
+			},
+			{
+				name:       "owned_then_shared_readonly_returns_403",
+				payload:    `{"delete_ids":["owned_1"],"keep_ids":["shared_readonly_1"]}`,
 				wantStatus: http.StatusForbidden,
+				wantBody:   "forbidden",
 			},
 		}
 
@@ -438,6 +462,9 @@ func TestHandleResolveDuplicate_FailFastAuthAndCancellation(t *testing.T) {
 				if rec.Code != tc.wantStatus {
 					t.Errorf("status = %d, want %d (body: %s)", rec.Code, tc.wantStatus, rec.Body.String())
 				}
+				if gotBody := strings.TrimSpace(rec.Body.String()); gotBody != tc.wantBody {
+					t.Errorf("body = %q, want %q", gotBody, tc.wantBody)
+				}
 				if store.deleteCalls.Load() != 0 || store.saveCalls.Load() != 0 || audioStore.deleteCalls.Load() != 0 {
 					t.Errorf("expected zero writes on Phase 1 failure, got delete=%d save=%d wav=%d",
 						store.deleteCalls.Load(), store.saveCalls.Load(), audioStore.deleteCalls.Load())
@@ -446,19 +473,24 @@ func TestHandleResolveDuplicate_FailFastAuthAndCancellation(t *testing.T) {
 		}
 	})
 
-	t.Run("cancels_slow_sibling_fetches_on_unauthorized_session", func(t *testing.T) {
+	t.Run("cancels_slow_sibling_fetches_on_shared_readonly_session", func(t *testing.T) {
 		ctx := t.Context()
 		store := newResolveTestStore(500*time.Millisecond, 0, 0, nil, nil)
-		store.getDelaysByID["unowned_fast"] = 5 * time.Millisecond
+		store.getDelaysByID["shared_readonly_fast"] = 5 * time.Millisecond
 		audioStore := newResolveTestAudioStore(0, nil, nil)
 		server := NewServer(store, audioStore, nil, nil, nil, nil, web.DefaultWebConfig)
 		handler := server.protectedRoutes()
 
 		_ = store.MemoryStore.SaveSession(ctx, &Session{ID: "owned_slow_1", OwnerUID: "uid-a", Status: StatusCompleted})
 		_ = store.MemoryStore.SaveSession(ctx, &Session{ID: "owned_slow_2", OwnerUID: "uid-a", Status: StatusCompleted})
-		_ = store.MemoryStore.SaveSession(ctx, &Session{ID: "unowned_fast", OwnerUID: "uid-b", Status: StatusCompleted})
+		_ = store.MemoryStore.SaveSession(ctx, &Session{
+			ID:         "shared_readonly_fast",
+			OwnerUID:   "uid-b",
+			SharedWith: []string{"a@example.com"},
+			Status:     StatusCompleted,
+		})
 
-		payload := `{"delete_ids":["owned_slow_1","owned_slow_2"],"keep_ids":["unowned_fast"]}`
+		payload := `{"delete_ids":["owned_slow_1","owned_slow_2"],"keep_ids":["shared_readonly_fast"]}`
 		req := withTestCaller(httptest.NewRequest(http.MethodPost, "/api/sessions/resolve-duplicate", bytes.NewReader([]byte(payload))), "uid-a", "a@example.com", "member")
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
@@ -470,11 +502,52 @@ func TestHandleResolveDuplicate_FailFastAuthAndCancellation(t *testing.T) {
 		if rec.Code != http.StatusForbidden {
 			t.Fatalf("status = %d, want %d (body: %s)", rec.Code, http.StatusForbidden, rec.Body.String())
 		}
+		if strings.TrimSpace(rec.Body.String()) != "forbidden" {
+			t.Errorf("body = %q, want %q", strings.TrimSpace(rec.Body.String()), "forbidden")
+		}
 		if elapsed >= 250*time.Millisecond {
 			t.Errorf("elapsed = %v, want fast cancellation well below 500ms sibling delay", elapsed)
 		}
 		if store.canceledGets.Load() == 0 {
 			t.Errorf("expected at least one sibling GetSession to be canceled")
+		}
+		if store.deleteCalls.Load() != 0 || store.saveCalls.Load() != 0 || audioStore.deleteCalls.Load() != 0 {
+			t.Errorf("expected zero writes on unauthorized request")
+		}
+	})
+
+	t.Run("grpc_codes_canceled_sibling_not_misclassified_as_404_or_500", func(t *testing.T) {
+		ctx := t.Context()
+		store := newResolveTestStore(500*time.Millisecond, 0, 0, nil, nil)
+		// Simulate FirestoreStore.GetSession returning a wrapped gRPC codes.Canceled error
+		// when a later unauthorized session triggers fail-fast cancellation.
+		store.cancelErrsByID["owned_slow_1"] = fmt.Errorf("failed to get session owned_slow_1 from firestore: %w", grpcstatus.Error(codes.Canceled, "context canceled"))
+		store.cancelErrsByID["owned_slow_2"] = grpcstatus.Error(codes.Canceled, "context canceled")
+		store.getDelaysByID["shared_readonly_fast"] = 5 * time.Millisecond
+		audioStore := newResolveTestAudioStore(0, nil, nil)
+		server := NewServer(store, audioStore, nil, nil, nil, nil, web.DefaultWebConfig)
+		handler := server.protectedRoutes()
+
+		_ = store.MemoryStore.SaveSession(ctx, &Session{ID: "owned_slow_1", OwnerUID: "uid-a", Status: StatusCompleted})
+		_ = store.MemoryStore.SaveSession(ctx, &Session{ID: "owned_slow_2", OwnerUID: "uid-a", Status: StatusCompleted})
+		_ = store.MemoryStore.SaveSession(ctx, &Session{
+			ID:         "shared_readonly_fast",
+			OwnerUID:   "uid-b",
+			SharedWith: []string{"a@example.com"},
+			Status:     StatusCompleted,
+		})
+
+		payload := `{"delete_ids":["owned_slow_1","owned_slow_2"],"keep_ids":["shared_readonly_fast"]}`
+		req := withTestCaller(httptest.NewRequest(http.MethodPost, "/api/sessions/resolve-duplicate", bytes.NewReader([]byte(payload))), "uid-a", "a@example.com", "member")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want %d (body: %s)", rec.Code, http.StatusForbidden, rec.Body.String())
+		}
+		if strings.TrimSpace(rec.Body.String()) != "forbidden" {
+			t.Errorf("body = %q, want %q", strings.TrimSpace(rec.Body.String()), "forbidden")
 		}
 		if store.deleteCalls.Load() != 0 || store.saveCalls.Load() != 0 || audioStore.deleteCalls.Load() != 0 {
 			t.Errorf("expected zero writes on unauthorized request")
@@ -506,16 +579,18 @@ func TestHandleResolveDuplicate_PartialFailureSemantics(t *testing.T) {
 		}
 	})
 
-	t.Run("delete_session_error_returns_500_deterministically", func(t *testing.T) {
+	t.Run("delete_session_error_skips_delete_wav_and_returns_sanitized_500", func(t *testing.T) {
 		ctx := t.Context()
 		store := newResolveTestStore(0, 0, 0, nil, nil)
 		store.deleteErrsByID["del_1"] = errors.New("delete boom 1")
-		store.deleteErrsByID["del_2"] = errors.New("delete boom 2")
 		audioStore := newResolveTestAudioStore(0, nil, nil)
 		handler := newResolveTestServer(t, store, audioStore)
 
+		wav := buildPCM16WAV(make([]byte, 320), 16000, 1)
 		_ = store.MemoryStore.SaveSession(ctx, &Session{ID: "del_1", OwnerUID: "dev-user-uid", Status: StatusCompleted})
 		_ = store.MemoryStore.SaveSession(ctx, &Session{ID: "del_2", OwnerUID: "dev-user-uid", Status: StatusCompleted})
+		_, _ = audioStore.UploadWAV(ctx, "del_1", wav)
+		_, _ = audioStore.UploadWAV(ctx, "del_2", wav)
 
 		req := httptest.NewRequest(http.MethodPost, "/api/sessions/resolve-duplicate", bytes.NewReader([]byte(`{"delete_ids":["del_1","del_2"],"keep_ids":[]}`)))
 		req.Header.Set("Content-Type", "application/json")
@@ -525,12 +600,27 @@ func TestHandleResolveDuplicate_PartialFailureSemantics(t *testing.T) {
 		if rec.Code != http.StatusInternalServerError {
 			t.Fatalf("status = %d, want %d", rec.Code, http.StatusInternalServerError)
 		}
-		if !strings.Contains(rec.Body.String(), "del_1") {
-			t.Errorf("expected deterministic error for del_1, got body: %q", rec.Body.String())
+		if gotBody := strings.TrimSpace(rec.Body.String()); gotBody != "failed to delete session" {
+			t.Errorf("body = %q, want sanitized %q", gotBody, "failed to delete session")
+		}
+		// del_1 failed DeleteSession, so its WAV must NOT be deleted.
+		audioStore.mu.Lock()
+		del1WAVCalls := audioStore.deleteCallsByID["del_1"]
+		del2WAVCalls := audioStore.deleteCallsByID["del_2"]
+		audioStore.mu.Unlock()
+		if del1WAVCalls != 0 {
+			t.Errorf("DeleteWAV called %d times for failed del_1, want 0", del1WAVCalls)
+		}
+		if _, _, err := audioStore.DownloadWAV(ctx, "del_1"); err != nil {
+			t.Errorf("expected WAV for failed del_1 to remain intact, got err: %v", err)
+		}
+		// del_2 succeeded DeleteSession, so its WAV should be deleted.
+		if del2WAVCalls != 1 {
+			t.Errorf("DeleteWAV called %d times for succeeded del_2, want 1", del2WAVCalls)
 		}
 	})
 
-	t.Run("save_session_error_returns_500_deterministically", func(t *testing.T) {
+	t.Run("save_session_error_returns_sanitized_500", func(t *testing.T) {
 		ctx := t.Context()
 		store := newResolveTestStore(0, 0, 0, nil, nil)
 		store.saveErrsByID["keep_1"] = errors.New("save boom")
@@ -548,8 +638,8 @@ func TestHandleResolveDuplicate_PartialFailureSemantics(t *testing.T) {
 		if rec.Code != http.StatusInternalServerError {
 			t.Fatalf("status = %d, want %d", rec.Code, http.StatusInternalServerError)
 		}
-		if !strings.Contains(rec.Body.String(), "keep_1") {
-			t.Errorf("expected deterministic error for keep_1, got body: %q", rec.Body.String())
+		if gotBody := strings.TrimSpace(rec.Body.String()); gotBody != "failed to update session" {
+			t.Errorf("body = %q, want sanitized %q", gotBody, "failed to update session")
 		}
 	})
 }
@@ -633,7 +723,10 @@ type fakeFirestoreDeleteServer struct {
 	batchWriteCalls int
 	batchDeletes    [][]string
 	commitCalls     int
+	commitDeletes   []string
+	rpcOrder        []string
 	failDocName     string
+	failCommit      bool
 }
 
 func (f *fakeFirestoreDeleteServer) ListDocuments(_ context.Context, _ *firestorepb.ListDocumentsRequest) (*firestorepb.ListDocumentsResponse, error) {
@@ -651,6 +744,7 @@ func (f *fakeFirestoreDeleteServer) ListDocuments(_ context.Context, _ *firestor
 func (f *fakeFirestoreDeleteServer) BatchWrite(_ context.Context, req *firestorepb.BatchWriteRequest) (*firestorepb.BatchWriteResponse, error) {
 	f.mu.Lock()
 	f.batchWriteCalls++
+	f.rpcOrder = append(f.rpcOrder, "BatchWrite")
 	failDoc := f.failDocName
 	var deleted []string
 	writeResults := make([]*firestorepb.WriteResult, len(req.Writes))
@@ -674,14 +768,32 @@ func (f *fakeFirestoreDeleteServer) BatchWrite(_ context.Context, req *firestore
 	}, nil
 }
 
-func (f *fakeFirestoreDeleteServer) Commit(_ context.Context, _ *firestorepb.CommitRequest) (*firestorepb.CommitResponse, error) {
+func (f *fakeFirestoreDeleteServer) Commit(_ context.Context, req *firestorepb.CommitRequest) (*firestorepb.CommitResponse, error) {
 	f.mu.Lock()
 	f.commitCalls++
+	f.rpcOrder = append(f.rpcOrder, "Commit")
+	for _, w := range req.Writes {
+		if del := w.GetDelete(); del != "" {
+			f.commitDeletes = append(f.commitDeletes, del)
+		}
+	}
+	fail := f.failCommit
 	f.mu.Unlock()
-	return &firestorepb.CommitResponse{CommitTime: timestamppb.Now()}, nil
+
+	if fail {
+		return nil, grpcstatus.Error(codes.PermissionDenied, "simulated commit error")
+	}
+	writeResults := make([]*firestorepb.WriteResult, len(req.Writes))
+	for i := range req.Writes {
+		writeResults[i] = &firestorepb.WriteResult{UpdateTime: timestamppb.Now()}
+	}
+	return &firestorepb.CommitResponse{
+		CommitTime:   timestamppb.Now(),
+		WriteResults: writeResults,
+	}, nil
 }
 
-func TestFirestoreStore_DeleteSession_BatchesParentInBulkWriter(t *testing.T) {
+func TestFirestoreStore_DeleteSession_DeletesSegmentsBeforeParent(t *testing.T) {
 	parentName := "projects/test-proj/databases/(default)/documents/omi_sessions/sess_bw_1"
 	seg1Name := parentName + "/segments/00000"
 	seg2Name := parentName + "/segments/00001"
@@ -715,7 +827,7 @@ func TestFirestoreStore_DeleteSession_BatchesParentInBulkWriter(t *testing.T) {
 		return &FirestoreStore{client: client}
 	}
 
-	t.Run("enqueues_segments_and_parent_in_single_bulkwriter_batch", func(t *testing.T) {
+	t.Run("deletes_segments_in_bulkwriter_then_parent_via_commit", func(t *testing.T) {
 		srv := &fakeFirestoreDeleteServer{
 			segmentDocNames: []string{seg1Name, seg2Name},
 		}
@@ -727,19 +839,43 @@ func TestFirestoreStore_DeleteSession_BatchesParentInBulkWriter(t *testing.T) {
 
 		srv.mu.Lock()
 		defer srv.mu.Unlock()
-		if srv.commitCalls != 0 {
-			t.Errorf("commitCalls = %d, want 0 (no trailing docRef.Delete RPC)", srv.commitCalls)
-		}
 		if srv.batchWriteCalls != 1 {
 			t.Errorf("batchWriteCalls = %d, want 1", srv.batchWriteCalls)
 		}
-		wantDeletes := []string{seg1Name, seg2Name, parentName}
-		if len(srv.batchDeletes) != 1 || !slices.Equal(srv.batchDeletes[0], wantDeletes) {
-			t.Errorf("batchDeletes = %v, want [%v]", srv.batchDeletes, wantDeletes)
+		wantSegDeletes := []string{seg1Name, seg2Name}
+		if len(srv.batchDeletes) != 1 || !slices.Equal(srv.batchDeletes[0], wantSegDeletes) {
+			t.Errorf("batchDeletes = %v, want [%v]", srv.batchDeletes, wantSegDeletes)
+		}
+		if srv.commitCalls != 1 {
+			t.Errorf("commitCalls = %d, want 1", srv.commitCalls)
+		}
+		if !slices.Equal(srv.commitDeletes, []string{parentName}) {
+			t.Errorf("commitDeletes = %v, want [%s]", srv.commitDeletes, parentName)
+		}
+		if !slices.Equal(srv.rpcOrder, []string{"BatchWrite", "Commit"}) {
+			t.Errorf("rpcOrder = %v, want [BatchWrite Commit]", srv.rpcOrder)
 		}
 	})
 
-	t.Run("returns_error_if_segment_delete_fails", func(t *testing.T) {
+	t.Run("deletes_parent_directly_when_no_segments", func(t *testing.T) {
+		srv := &fakeFirestoreDeleteServer{}
+		fs := newClient(t, srv)
+
+		if err := fs.DeleteSession(t.Context(), "sess_bw_1"); err != nil {
+			t.Fatalf("DeleteSession failed: %v", err)
+		}
+
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		if srv.batchWriteCalls != 0 {
+			t.Errorf("batchWriteCalls = %d, want 0 when there are no segments", srv.batchWriteCalls)
+		}
+		if srv.commitCalls != 1 || !slices.Equal(srv.commitDeletes, []string{parentName}) {
+			t.Errorf("commitCalls=%d commitDeletes=%v, want 1 [%s]", srv.commitCalls, srv.commitDeletes, parentName)
+		}
+	})
+
+	t.Run("preserves_parent_doc_if_segment_delete_fails", func(t *testing.T) {
 		srv := &fakeFirestoreDeleteServer{
 			segmentDocNames: []string{seg1Name, seg2Name},
 			failDocName:     seg2Name,
@@ -750,12 +886,17 @@ func TestFirestoreStore_DeleteSession_BatchesParentInBulkWriter(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "failed to delete segment doc") {
 			t.Errorf("DeleteSession err = %v, want segment delete error", err)
 		}
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		if srv.commitCalls != 0 {
+			t.Errorf("commitCalls = %d, want 0 (parent doc must not be deleted if segment delete fails)", srv.commitCalls)
+		}
 	})
 
 	t.Run("returns_error_if_parent_delete_fails", func(t *testing.T) {
 		srv := &fakeFirestoreDeleteServer{
 			segmentDocNames: []string{seg1Name},
-			failDocName:     parentName,
+			failCommit:      true,
 		}
 		fs := newClient(t, srv)
 
