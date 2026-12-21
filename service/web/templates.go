@@ -1247,7 +1247,7 @@ const spaTemplate = `<!doctype html>
         btn.addEventListener("click", () => {
           const sid = Number(btn.getAttribute("data-speaker-id"));
           const input = container.querySelector('.speaker-name-input[data-speaker-input="' + sid + '"]');
-          if (input) saveSpeakerLabel(session.id, sid, input.value);
+          if (input) saveSpeakerLabel(session.id, sid, input.value, '.speaker-save-btn[data-speaker-id="' + sid + '"]');
         });
       });
       container.querySelectorAll(".speaker-name-input").forEach((input) => {
@@ -1255,7 +1255,7 @@ const spaTemplate = `<!doctype html>
           if (e.key === "Enter") {
             e.preventDefault();
             const sid = Number(input.getAttribute("data-speaker-input"));
-            saveSpeakerLabel(session.id, sid, input.value);
+            saveSpeakerLabel(session.id, sid, input.value, '.speaker-name-input[data-speaker-input="' + sid + '"]');
           }
         });
       });
@@ -1305,7 +1305,8 @@ const spaTemplate = `<!doctype html>
       }
     }
 
-    async function saveSpeakerLabel(sessionId, speakerId, newName) {
+    async function saveSpeakerLabel(sessionId, speakerId, newName, focusSelector = null) {
+      const activeBeforeSave = document.activeElement;
       try {
         const labels = {};
         labels[String(speakerId)] = (newName || "").trim();
@@ -1315,7 +1316,8 @@ const spaTemplate = `<!doctype html>
           body: JSON.stringify({ speaker_labels: labels }),
         });
         const detail = await resp.json();
-        applyUpdatedSpeakerDetail(detail);
+        const shouldRestoreFocus = Boolean(focusSelector) && document.activeElement === activeBeforeSave;
+        applyUpdatedSpeakerDetail(detail, shouldRestoreFocus ? focusSelector : null);
         const msg = labels[String(speakerId)] ? "Speaker renamed to " + labels[String(speakerId)] : "Speaker name cleared";
         showSnack(msg, { variant: "positive" });
       } catch (e) {

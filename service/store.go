@@ -30,7 +30,23 @@ const (
 	maxSegmentsPerSession = 10000
 )
 
-var ErrTooManySegments = errors.New("too many segments")
+var (
+	ErrTooManySegments = errors.New("too many segments")
+	ErrSessionNotFound = errors.New("session not found")
+)
+
+func isSessionNotFoundError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrSessionNotFound) {
+		return true
+	}
+	if st, ok := status.FromError(err); ok && st.Code() == codes.NotFound {
+		return true
+	}
+	return false
+}
 
 type Segment struct {
 	Speaker   string  `json:"speaker" firestore:"speaker"`
@@ -239,7 +255,7 @@ func (m *MemoryStore) GetSession(_ context.Context, id string) (*Session, error)
 	defer m.mu.RUnlock()
 	s, ok := m.sessions[id]
 	if !ok {
-		return nil, fmt.Errorf("session not found: %s", id)
+		return nil, fmt.Errorf("%w: %s", ErrSessionNotFound, id)
 	}
 	clone := cloneSession(s)
 	clone.HasAudio = clone.AudioURL != ""
@@ -407,6 +423,9 @@ func (f *FirestoreStore) SaveSession(ctx context.Context, s *Session) error {
 func (f *FirestoreStore) GetSession(ctx context.Context, id string) (*Session, error) {
 	doc, err := f.client.Collection("omi_sessions").Doc(id).Get(ctx)
 	if err != nil {
+		if status.Code(err) == codes.NotFound {
+			return nil, fmt.Errorf("%w: %s: %w", ErrSessionNotFound, id, err)
+		}
 		return nil, fmt.Errorf("failed to get session %s from firestore: %w", id, err)
 	}
 	var session Session

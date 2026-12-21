@@ -31,7 +31,7 @@ Omi-Pixel connects your [Omi](https://www.omi.me/) wearable directly to your Goo
    - `make setup` automatically enables `firebase.googleapis.com`, attaches Firebase to your GCP project, locates or creates a Firebase Web App, and writes `FIREBASE_API_KEY`, `FIREBASE_APP_ID`, and `FIREBASE_MESSAGING_SENDER_ID` into `infra/.env`.
    - Enable the **Google** sign-in provider once in Firebase Console (Build > Authentication > Sign-in method).
    - `make release` automatically adds your deployed Cloud Run hostname (`*.a.run.app`) to **Firebase Console > Authentication > Settings > Authorized domains** (or prints a clear fallback warning with the exact Console link if your IAM role restricts patching).
-   - *(Optional — Local Flutter APK Builds Only)*: Run `make configure-firebase` to generate `app/lib/firebase_options.dart` and `app/android/app/google-services.json` for both `android` and `web` platforms.
+   - *(Optional — Local Flutter APK Builds Only)*: Run `make configure-firebase` to generate `app/lib/firebase_options.local.dart` and `app/android/app/google-services.json` for both `android` and `web` platforms.
 3. **Hardware**: An [Omi](https://www.omi.me/) DevKit or CV1 wearable powered on and charged, and a Google Pixel phone with Developer Options / USB Debugging enabled.
 
 ---
@@ -69,8 +69,8 @@ Run `make help` at any time for a summary. All targets automatically load variab
 | `make run-local-noauth` | `PORT=8080` | Starts Go backend locally in isolated offline mode (`AUTH_DISABLED=true`, in-memory stores; ignores `infra/.env` cloud vars) |
 | `make adb-reverse` | `PORT=8080` | Forwards `tcp:<PORT>` from a USB-connected Pixel to your local dev server |
 | `make run-app` | `FIREBASE_ANDROID_*` (from `infra/.env`) | Launches the Flutter companion app in debug mode on a connected Android device |
-| `make configure-firebase` | `GOOGLE_CLOUD_PROJECT` | *(Optional, local mobile builds only)* Runs `flutterfire configure --platforms=android,web` inside `app/` and auto-syncs keys to `infra/.env` |
-| `make sync-firebase-env` | — | Extracts Web & Android keys from `app/lib/firebase_options.dart` into `infra/.env` |
+| `make configure-firebase` | `GOOGLE_CLOUD_PROJECT` | *(Optional, local mobile builds only)* Runs `flutterfire configure --platforms=android,web --out=lib/firebase_options.local.dart` inside `app/` and auto-syncs keys to `infra/.env` |
+| `make sync-firebase-env` | — | Extracts Web & Android keys from `app/lib/firebase_options.local.dart` into `infra/.env` |
 
 #### User Authorization
 | Target | Parameters / Env Vars | Description |
@@ -119,7 +119,7 @@ No local Flutter, Dart, or Go installation is required — only `gcloud` and `cu
 
 3. **Enable Google Sign-In (One-Time)**:
    - Enable the **Google** sign-in provider in Firebase Console: `https://console.firebase.google.com/project/<your-project-id>/authentication/providers`
-   - *(Optional — Local Mobile Builds Only)*: If you plan to build the Android APK locally with Flutter instead of using the pre-built APK below, run `make configure-firebase` to also generate `app/lib/firebase_options.dart` and `app/android/app/google-services.json`.
+   - *(Optional — Local Mobile Builds Only)*: If you plan to build the Android APK locally with Flutter instead of using the pre-built APK below, run `make configure-firebase` to also generate `app/lib/firebase_options.local.dart` and `app/android/app/google-services.json`.
 
 4. **Run Preflight, Deploy, Authorize Domain & Verify**:
    ```bash
@@ -139,12 +139,14 @@ No local Flutter, Dart, or Go installation is required — only `gcloud` and `cu
 - **Custom Release Signing / Bundle ID (Optional)**: Add `app/android/key.properties` to sign release APKs with your own keystore (otherwise debug signing is used automatically for personal sideloading), or pass `-PapplicationId=com.yourorg.omi_pixel` if using a custom Firebase package name.
 
 ### Option A: Pre-Built Universal APK (Zero Local Flutter Install)
-1. Download `omi-pixel-vX.Y.Z.apk` from [GitHub Releases](https://github.com/ghchinoy/omi-pixel/releases) (or trigger the **CI & Release APK** GitHub Actions workflow on your fork).
+1. Download `omi-pixel-vX.Y.Z.apk` from [GitHub Releases](https://github.com/ghchinoy/omi-pixel/releases), or build your own on a fork via the **CI & Release APK** GitHub Actions workflow:
+   - **Tagged Releases (`v*`)**: Pushing a `v*` tag automatically creates (or updates) a GitHub Release with `omi-pixel-<tag>.apk` and `.sha256` after both backend and Flutter checks pass. Tagged releases require `ANDROID_KEYSTORE_B64` and `ANDROID_KEY_PROPERTIES` repository secrets so release APKs are never debug-signed.
+   - **Unsigned Forks (`workflow_dispatch`)**: If you have not configured keystore secrets on your fork, trigger **CI & Release APK** manually via **Run workflow** (`workflow_dispatch`) and download the debug-signed APK from the run's **Artifacts** section.
 2. Sideload onto your Pixel (`adb install -r omi-pixel-vX.Y.Z.apk` or open the `.apk` directly on-device).
    - **Official Release Signing Fingerprint** (used on all GitHub Releases from `v0.4.5+` for seamless in-place upgrades):
      - `SHA-256`: `CD:8D:13:2B:C2:2A:8E:80:07:DE:FF:CB:7C:B7:FC:60:86:84:EB:09:D1:C3:DC:53:D7:67:2C:3F:ED:4E:CC:88`
      - `SHA-1`: `0B:BA:7B:83:FC:E4:DC:E8:5E:DE:70:ED:8F:B9:A2:D0:71:C1:8B:FA`
-   - *(Note: If upgrading from an earlier debug-signed APK such as `v0.4.4` or a local `make install-apk` build, uninstall the previous build once before installing a release-signed APK; subsequent GitHub Release APKs will upgrade in-place via `adb install -r`.)*
+   - *(Note: If upgrading from an earlier debug-signed APK such as `v0.4.4`, a `workflow_dispatch` unsigned fork artifact, or a local `make install-apk` build, uninstall the previous build once before installing a release-signed APK; subsequent GitHub Release APKs will upgrade in-place via `adb install -r`.)*
 3. Open **Settings**, paste your deployed Cloud Run Service URL, and tap **Test Connection** — the app automatically fetches your project's public Firebase configuration from `GET /api/client-config`, initializes Firebase at runtime, and signs in with Google via Chrome Custom Tabs (zero Android SHA-1 setup required).
 
 ### Option B: Build & Sideload Locally (`make install-apk`)

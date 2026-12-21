@@ -12,6 +12,12 @@ import (
 	"cloud.google.com/go/storage"
 )
 
+var ErrAudioNotFound = errors.New("audio not found")
+
+func isAudioNotFoundError(err error) bool {
+	return errors.Is(err, ErrAudioNotFound) || errors.Is(err, storage.ErrObjectNotExist)
+}
+
 // AudioStore defines the interface for persisting and retrieving recorded session WAV audio.
 type AudioStore interface {
 	UploadWAV(ctx context.Context, sessionID string, wavBytes []byte) (string, error)
@@ -84,7 +90,7 @@ func (g *GCSStore) DownloadWAV(ctx context.Context, sessionID string) (io.ReadCl
 	reader, err := obj.NewReader(ctx)
 	if err != nil {
 		if errors.Is(err, storage.ErrObjectNotExist) {
-			return nil, 0, fmt.Errorf("audio object not found: %w", err)
+			return nil, 0, fmt.Errorf("%w: audio object not found: %w", ErrAudioNotFound, err)
 		}
 		return nil, 0, fmt.Errorf("failed creating reader for %s: %w", objectPath, err)
 	}
@@ -148,7 +154,7 @@ func (n *NoopAudioStore) DownloadWAV(_ context.Context, sessionID string) (io.Re
 			return io.NopCloser(bytes.NewReader(data)), int64(len(data)), nil
 		}
 	}
-	return nil, 0, fmt.Errorf("audio not found in memory store")
+	return nil, 0, fmt.Errorf("%w in memory store", ErrAudioNotFound)
 }
 
 func (n *NoopAudioStore) DeleteWAV(_ context.Context, sessionID string) error {

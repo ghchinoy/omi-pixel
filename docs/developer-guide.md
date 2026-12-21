@@ -100,7 +100,7 @@ Every BLE notify packet begins with a 3-byte hardware header:
 ### Mobile Companion (`app/`)
 ```text
 app/lib/
-├── firebase_options.dart          # FlutterFire generated platform configurations
+├── firebase_options.dart          # --dart-define template (keys synced from gitignored firebase_options.local.dart)
 ├── main.dart                      # Bootstrap, LustrousTheme Light/Dark/System, /live route & notification tap handler
 ├── models/
 │   ├── device.dart                # OmiDeviceInfo and DeviceCodec definitions
@@ -287,10 +287,11 @@ cd service && go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
 ### GitHub Actions CI & Release APK (`.github/workflows/ci-and-release-apk.yml`)
 - Runs on every push/PR to `main`, manual `workflow_dispatch`, and `v*` tag push:
-  - **`go-service`**: `go vet`, `go test -race`, and `go build`.
-  - **`flutter-android`**: `flutter pub get`, `flutter analyze`, `flutter test`, and standalone `flutter build apk --release` (uploading `omi-pixel-<ref>.apk` + `.sha256` artifact, and attaching them automatically to the GitHub Release on `v*` tags).
-- **Optional Repository Secrets (for custom signed / fork builds)**:
-  - `ANDROID_KEYSTORE_B64` & `ANDROID_KEY_PROPERTIES`: Persistent PKCS12 release keystore signing (`storeFile=release.keystore` resolves to `app/android/release.keystore` via `rootProject.file(...)`). Official `ghchinoy/omi-pixel` releases are signed with certificate SHA-256 `CD:8D:13:2B:C2:2A:8E:80:07:DE:FF:CB:7C:B7:FC:60:86:84:EB:09:D1:C3:DC:53:D7:67:2C:3F:ED:4E:CC:88` (verified in CI logs via `apksigner verify --print-certs`).
+  - **`go-service`** (`contents: read`): `go vet`, `govulncheck`, `go test -race`, and `go build`.
+  - **`flutter-android`** (`contents: read`): `flutter pub get`, `flutter analyze`, `flutter test`, and standalone `flutter build apk --release` (uploading `omi-pixel-<ref>.apk` + `.sha256` as workflow artifacts). On `v*` tags, the job fails fast if `ANDROID_KEYSTORE_B64` or `ANDROID_KEY_PROPERTIES` is missing, passes `-PrequireReleaseSigning=true` to Gradle, and verifies via `apksigner` / `keytool` that the APK is not signed with the Android debug certificate.
+  - **`publish-release`** (`contents: write`, `v*` tags only, runs only after both `go-service` and `flutter-android` pass): downloads the APK and `.sha256` workflow artifacts, automatically creates the GitHub Release with `gh release create --generate-notes` when missing, or updates an existing release with `--clobber`.
+- **Repository Secrets (for tagged releases and custom fork builds)**:
+  - `ANDROID_KEYSTORE_B64` & `ANDROID_KEY_PROPERTIES`: **Required** for `v*` tag releases (persistent PKCS12 release keystore signing; `storeFile=release.keystore` resolves to `app/android/release.keystore` via `rootProject.file(...)`). Official `ghchinoy/omi-pixel` releases are signed with certificate SHA-256 `CD:8D:13:2B:C2:2A:8E:80:07:DE:FF:CB:7C:B7:FC:60:86:84:EB:09:D1:C3:DC:53:D7:67:2C:3F:ED:4E:CC:88` (verified in CI logs via `apksigner verify --print-certs`). Optional on PR, `main`, and `workflow_dispatch` runs — unsigned forks can trigger `workflow_dispatch` to download a debug-signed APK from the workflow run's **Artifacts** without configuring keystore secrets.
   - `GOOGLE_SERVICES_JSON_B64` or `FIREBASE_PROJECT_ID` / `FIREBASE_ANDROID_API_KEY` / `FIREBASE_ANDROID_APP_ID` / `FIREBASE_MESSAGING_SENDER_ID`: Optional baked Firebase config (omitting them builds a universal APK that bootstraps via `GET /api/client-config`).
 
 ---
