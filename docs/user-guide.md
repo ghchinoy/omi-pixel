@@ -139,12 +139,14 @@ No local Flutter, Dart, or Go installation is required — only `gcloud` and `cu
 - **Custom Release Signing / Bundle ID (Optional)**: Add `app/android/key.properties` to sign release APKs with your own keystore (otherwise debug signing is used automatically for personal sideloading), or pass `-PapplicationId=com.yourorg.omi_pixel` if using a custom Firebase package name.
 
 ### Option A: Pre-Built Universal APK (Zero Local Flutter Install)
-1. Download `omi-pixel-vX.Y.Z.apk` from [GitHub Releases](https://github.com/ghchinoy/omi-pixel/releases) (or trigger the **CI & Release APK** GitHub Actions workflow on your fork).
+1. Download `omi-pixel-vX.Y.Z.apk` from [GitHub Releases](https://github.com/ghchinoy/omi-pixel/releases), or build your own on a fork via the **CI & Release APK** GitHub Actions workflow:
+   - **Tagged Releases (`v*`)**: Pushing a `v*` tag automatically creates (or updates) a GitHub Release with `omi-pixel-<tag>.apk` and `.sha256` after both backend and Flutter checks pass. Tagged releases require `ANDROID_KEYSTORE_B64` and `ANDROID_KEY_PROPERTIES` repository secrets so release APKs are never debug-signed.
+   - **Unsigned Forks (`workflow_dispatch`)**: If you have not configured keystore secrets on your fork, trigger **CI & Release APK** manually via **Run workflow** (`workflow_dispatch`) and download the debug-signed APK from the run's **Artifacts** section.
 2. Sideload onto your Pixel (`adb install -r omi-pixel-vX.Y.Z.apk` or open the `.apk` directly on-device).
    - **Official Release Signing Fingerprint** (used on all GitHub Releases from `v0.4.5+` for seamless in-place upgrades):
      - `SHA-256`: `CD:8D:13:2B:C2:2A:8E:80:07:DE:FF:CB:7C:B7:FC:60:86:84:EB:09:D1:C3:DC:53:D7:67:2C:3F:ED:4E:CC:88`
      - `SHA-1`: `0B:BA:7B:83:FC:E4:DC:E8:5E:DE:70:ED:8F:B9:A2:D0:71:C1:8B:FA`
-   - *(Note: If upgrading from an earlier debug-signed APK such as `v0.4.4` or a local `make install-apk` build, uninstall the previous build once before installing a release-signed APK; subsequent GitHub Release APKs will upgrade in-place via `adb install -r`.)*
+   - *(Note: If upgrading from an earlier debug-signed APK such as `v0.4.4`, a `workflow_dispatch` unsigned fork artifact, or a local `make install-apk` build, uninstall the previous build once before installing a release-signed APK; subsequent GitHub Release APKs will upgrade in-place via `adb install -r`.)*
 3. Open **Settings**, paste your deployed Cloud Run Service URL, and tap **Test Connection** — the app automatically fetches your project's public Firebase configuration from `GET /api/client-config`, initializes Firebase at runtime, and signs in with Google via Chrome Custom Tabs (zero Android SHA-1 setup required).
 
 ### Option B: Build & Sideload Locally (`make install-apk`)
