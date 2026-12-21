@@ -2536,6 +2536,21 @@ func TestLiveProxyWaitAndRecoverAbortsWhenSupersededByReconnect(t *testing.T) {
 	}
 }
 
+func waitForPendingWaiter(t *testing.T, lp *LiveProxy, sessionID string) {
+	t.Helper()
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		lp.sessionMu.Lock()
+		n := lp.pendingWaiters[sessionID]
+		lp.sessionMu.Unlock()
+		if n > 0 {
+			return
+		}
+		time.Sleep(1 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for pending orphan waiter on session %s", sessionID)
+}
+
 func TestLiveProxyEventDrivenAbortOnReconnectAndRotation(t *testing.T) {
 	ctx := t.Context()
 	store := newDelayedStore(0, 0, 0)
@@ -2561,24 +2576,23 @@ func TestLiveProxyEventDrivenAbortOnReconnectAndRotation(t *testing.T) {
 	lp.unregisterLiveSession(sessionID)
 
 	callerCtx := ContextWithCaller(ctx, "uid-owner", "owner@example.com", "member")
-	dispatchStart := time.Now()
-	if !lp.scheduleOrphanRecovery(callerCtx, sessionID, gen1, &fallbackPCM) {
-		t.Fatalf("expected scheduleOrphanRecovery to dispatch background waiter")
-	}
-	if elapsed := time.Since(dispatchStart); elapsed > 100*time.Millisecond {
-		t.Errorf("scheduleOrphanRecovery blocked for %v, want immediate return", elapsed)
-	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		lp.runOrphanRecovery(callerCtx, sessionID, gen1, &fallbackPCM)
+	}()
+	waitForPendingWaiter(t, lp, sessionID)
 
 	// Simulate 9-minute rotation / reconnect shortly after disconnect.
-	time.Sleep(15 * time.Millisecond)
 	abortStart := time.Now()
 	gen2 := lp.registerLiveSession(sessionID)
 	if gen2 <= gen1 {
 		t.Fatalf("expected gen2 > gen1, got gen1=%d gen2=%d", gen1, gen2)
 	}
+	<-done
 	lp.WaitForFallbackJobs()
 	if elapsed := time.Since(abortStart); elapsed > 500*time.Millisecond {
-		t.Errorf("WaitForFallbackJobs took %v after reconnect, want immediate abort", elapsed)
+		t.Errorf("runOrphanRecovery took %v after reconnect, want immediate abort", elapsed)
 	}
 
 	if got := store.getSessionCalls.Load(); got != 0 {
@@ -2629,9 +2643,12 @@ func TestLiveProxyCancelPendingOrphanRecoveryOnUploadAndDelete(t *testing.T) {
 		lp.unregisterLiveSession(sessionID)
 
 		callerCtx := ContextWithCaller(ctx, "dev-user-uid", "dev-user@localhost", "admin")
-		if !lp.scheduleOrphanRecovery(callerCtx, sessionID, gen, &fallbackPCM) {
-			t.Fatalf("expected scheduleOrphanRecovery to dispatch")
-		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			lp.runOrphanRecovery(callerCtx, sessionID, gen, &fallbackPCM)
+		}()
+		waitForPendingWaiter(t, lp, sessionID)
 
 		// Upload audio from client during grace window.
 		wav := buildPCM16WAV(make([]byte, 6400), 16000, 1)
@@ -2645,6 +2662,7 @@ func TestLiveProxyCancelPendingOrphanRecoveryOnUploadAndDelete(t *testing.T) {
 			t.Fatalf("POST /audio status = %d, want %d: %s", rec.Code, http.StatusAccepted, rec.Body.String())
 		}
 
+		<-done
 		lp.WaitForFallbackJobs()
 		if elapsed := time.Since(cancelStart); elapsed > 500*time.Millisecond {
 			t.Errorf("orphan recovery took %v after upload, want immediate cancellation", elapsed)
@@ -2688,9 +2706,12 @@ func TestLiveProxyCancelPendingOrphanRecoveryOnUploadAndDelete(t *testing.T) {
 		lp.unregisterLiveSession(sessionID)
 
 		callerCtx := ContextWithCaller(ctx, "dev-user-uid", "dev-user@localhost", "admin")
-		if !lp.scheduleOrphanRecovery(callerCtx, sessionID, gen, &fallbackPCM) {
-			t.Fatalf("expected scheduleOrphanRecovery to dispatch")
-		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			lp.runOrphanRecovery(callerCtx, sessionID, gen, &fallbackPCM)
+		}()
+		waitForPendingWaiter(t, lp, sessionID)
 
 		req := httptest.NewRequest(http.MethodDelete, "/api/sessions/"+sessionID, nil)
 		rec := httptest.NewRecorder()
@@ -2701,6 +2722,7 @@ func TestLiveProxyCancelPendingOrphanRecoveryOnUploadAndDelete(t *testing.T) {
 			t.Fatalf("DELETE /sessions/%s status = %d, want %d", sessionID, rec.Code, http.StatusOK)
 		}
 
+		<-done
 		lp.WaitForFallbackJobs()
 		if elapsed := time.Since(cancelStart); elapsed > 500*time.Millisecond {
 			t.Errorf("orphan recovery took %v after delete, want immediate cancellation", elapsed)
@@ -2747,15 +2769,12 @@ func TestLiveProxySingleBufferWAVRecoveryAndSingleRead(t *testing.T) {
 	gen := lp.registerLiveSession(sessionID)
 	lp.unregisterLiveSession(sessionID)
 
+	// Synchronous call mirrors HandleWebSocket keeping Cloud Run CPU allocated until upload & save finish.
 	callerCtx := ContextWithCaller(ctx, "uid-owner", "owner@example.com", "member")
-	if !lp.scheduleOrphanRecovery(callerCtx, sessionID, gen, &fallbackPCM) {
-		t.Fatalf("expected scheduleOrphanRecovery to dispatch")
-	}
+	lp.runOrphanRecovery(callerCtx, sessionID, gen, &fallbackPCM)
 	if fallbackPCM.Len() != 0 {
 		t.Errorf("fallbackPCM was not reset after ownership transfer: len=%d", fallbackPCM.Len())
 	}
-
-	lp.WaitForFallbackJobs()
 
 	// True orphan recovery must issue exactly 1 GetSession read total (no polling loop).
 	if got := store.getSessionCalls.Load(); got != 1 {
@@ -2800,8 +2819,7 @@ func TestLiveProxySingleBufferWAVRecoveryAndSingleRead(t *testing.T) {
 	var emptyPCM bytes.Buffer
 	emptyGen := lp.registerLiveSession(emptyID)
 	lp.unregisterLiveSession(emptyID)
-	lp.scheduleOrphanRecovery(callerCtx, emptyID, emptyGen, &emptyPCM)
-	lp.WaitForFallbackJobs()
+	lp.runOrphanRecovery(callerCtx, emptyID, emptyGen, &emptyPCM)
 
 	emptySess, err := store.MemoryStore.GetSession(ctx, emptyID)
 	if err != nil {
@@ -2812,50 +2830,64 @@ func TestLiveProxySingleBufferWAVRecoveryAndSingleRead(t *testing.T) {
 	}
 }
 
-func TestLiveProxyGracefulShutdownAbortsPendingOrphanRecovery(t *testing.T) {
+func TestLiveProxyMonotonicGenerationGuardAcrossEarlyRelease(t *testing.T) {
 	ctx := t.Context()
 	store := newDelayedStore(0, 0, 0)
 	audioStore := &NoopAudioStore{}
 	lp := NewLiveProxy(nil, "test-proj", "us", "gemini-transcribe-live-1")
 	lp.SetPersistence(store, audioStore)
-	lp.orphanGracePeriod = 15 * time.Second
+	lp.orphanGracePeriod = 20 * time.Millisecond
 
+	sessionID := "sess_monotonic_gen"
+	if err := store.MemoryStore.SaveSession(ctx, &Session{
+		ID:        sessionID,
+		OwnerUID:  "uid-owner",
+		Status:    StatusRecording,
+		StartedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("SaveSession failed: %v", err)
+	}
+
+	// Conn 1 registers (gen1) and unregisters before entering orphan recovery.
+	gen1 := lp.registerLiveSession(sessionID)
+	lp.unregisterLiveSession(sessionID)
+
+	// Conn 2 registers (gen2 > gen1), fails early, unregisters, and releases sessionGen[sessionID].
+	gen2 := lp.registerLiveSession(sessionID)
+	if gen2 <= gen1 {
+		t.Fatalf("expected gen2 > gen1, got gen1=%d gen2=%d", gen1, gen2)
+	}
+	lp.unregisterLiveSession(sessionID)
+	lp.releaseSessionGen(sessionID, gen2)
+
+	// Missing sessionGen[sessionID] must still treat gen1 as superseded so Conn 1 cannot run stale recovery.
+	if !lp.isSessionActiveOrSuperseded(sessionID, gen1) {
+		t.Fatalf("expected gen1 (%d) to be treated as superseded after sessionGen entry was released", gen1)
+	}
+
+	var fallbackPCM bytes.Buffer
+	appendFallbackPCM(&fallbackPCM, make([]byte, 32000))
 	callerCtx := ContextWithCaller(ctx, "uid-owner", "owner@example.com", "member")
-	for i := 0; i < 3; i++ {
-		id := fmt.Sprintf("sess_shutdown_%d", i)
-		_ = store.MemoryStore.SaveSession(ctx, &Session{
-			ID:        id,
-			OwnerUID:  "uid-owner",
-			Status:    StatusRecording,
-			StartedAt: time.Now().UTC(),
-		})
-		var buf bytes.Buffer
-		appendFallbackPCM(&buf, make([]byte, 3200))
-		gen := lp.registerLiveSession(id)
-		lp.unregisterLiveSession(id)
-		lp.scheduleOrphanRecovery(callerCtx, id, gen, &buf)
-	}
-
-	start := time.Now()
-	lp.Shutdown()
-	lp.WaitForFallbackJobs()
-	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
-		t.Errorf("Shutdown + WaitForFallbackJobs took %v, want immediate exit", elapsed)
-	}
+	lp.runOrphanRecovery(callerCtx, sessionID, gen1, &fallbackPCM)
 
 	if got := store.getSessionCalls.Load(); got != 0 {
-		t.Errorf("GetSession calls on shutdown abort = %d, want 0", got)
+		t.Errorf("GetSession calls from stale gen1 = %d, want 0", got)
 	}
-	for i := 0; i < 3; i++ {
-		id := fmt.Sprintf("sess_shutdown_%d", i)
-		sess, err := store.MemoryStore.GetSession(ctx, id)
-		if err != nil {
-			t.Fatalf("GetSession(%s) failed: %v", id, err)
-		}
-		if sess.Status != StatusRecording {
-			t.Errorf("session %s status = %q, want %q", id, sess.Status, StatusRecording)
-		}
+	sess, err := store.MemoryStore.GetSession(ctx, sessionID)
+	if err != nil {
+		t.Fatalf("GetSession failed: %v", err)
 	}
+	if sess.Status != StatusRecording || sess.HasAudio {
+		t.Errorf("session mutated by stale gen1 after early release of gen2: %+v", sess)
+	}
+
+	// Conn 3 must receive a strictly higher generation (never reusing gen1).
+	gen3 := lp.registerLiveSession(sessionID)
+	if gen3 <= gen2 {
+		t.Fatalf("expected strictly monotonic gen3 > gen2, got gen1=%d gen2=%d gen3=%d", gen1, gen2, gen3)
+	}
+	lp.unregisterLiveSession(sessionID)
+	lp.releaseSessionGen(sessionID, gen3)
 }
 
 func TestLiveProxyBoundedSessionGenMapGrowth(t *testing.T) {
@@ -2874,8 +2906,14 @@ func TestLiveProxyBoundedSessionGenMapGrowth(t *testing.T) {
 		appendFallbackPCM(&buf, make([]byte, 640))
 		gen := lp.registerLiveSession(id)
 		lp.unregisterLiveSession(id)
-		lp.scheduleOrphanRecovery(callerCtx, id, gen, &buf)
+		done := make(chan struct{})
+		go func(sessID string, sessGen uint64, b *bytes.Buffer) {
+			defer close(done)
+			lp.runOrphanRecovery(callerCtx, sessID, sessGen, b)
+		}(id, gen, &buf)
+		waitForPendingWaiter(t, lp, id)
 		lp.CancelPendingOrphanRecovery(id)
+		<-done
 	}
 	lp.WaitForFallbackJobs()
 
@@ -2953,7 +2991,6 @@ func BenchmarkLiveProxyDisconnect(b *testing.B) {
 		lp.SetPersistence(store, discardAudioStore{})
 		lp.orphanGracePeriod = 1 * time.Millisecond
 
-		var totalDisconnectNs int64
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			b.StopTimer()
@@ -2970,13 +3007,9 @@ func BenchmarkLiveProxyDisconnect(b *testing.B) {
 			lp.unregisterLiveSession(sessionID)
 			b.StartTimer()
 
-			start := time.Now()
-			lp.scheduleOrphanRecovery(callerCtx, sessionID, gen, buf)
-			totalDisconnectNs += time.Since(start).Nanoseconds()
-			lp.WaitForFallbackJobs()
+			lp.runOrphanRecovery(callerCtx, sessionID, gen, buf)
 		}
 		b.StopTimer()
-		b.ReportMetric(float64(totalDisconnectNs)/float64(b.N), "disconnect_ns/op")
 		b.ReportMetric(float64(store.getSessionCalls.Load())/float64(b.N), "get_session/op")
 	})
 
@@ -2986,7 +3019,7 @@ func BenchmarkLiveProxyDisconnect(b *testing.B) {
 		lp.SetPersistence(store, &NoopAudioStore{})
 		lp.orphanGracePeriod = 15 * time.Second
 
-		var totalDisconnectNs int64
+		var totalAbortNs int64
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			b.StopTimer()
@@ -2995,16 +3028,21 @@ func BenchmarkLiveProxyDisconnect(b *testing.B) {
 			buf := bytes.NewBuffer(rawBacking)
 			gen := lp.registerLiveSession(sessionID)
 			lp.unregisterLiveSession(sessionID)
+			cancelCh, ok := lp.beginOrphanWait(sessionID, gen)
+			if !ok {
+				b.Fatalf("beginOrphanWait failed for %s", sessionID)
+			}
+			wavBuf := buf.Bytes()
+			*buf = bytes.Buffer{}
 			b.StartTimer()
 
 			start := time.Now()
-			lp.scheduleOrphanRecovery(callerCtx, sessionID, gen, buf)
-			totalDisconnectNs += time.Since(start).Nanoseconds()
 			lp.CancelPendingOrphanRecovery(sessionID)
-			lp.WaitForFallbackJobs()
+			lp.waitAndRecoverOrphanedSessionWithCancel(callerCtx, sessionID, gen, wavBuf, true, cancelCh)
+			totalAbortNs += time.Since(start).Nanoseconds()
 		}
 		b.StopTimer()
-		b.ReportMetric(float64(totalDisconnectNs)/float64(b.N), "disconnect_ns/op")
+		b.ReportMetric(float64(totalAbortNs)/float64(b.N), "abort_ns/op")
 		b.ReportMetric(float64(store.getSessionCalls.Load())/float64(b.N), "get_session/op")
 	})
 
@@ -3014,7 +3052,7 @@ func BenchmarkLiveProxyDisconnect(b *testing.B) {
 		lp.SetPersistence(store, &NoopAudioStore{})
 		lp.orphanGracePeriod = 15 * time.Second
 
-		var totalDisconnectNs int64
+		var totalAbortNs int64
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			b.StopTimer()
@@ -3023,13 +3061,12 @@ func BenchmarkLiveProxyDisconnect(b *testing.B) {
 			buf := bytes.NewBuffer(rawBacking)
 			gen := lp.registerLiveSession(sessionID)
 			lp.unregisterLiveSession(sessionID)
+			gen2 := lp.registerLiveSession(sessionID)
 			b.StartTimer()
 
 			start := time.Now()
-			lp.scheduleOrphanRecovery(callerCtx, sessionID, gen, buf)
-			totalDisconnectNs += time.Since(start).Nanoseconds()
-			gen2 := lp.registerLiveSession(sessionID)
-			lp.WaitForFallbackJobs()
+			lp.runOrphanRecovery(callerCtx, sessionID, gen, buf)
+			totalAbortNs += time.Since(start).Nanoseconds()
 
 			b.StopTimer()
 			lp.unregisterLiveSession(sessionID)
@@ -3037,7 +3074,7 @@ func BenchmarkLiveProxyDisconnect(b *testing.B) {
 			b.StartTimer()
 		}
 		b.StopTimer()
-		b.ReportMetric(float64(totalDisconnectNs)/float64(b.N), "disconnect_ns/op")
+		b.ReportMetric(float64(totalAbortNs)/float64(b.N), "abort_ns/op")
 		b.ReportMetric(float64(store.getSessionCalls.Load())/float64(b.N), "get_session/op")
 	})
 }

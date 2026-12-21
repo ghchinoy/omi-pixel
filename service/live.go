@@ -38,10 +38,8 @@ type LiveProxy struct {
 	orphanGracePeriod time.Duration
 	bgWg              sync.WaitGroup
 
-	shutdownOnce sync.Once
-	shutdownCh   chan struct{}
-
 	sessionMu            sync.Mutex
+	nextGen              uint64
 	sessionGen           map[string]uint64
 	activeConns          map[string]int
 	pendingWaiters       map[string]int
@@ -66,39 +64,12 @@ func NewLiveProxy(auth *VertexAuth, projectID, location, liveModel string) *Live
 		location:             location,
 		liveModel:            liveModel,
 		orphanGracePeriod:    defaultOrphanGrace,
-		shutdownCh:           make(chan struct{}),
 		sessionGen:           make(map[string]uint64),
 		activeConns:          make(map[string]int),
 		pendingWaiters:       make(map[string]int),
 		orphanCancel:         make(map[string]chan struct{}),
 		maxSessionGenEntries: defaultMaxSessionGenEntries,
 	}
-}
-
-func (lp *LiveProxy) shutdownChan() <-chan struct{} {
-	lp.sessionMu.Lock()
-	defer lp.sessionMu.Unlock()
-	if lp.shutdownCh == nil {
-		lp.shutdownCh = make(chan struct{})
-	}
-	return lp.shutdownCh
-}
-
-// Shutdown signals all pending orphan-session recovery timers to abort immediately
-// so graceful server shutdown does not stall for the orphan grace period.
-func (lp *LiveProxy) Shutdown() {
-	if lp == nil {
-		return
-	}
-	lp.sessionMu.Lock()
-	if lp.shutdownCh == nil {
-		lp.shutdownCh = make(chan struct{})
-	}
-	ch := lp.shutdownCh
-	lp.sessionMu.Unlock()
-	lp.shutdownOnce.Do(func() {
-		close(ch)
-	})
 }
 
 func (lp *LiveProxy) registerLiveSession(sessionID string) uint64 {
@@ -137,9 +108,11 @@ func (lp *LiveProxy) registerLiveSession(sessionID string) uint64 {
 			}
 		}
 	}
-	lp.sessionGen[sessionID]++
+	lp.nextGen++
+	gen := lp.nextGen
+	lp.sessionGen[sessionID] = gen
 	lp.activeConns[sessionID]++
-	return lp.sessionGen[sessionID]
+	return gen
 }
 
 func (lp *LiveProxy) unregisterLiveSession(sessionID string) {
@@ -165,8 +138,11 @@ func (lp *LiveProxy) isSessionActiveOrSupersededLocked(sessionID string, gen uin
 	if lp.activeConns[sessionID] > 0 {
 		return true
 	}
-	if gen > 0 && lp.sessionGen[sessionID] != gen {
-		return true
+	if gen > 0 {
+		curGen, ok := lp.sessionGen[sessionID]
+		if !ok || curGen != gen {
+			return true
+		}
 	}
 	return false
 }
@@ -589,14 +565,19 @@ func (lp *LiveProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 	// Release active WS tracking before entering the orphan grace window.
 	unregisterOnce()
 
-	// Close WebSocket connections immediately so the client and HTTP handler are released.
+	// Close WebSocket connections immediately so the client is released, while
+	// keeping the HTTP request handler alive during orphan recovery so Cloud Run
+	// does not throttle CPU before a true orphan's WAV upload & Firestore save finish.
+	// Event-driven orphanCancel ensures normal disconnects, 9-minute rotations,
+	// uploads, and deletes wake up and return in milliseconds.
 	_ = clientConn.Close(websocket.StatusNormalClosure, "session ended")
 	_ = vertexConn.Close(websocket.StatusNormalClosure, "session ended")
 
-	// 8. Dispatch event-driven orphan-session fallback check in the background without cloning PCM.
+	// 8. Run event-driven orphan-session fallback check synchronously without cloning PCM.
 	if clientSessionID != "" && lp.store != nil {
 		callerCtx := ContextWithCaller(context.Background(), callerUID, callerEmail, callerRole)
-		recoveryDispatched = lp.scheduleOrphanRecovery(callerCtx, clientSessionID, sessionGen, &fallbackPCM)
+		recoveryDispatched = true
+		lp.runOrphanRecovery(callerCtx, clientSessionID, sessionGen, &fallbackPCM)
 	}
 }
 
@@ -622,7 +603,7 @@ func appendFallbackPCM(buf *bytes.Buffer, decoded []byte) {
 	_, _ = buf.Write(decoded)
 }
 
-func (lp *LiveProxy) scheduleOrphanRecovery(callerCtx context.Context, sessionID string, gen uint64, fallbackPCM *bytes.Buffer) bool {
+func (lp *LiveProxy) runOrphanRecovery(callerCtx context.Context, sessionID string, gen uint64, fallbackPCM *bytes.Buffer) {
 	var wavBuf []byte
 	if fallbackPCM != nil {
 		if fallbackPCM.Len() > wavHeaderSize {
@@ -632,20 +613,17 @@ func (lp *LiveProxy) scheduleOrphanRecovery(callerCtx context.Context, sessionID
 	}
 	if sessionID == "" || lp.store == nil {
 		lp.releaseSessionGen(sessionID, gen)
-		return false
+		return
 	}
 	cancelCh, ok := lp.beginOrphanWait(sessionID, gen)
 	if !ok {
 		log.Printf("[LiveProxy] Aborting orphan recovery for session %s: superseded by active/newer Live WebSocket connection", sessionID)
 		lp.releaseSessionGen(sessionID, gen)
-		return false
+		return
 	}
 	lp.bgWg.Add(1)
-	go func() {
-		defer lp.bgWg.Done()
-		lp.waitAndRecoverOrphanedSessionWithCancel(callerCtx, sessionID, gen, wavBuf, true, cancelCh)
-	}()
-	return true
+	defer lp.bgWg.Done()
+	lp.waitAndRecoverOrphanedSessionWithCancel(callerCtx, sessionID, gen, wavBuf, true, cancelCh)
 }
 
 func (lp *LiveProxy) waitAndRecoverOrphanedSession(callerCtx context.Context, sessionID string, pcmBytes []byte) {
@@ -678,13 +656,9 @@ func (lp *LiveProxy) waitAndRecoverOrphanedSessionWithCancel(
 		return
 	}
 
-	shutdownCh := lp.shutdownChan()
 	select {
 	case <-cancelCh:
 		log.Printf("[LiveProxy] Aborting orphan recovery for session %s: cancelled by reconnect, upload, or delete", sessionID)
-		return
-	case <-shutdownCh:
-		log.Printf("[LiveProxy] Aborting orphan recovery for session %s: server shutting down", sessionID)
 		return
 	default:
 	}
@@ -702,17 +676,11 @@ func (lp *LiveProxy) waitAndRecoverOrphanedSessionWithCancel(
 	case <-cancelCh:
 		log.Printf("[LiveProxy] Aborting orphan recovery for session %s: cancelled by reconnect, upload, or delete", sessionID)
 		return
-	case <-shutdownCh:
-		log.Printf("[LiveProxy] Aborting orphan recovery for session %s: server shutting down", sessionID)
-		return
 	}
 
 	select {
 	case <-cancelCh:
 		log.Printf("[LiveProxy] Aborting orphan recovery for session %s: cancelled by reconnect, upload, or delete", sessionID)
-		return
-	case <-shutdownCh:
-		log.Printf("[LiveProxy] Aborting orphan recovery for session %s: server shutting down", sessionID)
 		return
 	default:
 	}
