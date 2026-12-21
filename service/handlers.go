@@ -168,7 +168,8 @@ func withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, Range, If-None-Match")
+		w.Header().Set("Access-Control-Expose-Headers", "Accept-Ranges, Content-Range, Content-Length, ETag")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusOK)
 			return
@@ -1121,6 +1122,152 @@ func (s *Server) handleUpdateSharing(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusOK, session)
 }
 
+const audioCacheControl = "private, max-age=3600, must-revalidate"
+
+type byteRangeSpec struct {
+	start    int64
+	end      int64
+	hasEnd   bool
+	suffix   int64
+	isSuffix bool
+}
+
+func parseNonNegativeInt64(s string) (int64, bool) {
+	if s == "" {
+		return 0, false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, false
+		}
+	}
+	v, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || v < 0 {
+		return 0, false
+	}
+	return v, true
+}
+
+// parseSingleByteRange parses a single RFC 9110 Range header ("bytes=start-end",
+// "bytes=start-", or "bytes=-suffix"). Multi-range headers and malformed syntax
+// return ok=false so callers fall back to a full 200 OK response.
+func parseSingleByteRange(raw string) (byteRangeSpec, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(trimmed, "bytes=") {
+		return byteRangeSpec{}, false
+	}
+	spec := strings.TrimSpace(strings.TrimPrefix(trimmed, "bytes="))
+	if spec == "" || strings.Contains(spec, ",") {
+		return byteRangeSpec{}, false
+	}
+	startStr, endStr, found := strings.Cut(spec, "-")
+	if !found {
+		return byteRangeSpec{}, false
+	}
+	startStr = strings.TrimSpace(startStr)
+	endStr = strings.TrimSpace(endStr)
+	if startStr == "" && endStr == "" {
+		return byteRangeSpec{}, false
+	}
+	if startStr == "" {
+		suffix, ok := parseNonNegativeInt64(endStr)
+		if !ok {
+			return byteRangeSpec{}, false
+		}
+		return byteRangeSpec{suffix: suffix, isSuffix: true}, true
+	}
+	start, ok := parseNonNegativeInt64(startStr)
+	if !ok {
+		return byteRangeSpec{}, false
+	}
+	if endStr == "" {
+		return byteRangeSpec{start: start, hasEnd: false}, true
+	}
+	end, ok := parseNonNegativeInt64(endStr)
+	if !ok || start > end {
+		return byteRangeSpec{}, false
+	}
+	return byteRangeSpec{start: start, end: end, hasEnd: true}, true
+}
+
+// resolveByteRange maps a parsed single byte-range spec onto inclusive [start, end]
+// bounds for a known positive totalSize. Returns ok=false if unsatisfiable (416).
+func resolveByteRange(spec byteRangeSpec, totalSize int64) (start, end int64, ok bool) {
+	if totalSize <= 0 {
+		return 0, 0, false
+	}
+	if spec.isSuffix {
+		if spec.suffix <= 0 {
+			return 0, 0, false
+		}
+		if spec.suffix >= totalSize {
+			return 0, totalSize - 1, true
+		}
+		return totalSize - spec.suffix, totalSize - 1, true
+	}
+	if spec.start >= totalSize {
+		return 0, 0, false
+	}
+	start = spec.start
+	if !spec.hasEnd || spec.end >= totalSize {
+		end = totalSize - 1
+	} else {
+		end = spec.end
+	}
+	return start, end, true
+}
+
+func audioETag(sha256Hex string) string {
+	h := strings.TrimSpace(sha256Hex)
+	if h == "" {
+		return ""
+	}
+	return fmt.Sprintf("%q", h)
+}
+
+// ifNoneMatchMatches evaluates an HTTP If-None-Match header list against a strong
+// quoted ETag using RFC 9110 weak comparison.
+func ifNoneMatchMatches(headers []string, etag string) bool {
+	if etag == "" || len(headers) == 0 {
+		return false
+	}
+	for _, h := range headers {
+		for part := range strings.SplitSeq(h, ",") {
+			candidate := strings.TrimSpace(part)
+			if candidate == "" {
+				continue
+			}
+			if candidate == "*" {
+				return true
+			}
+			candidate = strings.TrimPrefix(candidate, "W/")
+			if candidate == etag {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func setAudioCacheHeaders(w http.ResponseWriter, etag string) {
+	w.Header().Set("Accept-Ranges", "bytes")
+	w.Header().Set("Cache-Control", audioCacheControl)
+	w.Header().Set("Vary", "Authorization")
+	if etag != "" {
+		w.Header().Set("ETag", etag)
+	}
+}
+
+func writeRangeNotSatisfiable(w http.ResponseWriter, totalSize int64) {
+	w.Header().Set("Accept-Ranges", "bytes")
+	if totalSize >= 0 {
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", totalSize))
+	} else {
+		w.Header().Set("Content-Range", "bytes */*")
+	}
+	w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+}
+
 func (s *Server) handleDownloadAudio(w http.ResponseWriter, r *http.Request) {
 	callerUID, callerEmail, isAdmin, ok := s.requireCaller(w, r)
 	if !ok {
@@ -1143,6 +1290,89 @@ func (s *Server) handleDownloadAudio(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	etag := audioETag(session.AudioSHA256)
+	if ifNoneMatchMatches(r.Header.Values("If-None-Match"), etag) {
+		setAudioCacheHeaders(w, etag)
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+
+	if rangeHeader := r.Header.Get("Range"); rangeHeader != "" {
+		if spec, valid := parseSingleByteRange(rangeHeader); valid {
+			var offset, length int64
+			if session.AudioBytes > 0 {
+				start, end, satisfiable := resolveByteRange(spec, session.AudioBytes)
+				if !satisfiable {
+					writeRangeNotSatisfiable(w, session.AudioBytes)
+					return
+				}
+				offset = start
+				length = end - start + 1
+			} else {
+				// Legacy session without persisted AudioBytes: delegate range resolution to storage.
+				if spec.isSuffix {
+					if spec.suffix <= 0 {
+						offset = 0
+						length = 0
+					} else {
+						offset = -spec.suffix
+						length = -1
+					}
+				} else if !spec.hasEnd {
+					offset = spec.start
+					length = -1
+				} else {
+					offset = spec.start
+					length = spec.end - spec.start + 1
+				}
+			}
+
+			reader, rng, err := s.audioStore.DownloadWAVRange(ctx, id, offset, length)
+			if err != nil {
+				var rangeErr *RangeNotSatisfiableError
+				if errors.As(err, &rangeErr) {
+					total := rangeErr.TotalSize
+					if total < 0 && session.AudioBytes > 0 {
+						total = session.AudioBytes
+					}
+					writeRangeNotSatisfiable(w, total)
+					return
+				}
+				log.Printf("[handleDownloadAudio] Failed to download audio range for session %s: %v", id, err)
+				if isAudioNotFoundError(err) {
+					http.Error(w, "audio not found", http.StatusNotFound)
+					return
+				}
+				http.Error(w, "internal server error", http.StatusInternalServerError)
+				return
+			}
+			defer func() { _ = reader.Close() }()
+
+			total := rng.TotalSize
+			if total <= 0 {
+				total = session.AudioBytes
+			}
+			start := rng.Start
+			sliceLen := rng.Length
+			if sliceLen <= 0 && length > 0 {
+				sliceLen = length
+			}
+			if sliceLen <= 0 || total <= 0 {
+				writeRangeNotSatisfiable(w, total)
+				return
+			}
+			end := start + sliceLen - 1
+
+			setAudioCacheHeaders(w, etag)
+			w.Header().Set("Content-Type", "audio/wav")
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, total))
+			w.Header().Set("Content-Length", strconv.FormatInt(sliceLen, 10))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = io.Copy(w, reader)
+			return
+		}
+	}
+
 	reader, size, err := s.audioStore.DownloadWAV(ctx, id)
 	if err != nil {
 		log.Printf("[handleDownloadAudio] Failed to download audio for session %s: %v", id, err)
@@ -1155,10 +1385,10 @@ func (s *Server) handleDownloadAudio(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = reader.Close() }()
 
+	setAudioCacheHeaders(w, etag)
 	w.Header().Set("Content-Type", "audio/wav")
-	w.Header().Set("Accept-Ranges", "bytes")
 	if size > 0 {
-		w.Header().Set("Content-Length", fmt.Sprintf("%d", size))
+		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.Copy(w, reader)

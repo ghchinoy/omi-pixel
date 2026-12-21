@@ -323,6 +323,10 @@ func (a *stubAudioStore) DownloadWAV(_ context.Context, _ string) (io.ReadCloser
 	return nil, 0, errors.New("not implemented")
 }
 
+func (a *stubAudioStore) DownloadWAVRange(_ context.Context, _ string, _, _ int64) (io.ReadCloser, AudioRange, error) {
+	return nil, AudioRange{}, errors.New("not implemented")
+}
+
 func (a *stubAudioStore) DeleteWAV(_ context.Context, _ string) error { return nil }
 func (a *stubAudioStore) Close() error                                { return nil }
 

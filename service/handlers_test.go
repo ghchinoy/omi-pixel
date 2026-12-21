@@ -936,13 +936,17 @@ func TestSessionOwnershipIsolationAcrossUsers(t *testing.T) {
 	}
 
 	wavA := buildPCM16WAV(make([]byte, 3200), 16000, 1)
-	wavURLA, err := audioStore.UploadWAV(ctx, "sess_owner_a", wavA)
+	audioURLA, err := audioStore.UploadWAV(ctx, "sess_owner_a", wavA)
 	if err != nil {
 		t.Fatalf("UploadWAV(sess_owner_a) error = %v", err)
 	}
-	if sessA, err := store.GetSession(ctx, "sess_owner_a"); err == nil {
-		sessA.AudioURL = wavURLA
-		_ = store.SaveSession(ctx, sessA)
+	if sessA, err := store.GetSession(ctx, "sess_owner_a"); err != nil {
+		t.Fatalf("GetSession(sess_owner_a) error = %v", err)
+	} else {
+		sessA.AudioURL = audioURLA
+		if err := store.SaveSession(ctx, sessA); err != nil {
+			t.Fatalf("SaveSession(sess_owner_a) error = %v", err)
+		}
 	}
 
 	// User B creates their own session to verify list isolation and resolve-duplicate atomicity.
@@ -1282,13 +1286,17 @@ func TestSessionTranscriptSharing(t *testing.T) {
 		{Speaker: "Speaker 1", SpeakerID: 0, Text: "Shared transcript content", Start: 0, End: 2},
 	})
 	wav := buildPCM16WAV(make([]byte, 3200), 16000, 1)
-	wavURL, err := audioStore.UploadWAV(ctx, "sess_shared_1", wav)
+	sharedAudioURL, err := audioStore.UploadWAV(ctx, "sess_shared_1", wav)
 	if err != nil {
 		t.Fatalf("UploadWAV failed: %v", err)
 	}
-	if sharedSess, err := store.GetSession(ctx, "sess_shared_1"); err == nil {
-		sharedSess.AudioURL = wavURL
-		_ = store.SaveSession(ctx, sharedSess)
+	if sessShared, err := store.GetSession(ctx, "sess_shared_1"); err != nil {
+		t.Fatalf("GetSession(sess_shared_1) failed: %v", err)
+	} else {
+		sessShared.AudioURL = sharedAudioURL
+		if err := store.SaveSession(ctx, sessShared); err != nil {
+			t.Fatalf("SaveSession(sess_shared_1) failed: %v", err)
+		}
 	}
 
 	// Non-owner User B cannot share User A's session (uniform 404 since User B has no read access)
@@ -1478,7 +1486,7 @@ func TestLegacySessionSharedWithNonAdmin(t *testing.T) {
 
 	// Seed a legacy un-backfilled session (empty OwnerUID) with segments and audio
 	wav := buildPCM16WAV(make([]byte, 3200), 16000, 1)
-	legacyWavURL, err := audioStore.UploadWAV(ctx, "sess_legacy_shared", wav)
+	legacyAudioURL, err := audioStore.UploadWAV(ctx, "sess_legacy_shared", wav)
 	if err != nil {
 		t.Fatalf("UploadWAV failed: %v", err)
 	}
@@ -1487,7 +1495,7 @@ func TestLegacySessionSharedWithNonAdmin(t *testing.T) {
 		OwnerUID: "",
 		Title:    "Legacy Recording",
 		Status:   StatusCompleted,
-		AudioURL: legacyWavURL,
+		AudioURL: legacyAudioURL,
 	})
 	_ = store.SaveSegments(ctx, "sess_legacy_shared", []Segment{
 		{Speaker: "Speaker 1", SpeakerID: 0, Text: "Legacy shared transcript", Start: 0, End: 2},
@@ -3864,6 +3872,9 @@ func (discardAudioStore) StatWAV(_ context.Context, _ string) (int64, error) {
 func (discardAudioStore) DownloadWAV(_ context.Context, _ string) (io.ReadCloser, int64, error) {
 	return nil, 0, fmt.Errorf("not implemented")
 }
+func (discardAudioStore) DownloadWAVRange(_ context.Context, _ string, _, _ int64) (io.ReadCloser, AudioRange, error) {
+	return nil, AudioRange{}, fmt.Errorf("not implemented")
+}
 func (discardAudioStore) DeleteWAV(_ context.Context, _ string) error { return nil }
 func (discardAudioStore) Close() error                                { return nil }
 
@@ -4264,6 +4275,13 @@ func (f *failingAudioStore) DownloadWAV(ctx context.Context, sessionID string) (
 	return f.AudioStore.DownloadWAV(ctx, sessionID)
 }
 
+func (f *failingAudioStore) DownloadWAVRange(ctx context.Context, sessionID string, offset, length int64) (io.ReadCloser, AudioRange, error) {
+	if f.downloadErr != nil {
+		return nil, AudioRange{}, f.downloadErr
+	}
+	return f.AudioStore.DownloadWAVRange(ctx, sessionID, offset, length)
+}
+
 func TestHTTPErrorsSanitizedAndLoggedServerSide(t *testing.T) {
 	ctx := t.Context()
 
@@ -4284,6 +4302,7 @@ func TestHTTPErrorsSanitizedAndLoggedServerSide(t *testing.T) {
 			OwnerUID:   "uid-alice",
 			OwnerEmail: "alice@example.com",
 			Status:     StatusCompleted,
+			AudioURL:   "memory://sessions/sess_alice_err/audio.wav",
 		})
 
 		// 1. GET /audio when missing from NoopAudioStore must return generic 404
@@ -4619,6 +4638,10 @@ func (s *reprocessSpyAudioStore) DownloadWAV(_ context.Context, _ string) (io.Re
 		return nil, 0, s.downloadErr
 	}
 	return io.NopCloser(bytes.NewReader(s.payload)), int64(len(s.payload)), nil
+}
+
+func (s *reprocessSpyAudioStore) DownloadWAVRange(_ context.Context, _ string, _, _ int64) (io.ReadCloser, AudioRange, error) {
+	return nil, AudioRange{}, ErrAudioNotFound
 }
 
 func (s *reprocessSpyAudioStore) DeleteWAV(_ context.Context, _ string) error { return nil }
