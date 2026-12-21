@@ -100,7 +100,7 @@ Every BLE notify packet begins with a 3-byte hardware header:
 ### Mobile Companion (`app/`)
 ```text
 app/lib/
-├── firebase_options.dart          # FlutterFire generated platform configurations
+├── firebase_options.dart          # --dart-define template (keys synced from gitignored firebase_options.local.dart)
 ├── main.dart                      # Bootstrap, LustrousTheme Light/Dark/System, /live route & notification tap handler
 ├── models/
 │   ├── device.dart                # OmiDeviceInfo and DeviceCodec definitions

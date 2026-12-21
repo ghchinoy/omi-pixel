@@ -47,6 +47,7 @@ app/android/key.properties
 
 # ---- Firebase client config (regenerate via `flutterfire configure`) ----
 app/firebase.json
+app/lib/firebase_options.local.dart
 app/android/app/google-services.json
 app/ios/Runner/GoogleService-Info.plist
 app/macos/Runner/GoogleService-Info.plist
