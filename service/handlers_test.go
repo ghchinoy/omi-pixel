@@ -3849,6 +3849,9 @@ func (discardAudioStore) UploadWAV(_ context.Context, sessionID string, _ []byte
 func (discardAudioStore) DownloadWAV(_ context.Context, _ string) (io.ReadCloser, int64, error) {
 	return nil, 0, fmt.Errorf("not implemented")
 }
+func (discardAudioStore) DownloadWAVRange(_ context.Context, _ string, _, _ int64) (io.ReadCloser, AudioRange, error) {
+	return nil, AudioRange{}, fmt.Errorf("not implemented")
+}
 func (discardAudioStore) DeleteWAV(_ context.Context, _ string) error { return nil }
 func (discardAudioStore) Close() error                                { return nil }
 
@@ -4247,6 +4250,13 @@ func (f *failingAudioStore) DownloadWAV(ctx context.Context, sessionID string) (
 		return nil, 0, f.downloadErr
 	}
 	return f.AudioStore.DownloadWAV(ctx, sessionID)
+}
+
+func (f *failingAudioStore) DownloadWAVRange(ctx context.Context, sessionID string, offset, length int64) (io.ReadCloser, AudioRange, error) {
+	if f.downloadErr != nil {
+		return nil, AudioRange{}, f.downloadErr
+	}
+	return f.AudioStore.DownloadWAVRange(ctx, sessionID, offset, length)
 }
 
 func TestHTTPErrorsSanitizedAndLoggedServerSide(t *testing.T) {
