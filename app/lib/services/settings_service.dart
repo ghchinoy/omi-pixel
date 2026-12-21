@@ -1,6 +1,8 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'backend_url_validator.dart';
+
 class SettingsService {
   static final SettingsService instance = SettingsService._();
   SettingsService._();
@@ -53,14 +55,38 @@ class SettingsService {
     themeModeNotifier.value = _parseThemeMode(normalized);
   }
 
-  String get cloudRunUrl => _prefs?.getString(_keyCloudRunUrl) ?? '';
+  /// Returns `true` if `SharedPreferences` contains a non-empty legacy or
+  /// disallowed backend URL (such as a remote `http://` endpoint) that was
+  /// rejected by [BackendUrlValidator].
+  bool get hasInvalidStoredCloudRunUrl {
+    final stored = _prefs?.getString(_keyCloudRunUrl)?.trim() ?? '';
+    if (stored.isEmpty) return false;
+    return !BackendUrlValidator.validate(stored).isValid;
+  }
+
+  String get cloudRunUrl {
+    final stored = _prefs?.getString(_keyCloudRunUrl) ?? '';
+    if (stored.trim().isEmpty) return '';
+    return BackendUrlValidator.normalizeIfValid(stored) ?? '';
+  }
+
   set cloudRunUrl(String value) {
-    var url = value.trim();
-    while (url.endsWith('/')) {
-      url = url.substring(0, url.length - 1);
+    final trimmed = value.trim();
+    if (trimmed.isEmpty) {
+      _prefs?.setString(_keyCloudRunUrl, '');
+      cloudRunUrlNotifier.value = '';
+      return;
     }
-    _prefs?.setString(_keyCloudRunUrl, url);
-    cloudRunUrlNotifier.value = url;
+    final validation = BackendUrlValidator.validate(trimmed);
+    if (!validation.isValid || validation.normalizedUrl == null) {
+      debugPrint(
+        '[SettingsService] Rejected disallowed backend URL: ${validation.errorMessage}',
+      );
+      return;
+    }
+    final normalized = validation.normalizedUrl!;
+    _prefs?.setString(_keyCloudRunUrl, normalized);
+    cloudRunUrlNotifier.value = normalized;
   }
 
   bool get onboardingSkipped => _prefs?.getBool(_keyOnboardingSkipped) ?? false;

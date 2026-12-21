@@ -8,6 +8,7 @@ import '../models/segment.dart';
 import '../models/session.dart';
 import '../services/api_client.dart';
 import '../services/auth_service.dart';
+import '../services/backend_url_validator.dart';
 import '../services/diagnostic_log_service.dart';
 import '../services/recording_file_store.dart';
 import '../services/session_manager.dart';
@@ -28,12 +29,16 @@ class SessionDetailScreen extends StatefulWidget {
   @visibleForTesting
   final Future<String?> Function({bool forceRefresh})? tokenProvider;
 
+  @visibleForTesting
+  final String? baseUrlOverride;
+
   const SessionDetailScreen({
     super.key,
     required this.session,
     this.playerStateStreamForTesting,
     this.audioLoader,
     this.tokenProvider,
+    this.baseUrlOverride,
   });
 
   @override
@@ -180,8 +185,25 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
 
   Future<void> _initAudio({bool forceRefreshToken = false}) async {
     if (_audioLoading) return;
-    final baseUrl = SettingsService.instance.cloudRunUrl;
+    final baseUrl = widget.baseUrlOverride ?? SettingsService.instance.cloudRunUrl;
     if (baseUrl.isEmpty || (!_session.hasAudio && _session.audioUrl.isEmpty)) {
+      return;
+    }
+
+    final validation = BackendUrlValidator.validate(baseUrl);
+    if (!validation.isValid || validation.normalizedUrl == null) {
+      final errMsg = validation.errorMessage ?? 'Backend URL must use https://.';
+      DiagnosticLogService.instance.warn(
+        'SessionDetail',
+        'Blocked audio playback for disallowed backend URL: $errMsg',
+      );
+      if (mounted) {
+        setState(() {
+          _audioLoading = false;
+          _audioAvailable = false;
+          _audioError = errMsg;
+        });
+      }
       return;
     }
 
@@ -190,7 +212,10 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
       _audioError = null;
     });
 
-    final audioUrl = '$baseUrl/api/sessions/${_session.id}/audio';
+    final audioUrl = BackendUrlValidator.buildEndpointUri(
+      validation.normalizedUrl!,
+      '/api/sessions/${_session.id}/audio',
+    ).toString();
     try {
       final token = widget.tokenProvider != null
           ? await widget.tokenProvider!(forceRefresh: forceRefreshToken)

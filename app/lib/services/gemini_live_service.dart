@@ -6,6 +6,7 @@ import 'package:web_socket_channel/web_socket_channel.dart';
 
 import '../models/backend_access_status.dart';
 import 'auth_service.dart';
+import 'backend_url_validator.dart';
 import 'diagnostic_log_service.dart';
 
 /// Live transcription preview WebSocket lifecycle state (distinct from BLE audio capture health).
@@ -124,27 +125,17 @@ class GeminiLiveService {
   int get sentChunksCount => _sentChunksCount;
 
   /// Builds the Cloud Run Live WebSocket proxy URI without embedding auth tokens in the query string.
+  ///
+  /// Enforces `wss://` for all remote hosts and permits `ws://` only for loopback
+  /// hosts when [isDebugMode] is true. Throws a [FormatException] for disallowed URLs.
   @visibleForTesting
   static Uri buildLiveProxyUri(
     String cloudRunUrl, {
     String language = 'en',
     String mode = 'verbatim',
     String? sessionId,
+    @visibleForTesting bool isDebugMode = kDebugMode,
   }) {
-    var baseUrl = cloudRunUrl.trim();
-    while (baseUrl.endsWith('/')) {
-      baseUrl = baseUrl.substring(0, baseUrl.length - 1);
-    }
-
-    String wsBase;
-    if (baseUrl.startsWith('https://')) {
-      wsBase = 'wss://${baseUrl.substring(8)}/api/live';
-    } else if (baseUrl.startsWith('http://')) {
-      wsBase = 'ws://${baseUrl.substring(7)}/api/live';
-    } else {
-      wsBase = 'wss://$baseUrl/api/live';
-    }
-
     final queryParams = <String, String>{};
     if (language.isNotEmpty) {
       queryParams['lang'] = language;
@@ -156,8 +147,12 @@ class GeminiLiveService {
       queryParams['session'] = sessionId;
     }
 
-    final baseUri = Uri.parse(wsBase);
-    return queryParams.isEmpty ? baseUri : baseUri.replace(queryParameters: queryParams);
+    return BackendUrlValidator.buildWebSocketUri(
+      cloudRunUrl,
+      '/api/live',
+      queryParameters: queryParams.isEmpty ? null : queryParams,
+      isDebugMode: isDebugMode,
+    );
   }
 
   /// Inspects a WebSocket upgrade exception or close reason for HTTP 401 or 403.
@@ -213,8 +208,12 @@ class GeminiLiveService {
     String? sessionId,
     bool autoReconnect = true,
   }) async {
-    if (cloudRunUrl.trim().isEmpty) {
-      debugPrint('[GeminiLive] Missing Cloud Run URL for Live Proxy');
+    final validation = BackendUrlValidator.validate(cloudRunUrl);
+    if (!validation.isValid || validation.normalizedUrl == null) {
+      DiagnosticLogService.instance.warn(
+        'GeminiLive',
+        'Blocked Live Proxy connection due to invalid backend URL: ${validation.errorMessage}',
+      );
       _autoReconnectEnabled = false;
       _setAuthError(null);
       _setState(LiveTranscriptionState.disabled);
@@ -223,7 +222,7 @@ class GeminiLiveService {
 
     await disconnect(resetState: false);
 
-    _cloudRunUrl = cloudRunUrl;
+    _cloudRunUrl = validation.normalizedUrl!;
     _language = language;
     _mode = mode;
     _sessionId = sessionId;
