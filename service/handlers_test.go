@@ -1667,7 +1667,7 @@ func TestWebSPALiveRegionMarkup(t *testing.T) {
 		`function renderStatusBanner(`,
 		`function activateView(`,
 		`updateSessionCards({ announceSearch: false })`,
-		`loadAudioPlayer(sessionId, token, { silent })`,
+		`loadAudioPlayer(sessionId, token, { autoplay: true })`,
 	}
 	for _, marker := range requiredMarkers {
 		if !strings.Contains(body, marker) {
@@ -4535,6 +4535,77 @@ func TestLiveProxyGetSessionFailClosedAndErrorSanitization(t *testing.T) {
 	})
 }
 
+type spyDownloadAudioStore struct {
+	AudioStore
+	downloadCalls int
+}
+
+func (s *spyDownloadAudioStore) DownloadWAV(ctx context.Context, sessionID string) (io.ReadCloser, int64, error) {
+	s.downloadCalls++
+	return s.AudioStore.DownloadWAV(ctx, sessionID)
+}
+
+func TestHandleDownloadAudioSkipsStoreWhenHasAudioFalse(t *testing.T) {
+	ctx := t.Context()
+	store := NewMemoryStore()
+	backing := &NoopAudioStore{}
+	spy := &spyDownloadAudioStore{AudioStore: backing}
+	server := NewServer(store, spy, nil, nil, nil, nil, web.DefaultWebConfig)
+	handler := server.protectedRoutes()
+
+	// 1. Session without audio (AudioURL == "" -> HasAudio == false) must return 404 without calling DownloadWAV.
+	_ = store.SaveSession(ctx, &Session{
+		ID:         "sess_no_audio",
+		OwnerUID:   "uid-alice",
+		OwnerEmail: "alice@example.com",
+		Status:     StatusCompleted,
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/sessions/sess_no_audio/audio", nil)
+	req = req.WithContext(ContextWithCaller(req.Context(), "uid-alice", "alice@example.com", "member"))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("GET /audio (HasAudio=false) status = %d, want %d", rec.Code, http.StatusNotFound)
+	}
+	if strings.TrimSpace(rec.Body.String()) != "audio not found" {
+		t.Errorf("GET /audio (HasAudio=false) body = %q, want %q", strings.TrimSpace(rec.Body.String()), "audio not found")
+	}
+	if spy.downloadCalls != 0 {
+		t.Errorf("DownloadWAV calls = %d, want 0 when HasAudio is false", spy.downloadCalls)
+	}
+
+	// 2. Session with audio (AudioURL != "" -> HasAudio == true) calls DownloadWAV once and streams 200.
+	wav := buildPCM16WAV(make([]byte, 1600), 16000, 1)
+	wavURL, err := backing.UploadWAV(ctx, "sess_with_audio", wav)
+	if err != nil {
+		t.Fatalf("UploadWAV failed: %v", err)
+	}
+	_ = store.SaveSession(ctx, &Session{
+		ID:         "sess_with_audio",
+		OwnerUID:   "uid-alice",
+		OwnerEmail: "alice@example.com",
+		Status:     StatusCompleted,
+		AudioURL:   wavURL,
+	})
+
+	req = httptest.NewRequest(http.MethodGet, "/api/sessions/sess_with_audio/audio", nil)
+	req = req.WithContext(ContextWithCaller(req.Context(), "uid-alice", "alice@example.com", "member"))
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /audio (HasAudio=true) status = %d, want %d (body: %s)", rec.Code, http.StatusOK, rec.Body.String())
+	}
+	if spy.downloadCalls != 1 {
+		t.Errorf("DownloadWAV calls = %d, want 1 when HasAudio is true", spy.downloadCalls)
+	}
+	if rec.Body.Len() != len(wav) {
+		t.Errorf("GET /audio body length = %d, want %d", rec.Body.Len(), len(wav))
+	}
+}
+
 type reprocessSpyAudioStore struct {
 	payload       []byte
 	statSize      int64
@@ -4985,4 +5056,3 @@ func TestHandleReprocessSession_SkipsGCSDownload(t *testing.T) {
 		}
 	})
 }
-

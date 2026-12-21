@@ -656,6 +656,17 @@ function createDomSpaContext(options = {}) {
       textContent: "",
       value: attrsMap.get("value") || "",
       open: attrsMap.has("open"),
+      disabled: attrsMap.has("disabled"),
+      get hidden() {
+        return node.attributes.has("hidden");
+      },
+      set hidden(val) {
+        if (val) {
+          node.attributes.set("hidden", "");
+        } else {
+          node.attributes.delete("hidden");
+        }
+      },
       selectionStart: 0,
       selectionEnd: 0,
       innerHTMLWrites: 0,
@@ -697,8 +708,19 @@ function createDomSpaContext(options = {}) {
         node.attributes.set(k, String(v));
         if (k === "id") node.id = String(v);
       },
+      removeAttribute(k) {
+        node.attributes.delete(k);
+      },
       getAttribute(k) {
         return node.attributes.has(k) ? node.attributes.get(k) : null;
+      },
+      playCalls: 0,
+      paused: true,
+      currentTime: 0,
+      play() {
+        node.playCalls += 1;
+        node.paused = false;
+        return Promise.resolve();
       },
       querySelector(sel) {
         const all = node.querySelectorAll(sel);
@@ -761,15 +783,32 @@ function createDomSpaContext(options = {}) {
     return parent.children;
   }
 
+  const dupDialogNode = makeNode("dialog", new Map([["id", "dup-compare-dialog"]]));
+  const dupContentNode = makeNode("div", new Map([["id", "dup-dialog-content"]]), dupDialogNode);
+  dupDialogNode.children.push(dupContentNode);
+  dupDialogNode.showModal = function () {
+    this.open = true;
+  };
+  dupDialogNode.close = function () {
+    this.open = false;
+    if (typeof this.onclose === "function") this.onclose();
+  };
+
   const rootNodes = [
     makeNode("main", new Map([["id", "app-view"]])),
     makeNode("div", new Map([["id", "app-live-region"]])),
     makeNode("div", new Map([["id", "dup-live-region"]])),
-    makeNode("dialog", new Map([["id", "dup-compare-dialog"]])),
+    dupDialogNode,
     makeNode("div", new Map([["id", "header-actions"]])),
     makeNode("div", new Map([["id", "theme-switcher"]])),
     makeNode("button", new Map([["id", "brand-home-btn"]])),
   ];
+
+  let blobCounter = 0;
+  const createdBlobUrls = [];
+  const revokedBlobUrls = [];
+  let customFetch = null;
+  const windowListeners = new Map();
 
   const sandbox = {
     console,
@@ -785,9 +824,17 @@ function createDomSpaContext(options = {}) {
     Promise,
     Error,
     JSON,
+    AbortController,
     URL: {
-      createObjectURL: () => "blob:mock",
-      revokeObjectURL: () => {},
+      createObjectURL: () => {
+        blobCounter += 1;
+        const u = "blob:mock-" + blobCounter;
+        createdBlobUrls.push(u);
+        return u;
+      },
+      revokeObjectURL: (u) => {
+        revokedBlobUrls.push(u);
+      },
     },
     setTimeout: () => 1,
     clearTimeout: () => {},
@@ -801,7 +848,10 @@ function createDomSpaContext(options = {}) {
     readLustrousThemePreference: () => "system",
     setLustrousTheme: () => {},
     showSnack: () => {},
-    fetch: async (url) => {
+    fetch: async (url, options) => {
+      if (typeof customFetch === "function") {
+        return customFetch(url, options);
+      }
       if (fetchError) {
         return { ok: false, status: fetchError, json: async () => ({}) };
       }
@@ -831,7 +881,15 @@ function createDomSpaContext(options = {}) {
           sandbox.window.location.pathname = path;
         },
       },
-      addEventListener() {},
+      addEventListener(type, fn) {
+        if (!windowListeners.has(type)) windowListeners.set(type, []);
+        windowListeners.get(type).push(fn);
+      },
+      dispatchEvent(type, ev = {}) {
+        for (const fn of windowListeners.get(type) || []) {
+          fn(ev);
+        }
+      },
     },
     navigator: { clipboard: { writeText: async () => {} } },
   };
@@ -858,8 +916,8 @@ function createDomSpaContext(options = {}) {
     };
 
     globalThis.__spa = {
-      setAuth() {
-        currentUser = { email: "test@localhost", displayName: "Test User" };
+      setAuth(customUser) {
+        currentUser = customUser || { email: "test@localhost", displayName: "Test User" };
         currentIdToken = "test-token";
       },
       renderSessionList,
@@ -867,8 +925,18 @@ function createDomSpaContext(options = {}) {
       resolveDuplicatePair,
       reprocessSession,
       navigate,
+      routeView,
+      renderAuthGate,
+      renderAccessDenied,
+      signOut,
+      loadAudioPlayer,
+      seekAudio,
+      openDuplicateCompareModal,
+      renderDuplicateCompareContent,
       captureFocusDescriptor,
       restoreFocusDescriptor,
+      getActiveSessionAudio: () => activeSessionAudio,
+      getActiveDupBlobUrls: () => activeDupBlobUrls.slice(),
       getCounts: () => ({
         renderDuplicatesBanner: __renderDuplicatesBannerCalls,
         updateSessionCards: __updateSessionCardsCalls,
@@ -891,6 +959,9 @@ function createDomSpaContext(options = {}) {
     setApiSessions(next) { apiSessions = next; },
     setApiDetail(id, detail) { apiDetails[id] = detail; },
     setFetchError(status) { fetchError = status; },
+    setFetchImpl(fn) { customFetch = fn; },
+    getCreatedBlobUrls() { return createdBlobUrls.slice(); },
+    getRevokedBlobUrls() { return revokedBlobUrls.slice(); },
     setDeferredRaf(val) { deferredRaf = val; },
     flushRaf() {
       while (rafQueue.length > 0) {
@@ -1686,4 +1757,378 @@ func TestSaveSpeakerLabelFocusRestoration(t *testing.T) {
 `
 	runNodeScript(t, harness)
 }
+
+func TestSessionDetailLazyAudioAndBlobLifecycle(t *testing.T) {
+	inlineScript := extractInlineScript(t)
+	harness := buildDomHarnessPrefix(inlineScript) + `
+(async () => {
+  const flush = () => new Promise((r) => setImmediate(r));
+
+  const sessWithAudio = {
+    Session: {
+      id: "s-audio-1",
+      title: "Product Sync",
+      status: "processing",
+      has_audio: true,
+      audio_bytes: 2 * 1024 * 1024,
+      duration_seconds: 65,
+    },
+    segments: [
+      { speaker_id: 0, speaker: "Host", start: 12.5, end: 18.0, text: "Let us review metrics." },
+    ],
+  };
+  const sessWithoutAudio = {
+    Session: {
+      id: "s-no-audio",
+      title: "Transcript Only",
+      status: "completed",
+      has_audio: false,
+    },
+    segments: [
+      { speaker_id: 0, speaker: "Host", start: 0, end: 4.0, text: "Text only." },
+    ],
+  };
+  const sessSecondAudio = {
+    Session: {
+      id: "s-audio-2",
+      title: "Second Meeting",
+      status: "completed",
+      has_audio: true,
+      audio_bytes: 1024 * 1024,
+      duration_seconds: 32,
+    },
+    segments: [
+      { speaker_id: 0, speaker: "Host", start: 4.2, end: 9.0, text: "Second session turn." },
+    ],
+  };
+
+  const ctx = createDomSpaContext({
+    sessions: [],
+    details: {
+      "s-audio-1": sessWithAudio,
+      "s-no-audio": sessWithoutAudio,
+      "s-audio-2": sessSecondAudio,
+    },
+  });
+
+  const audioRequests = [];
+  let tokenRefreshCount = 0;
+  let force401Once = true;
+  let pendingAudioResolve = null;
+  let pendingAudioSignal = null;
+
+  ctx.spa.setAuth({
+    email: "test@localhost",
+    displayName: "Test User",
+    async getIdToken(forceRefresh) {
+      if (forceRefresh) {
+        tokenRefreshCount += 1;
+        return "refreshed-token-" + tokenRefreshCount;
+      }
+      return "test-token";
+    },
+  });
+
+  ctx.setFetchImpl(async (url, options = {}) => {
+    if (url.endsWith("/audio")) {
+      audioRequests.push({ url, auth: options.headers && options.headers.Authorization, signal: options.signal });
+      if (force401Once) {
+        force401Once = false;
+        return { ok: false, status: 401 };
+      }
+      if (pendingAudioResolve === "DEFER") {
+        pendingAudioSignal = options.signal || null;
+        return await new Promise((resolve, reject) => {
+          if (options.signal) {
+            options.signal.addEventListener("abort", () => {
+              const err = new Error("Aborted");
+              err.name = "AbortError";
+              reject(err);
+            });
+          }
+          pendingAudioResolve = resolve;
+        });
+      }
+      return {
+        ok: true,
+        status: 200,
+        blob: async () => ({ size: 2 * 1024 * 1024 }),
+      };
+    }
+    if (url.startsWith("/api/sessions/")) {
+      const id = url.slice("/api/sessions/".length);
+      const map = {
+        "s-audio-1": sessWithAudio,
+        "s-no-audio": sessWithoutAudio,
+        "s-audio-2": sessSecondAudio,
+      };
+      return { ok: true, status: 200, json: async () => map[id] };
+    }
+    return { ok: true, status: 200, json: async () => [] };
+  });
+
+  // 1. Opening session with has_audio: false omits #audio-player-container and makes 0 audio fetches.
+  await ctx.spa.renderSessionDetail("s-no-audio", false);
+  assert.equal(ctx.document.getElementById("audio-player-container"), null, "has_audio:false must omit #audio-player-container");
+  assert.equal(audioRequests.length, 0, "has_audio:false must make zero /audio fetches");
+
+  // 2. Opening session with has_audio: true renders #load-audio-btn and makes 0 audio fetches on open.
+  await ctx.spa.renderSessionDetail("s-audio-1", false);
+  assert.ok(ctx.document.getElementById("audio-player-container"), "has_audio:true must render #audio-player-container");
+  const loadBtn = ctx.document.getElementById("load-audio-btn");
+  assert.ok(loadBtn, "expected compact #load-audio-btn");
+  assert.equal(audioRequests.length, 0, "opening session detail must make zero /audio fetches");
+
+  // 3. Clicking #load-audio-btn routes through apiRequest (refreshes token on 401), hydrates player, moves focus, and plays.
+  assert.equal(ctx.document.getElementById("session-audio-player").hidden, true, "unloaded player must use hidden attribute");
+  assert.equal(ctx.document.getElementById("session-audio-load-row").hidden, false);
+  loadBtn.focus();
+  loadBtn.dispatchEvent("click", {});
+  await flush();
+  await flush();
+
+  assert.equal(tokenRefreshCount, 1, "401 on audio fetch must trigger Firebase token refresh via apiRequest");
+  assert.equal(audioRequests.length, 2, "expected initial 401 + 1 retried audio fetch");
+  assert.equal(audioRequests[0].auth, "Bearer test-token");
+  assert.equal(audioRequests[1].auth, "Bearer refreshed-token-1");
+  assert.equal(ctx.getCreatedBlobUrls().length, 1);
+  const firstBlobUrl = ctx.getCreatedBlobUrls()[0];
+  const player1 = ctx.document.getElementById("session-audio-player");
+  assert.equal(player1.src, firstBlobUrl);
+  assert.equal(player1.hidden, false, "hydrated player must clear hidden attribute");
+  assert.equal(player1.playCalls, 1, "clicking Load audio must start playback");
+  assert.equal(ctx.document.getElementById("session-audio-load-row").hidden, true, "load row must be hidden via hidden attribute");
+  assert.equal(ctx.document.activeElement, player1, "hiding focused #load-audio-btn must move focus to revealed <audio>");
+
+  // 4. Silent poll re-render of same session reuses existing Blob URL with 0 new audio fetches and 0 revocations.
+  player1.currentTime = 9.5;
+  sessWithAudio.segments = [
+    ...sessWithAudio.segments,
+    { speaker_id: 1, speaker: "Guest", start: 20.0, end: 24.0, text: "New segment from poll." },
+  ];
+  await ctx.spa.renderSessionDetail("s-audio-1", true);
+  assert.equal(audioRequests.length, 2, "silent poll re-render must not trigger a new audio fetch");
+  assert.equal(ctx.getRevokedBlobUrls().length, 0, "silent poll re-render must not revoke active session Blob URL");
+  const playerAfterPoll = ctx.document.getElementById("session-audio-player");
+  assert.equal(playerAfterPoll.src, firstBlobUrl, "silent poll must reattach existing Blob URL");
+  assert.equal(playerAfterPoll.currentTime, 9.5, "silent poll must preserve playback position");
+
+  // 5. Navigating to another session revokes the prior session Blob URL.
+  ctx.spa.navigate("/sessions/s-audio-2");
+  await flush();
+  await flush();
+  assert.deepEqual(ctx.getRevokedBlobUrls(), [firstBlobUrl], "navigate must revoke prior session Blob URL");
+  assert.equal(audioRequests.length, 2, "navigating to second session must not eagerly fetch audio");
+
+  // 6. Clicking a .turn-card fetches audio on demand, seeks to data-start, and starts playback.
+  const turnCard = ctx.document.getElementById("app-view").querySelector(".turn-card");
+  assert.ok(turnCard, "expected .turn-card in second session");
+  turnCard.dispatchEvent("click", {});
+  await flush();
+  await flush();
+
+  assert.equal(audioRequests.length, 3, "clicking .turn-card must fetch audio once on demand");
+  assert.equal(ctx.getCreatedBlobUrls().length, 2);
+  const secondBlobUrl = ctx.getCreatedBlobUrls()[1];
+  const player2 = ctx.document.getElementById("session-audio-player");
+  assert.equal(player2.src, secondBlobUrl);
+  assert.equal(player2.currentTime, 4.2, "seekAudio must seek to turn start time after lazy load");
+  assert.equal(player2.playCalls, 1, "seekAudio must start playback");
+
+  // 7. pagehide revokes active Blob URL.
+  ctx.window.dispatchEvent("pagehide", {});
+  assert.deepEqual(ctx.getRevokedBlobUrls(), [firstBlobUrl, secondBlobUrl], "pagehide must revoke active session Blob URL");
+
+  // 8. In-flight session audio fetch is aborted on navigate / renderAuthGate / renderAccessDenied / signOut.
+  for (const trigger of ["navigate", "renderAuthGate", "renderAccessDenied", "signOut"]) {
+    await ctx.spa.renderSessionDetail("s-audio-2", false);
+    pendingAudioResolve = "DEFER";
+    pendingAudioSignal = null;
+    const btn = ctx.document.getElementById("load-audio-btn");
+    btn.dispatchEvent("click", {});
+    await flush();
+    assert.ok(pendingAudioSignal, trigger + ": expected AbortSignal passed to audio fetch");
+    assert.equal(pendingAudioSignal.aborted, false);
+
+    if (trigger === "navigate") ctx.spa.navigate("/");
+    if (trigger === "renderAuthGate") ctx.spa.renderAuthGate();
+    if (trigger === "renderAccessDenied") ctx.spa.renderAccessDenied();
+    if (trigger === "signOut") await ctx.spa.signOut();
+
+    await flush();
+    assert.equal(pendingAudioSignal.aborted, true, trigger + " must abort in-flight session audio fetch");
+    pendingAudioResolve = null;
+  }
+
+  // 9. Non-silent same-session re-render (e.g. reprocessSession) while WAV fetch is in flight
+  //    aborts the stale fetch and leaves the re-rendered #load-audio-btn enabled and clickable.
+  await ctx.spa.renderSessionDetail("s-audio-2", false);
+  pendingAudioResolve = "DEFER";
+  pendingAudioSignal = null;
+  ctx.document.getElementById("load-audio-btn").dispatchEvent("click", {});
+  await flush();
+  assert.ok(pendingAudioSignal, "expected in-flight AbortSignal before reprocessSession");
+  assert.equal(pendingAudioSignal.aborted, false);
+  const staleSignal = pendingAudioSignal;
+
+  // Trigger non-silent re-render for the same sessionId (as reprocessSession does)
+  pendingAudioResolve = null;
+  await ctx.spa.reprocessSession("s-audio-2");
+  await flush();
+  assert.equal(staleSignal.aborted, true, "non-silent same-session re-render must abort stale in-flight audio fetch");
+  const reRenderedBtn = ctx.document.getElementById("load-audio-btn");
+  assert.ok(reRenderedBtn, "expected re-rendered #load-audio-btn");
+  assert.equal(reRenderedBtn.disabled, false, "re-rendered #load-audio-btn must not be stuck disabled");
+  assert.equal(reRenderedBtn.getAttribute("disabled"), null, "re-rendered #load-audio-btn must not have disabled attribute");
+
+  // Clicking the re-rendered #load-audio-btn must succeed normally.
+  const audioCountBeforeRetry = audioRequests.length;
+  reRenderedBtn.dispatchEvent("click", {});
+  await flush();
+  await flush();
+  assert.equal(audioRequests.length, audioCountBeforeRetry + 1, "clicking re-rendered #load-audio-btn must issue a fresh audio fetch");
+  assert.equal(ctx.document.getElementById("session-audio-player").hidden, false);
+  assert.equal(ctx.document.getElementById("session-audio-load-row").hidden, true);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+	runNodeScript(t, harness)
+}
+
+func TestDuplicateCompareModalLazySharedAudioAndAbortCleanup(t *testing.T) {
+	inlineScript := extractInlineScript(t)
+	harness := buildDomHarnessPrefix(inlineScript) + `
+(async () => {
+  const flush = () => new Promise((r) => setImmediate(r));
+
+  const dupA = {
+    id: "dup-a",
+    title: "Take A",
+    status: "completed",
+    duration_seconds: 60,
+    audio_bytes: 1920044,
+    audio_sha256: "same-sha-256",
+    has_audio: true,
+    segments: [{ speaker: "Speaker 1", text: "Hello" }],
+  };
+  const dupB = {
+    id: "dup-b",
+    title: "Take B",
+    status: "completed",
+    duration_seconds: 60,
+    audio_bytes: 1920044,
+    audio_sha256: "same-sha-256",
+    has_audio: true,
+    segments: [{ speaker: "Speaker 1", text: "Hello" }],
+  };
+  const diffB = {
+    ...dupB,
+    id: "diff-b",
+    audio_sha256: "different-sha-256",
+  };
+
+  const ctx = createDomSpaContext({ sessions: [], details: {} });
+  const audioFetches = [];
+  let deferAudio = false;
+  let capturedSignals = [];
+
+  ctx.setFetchImpl(async (url, options = {}) => {
+    if (url === "/api/sessions/dup-a") return { ok: true, status: 200, json: async () => dupA };
+    if (url === "/api/sessions/dup-b") return { ok: true, status: 200, json: async () => dupB };
+    if (url === "/api/sessions/diff-b") return { ok: true, status: 200, json: async () => diffB };
+    if (url.endsWith("/audio")) {
+      audioFetches.push({ url, signal: options.signal });
+      if (deferAudio) {
+        capturedSignals.push(options.signal);
+        return await new Promise((_resolve, reject) => {
+          if (options.signal) {
+            options.signal.addEventListener("abort", () => {
+              const err = new Error("Aborted");
+              err.name = "AbortError";
+              reject(err);
+            });
+          }
+        });
+      }
+      return { ok: true, status: 200, blob: async () => ({ size: 1920044 }) };
+    }
+    return { ok: true, status: 200, json: async () => [] };
+  });
+
+  // 1. Opening duplicate compare modal makes 0 audio fetches on open.
+  await ctx.spa.openDuplicateCompareModal("dup-a", "dup-b", "Exact duplicate audio");
+  assert.equal(audioFetches.length, 0, "opening duplicate compare modal must make zero audio fetches");
+
+  const loadBtnA = ctx.document.getElementById("dup-load-audio-a");
+  const loadBtnB = ctx.document.getElementById("dup-load-audio-b");
+  assert.ok(loadBtnA && loadBtnB, "expected per-column Load audio buttons");
+
+  // 2. Clicking Load audio on a sameHash pair issues 1 fetch, hydrates both players, uses hidden attribute, and moves focus.
+  assert.equal(ctx.document.getElementById("dup-audio-a").hidden, true);
+  assert.equal(ctx.document.getElementById("dup-audio-b").hidden, true);
+  loadBtnA.focus();
+  loadBtnA.dispatchEvent("click", {});
+  await flush();
+  await flush();
+
+  assert.equal(audioFetches.length, 1, "sameHash pair must issue exactly 1 audio fetch");
+  assert.equal(ctx.getCreatedBlobUrls().length, 1, "sameHash pair must create exactly 1 Blob URL");
+  const sharedUrl = ctx.getCreatedBlobUrls()[0];
+  const playerA = ctx.document.getElementById("dup-audio-a");
+  const playerB = ctx.document.getElementById("dup-audio-b");
+  assert.equal(playerA.src, sharedUrl, "#dup-audio-a must receive shared Blob URL");
+  assert.equal(playerB.src, sharedUrl, "#dup-audio-b must receive the exact same shared Blob URL");
+  assert.equal(playerA.hidden, false);
+  assert.equal(playerB.hidden, false);
+  assert.equal(loadBtnA.hidden, true);
+  assert.equal(loadBtnB.hidden, true);
+  assert.equal(ctx.document.activeElement, playerA, "hiding focused #dup-load-audio-a must move focus to #dup-audio-a");
+
+  // 3. Closing modal revokes activeDupBlobUrls.
+  const dialog = ctx.document.getElementById("dup-compare-dialog");
+  dialog.close();
+  assert.deepEqual(ctx.getRevokedBlobUrls(), [sharedUrl], "closing modal must revoke all activeDupBlobUrls");
+  assert.equal(ctx.spa.getActiveDupBlobUrls().length, 0);
+
+  // 4. Closing modal while fetches are in-flight aborts all in-flight modal audio fetches.
+  deferAudio = true;
+  capturedSignals = [];
+  await ctx.spa.openDuplicateCompareModal("dup-a", "diff-b", "Overlapping recording window");
+  assert.equal(audioFetches.length, 1, "opening non-sameHash modal must still make zero audio fetches");
+
+  ctx.document.getElementById("dup-load-audio-a").dispatchEvent("click", {});
+  ctx.document.getElementById("dup-load-audio-b").dispatchEvent("click", {});
+  await flush();
+  assert.equal(capturedSignals.length, 2, "expected 2 independent in-flight modal fetches for non-sameHash pair");
+  assert.equal(capturedSignals[0].aborted, false);
+  assert.equal(capturedSignals[1].aborted, false);
+
+  dialog.close();
+  await flush();
+  assert.equal(capturedSignals[0].aborted, true, "closing modal must abort in-flight Recording A fetch");
+  assert.equal(capturedSignals[1].aborted, true, "closing modal must abort in-flight Recording B fetch");
+
+  // 5. Browser popstate (routeView) cleans up activeDupBlobUrls and aborts in-flight modal fetches.
+  deferAudio = false;
+  await ctx.spa.openDuplicateCompareModal("dup-a", "dup-b", "Exact duplicate audio");
+  ctx.document.getElementById("dup-load-audio-a").dispatchEvent("click", {});
+  await flush();
+  await flush();
+  assert.equal(ctx.spa.getActiveDupBlobUrls().length, 1);
+  const popstateUrl = ctx.spa.getActiveDupBlobUrls()[0];
+
+  ctx.window.dispatchEvent("popstate", {});
+  await flush();
+  assert.equal(ctx.spa.getActiveDupBlobUrls().length, 0, "popstate routeView must clear activeDupBlobUrls");
+  assert.ok(ctx.getRevokedBlobUrls().includes(popstateUrl), "popstate routeView must revoke modal Blob URL");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+	runNodeScript(t, harness)
+}
+
 
