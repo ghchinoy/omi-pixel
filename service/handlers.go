@@ -364,6 +364,10 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if s.liveProxy != nil {
+		s.liveProxy.CancelPendingOrphanRecovery(id)
+	}
+
 	if s.audioStore != nil {
 		if err := s.audioStore.DeleteWAV(ctx, id); err != nil {
 			log.Printf("[handleDeleteSession] Warning: failed deleting WAV for session %s: %v", id, err)
@@ -547,6 +551,9 @@ func (s *Server) handleUploadAudio(w http.ResponseWriter, r *http.Request) {
 
 	if err := s.store.SaveSession(ctx, session); err != nil {
 		log.Printf("[handleUploadAudio] Failed to persist processing session %s: %v", id, err)
+	}
+	if s.liveProxy != nil {
+		s.liveProxy.CancelPendingOrphanRecovery(id)
 	}
 
 	asyncMode := r.URL.Query().Get("async") == "true" || r.URL.Query().Get("async") == "1"
