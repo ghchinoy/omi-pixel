@@ -8,6 +8,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.5] - 2026-12-21
+
+### Performance
+- **HTTP `Range` Seeking & `ETag` Caching for Audio (`service/`)**: Added `AudioStore.DownloadWAVRange` (`GCSStore` via `NewRangeReader` and `NoopAudioStore`), RFC 9110 single byte-range parsing (`206 Partial Content`, `416 Range Not Satisfiable`), strong `ETag` (`AudioSHA256`) + `If-None-Match` (`304 Not Modified`), `Cache-Control: private, max-age=3600, must-revalidate`, `Vary: Authorization`, and CORS `Range`/`If-None-Match`/`Accept-Ranges`/`Content-Range`/`ETag` headers (#45).
+- **Deferred Web WAV Loading & Blob URL Lifecycle (`service/web/`, `service/`)**: Added an early `!session.HasAudio` 404 guard in `handleDownloadAudio`, switched the Web Review SPA and Duplicate Compare modal to lazy-load WAV audio on user click/seek, deduplicated identical-hash (`sameHash`) compare pairs into a single fetch, revoked Blob URLs and aborted in-flight fetches across navigation/`popstate`/`pagehide`/reprocess/modal close, and replaced inline `style="display:none;"` attributes with the HTML `hidden` attribute (#44).
+- **Metadata-Only GCS Reprocess Check (`service/`)**: Added `AudioStore.StatWAV` (`GCSStore.Attrs` / `NoopAudioStore`) so `POST /api/sessions/{id}/reprocess` validates `gs://` audio without downloading up to 50 MB into Cloud Run memory (#42).
+
+### Security
+- **Configurable HTTP & WebSocket Origin Allowlist (`service/`, `infra/`)**: Replaced wildcard CORS (`*`) and `InsecureSkipVerify: true` WebSocket upgrades with strict same-origin matching (scheme-aware behind Cloud Run `X-Forwarded-Proto: https`) plus optional `ALLOWED_ORIGINS` allowlist while keeping native `Origin`-less Android Pixel WebSocket clients working; preserved multi-value `Vary: Origin` + `Vary: Authorization` headers and updated `infra/deploy.sh` to forward `ALLOWED_ORIGINS` via a `^@^` delimiter (#46).
+- **In-Process Concurrency Semaphores & Duplicate Resolution Caps (`service/`, `infra/`)**: Added non-blocking semaphores for async diarization (`MAX_ASYNC_JOBS=4`, returning `429` + `Retry-After: 5` before reading audio) and live WebSockets (`MAX_LIVE_SESSIONS=6`, with same-session reconnect/rotation orphan-wait cancellation to avoid self-lockout), plus `MAX_RESOLVE_DUPLICATE_IDS=50` array caps and O(N) dismissed-ID deduplication (#47).
+- **Bucket-Scoped Cloud Storage IAM & Non-Root Container (`infra/`, `service/`)**: Narrowed `sa-omi-pixel` from project-wide `roles/storage.objectAdmin` to bucket-level `roles/storage.objectUser` on `gs://${GCS_BUCKET}` (with automatic revocation of the legacy project binding in `infra/setup.sh`) and switched `service/Dockerfile` to run as non-root `USER app` on Alpine 3.24 (#41).
+- **Disabled Android Auto Backup & Device Transfer (`app/`)**: Set `android:allowBackup="false"`, `tools:replace="android:allowBackup"`, `backup_rules.xml`, and API 31+ `data_extraction_rules.xml` excluding all domains from cloud backups and device-to-device transfers (#43).
+
+### Documentation
+- **v0.5.4/v0.5.5 Documentation Alignment**: Updated `README.md`, `app/README.md`, `docs/user-guide.md`, and `docs/developer-guide.md` for all 23 `Makefile` targets, direct pre-built APK links, Setup Wizard URL-first onboarding, HTTPS/WSS debug-only loopback rules, and new REST API contracts `[omi-pixel-0z6]`.
+
 ## [0.5.4] - 2026-12-21
 
 ### Security
@@ -207,7 +223,8 @@ _Initial release._
 - Audio playback cards with turn tap-to-seek synchronization on both mobile and web clients.
 - Infrastructure automation scripts (`infra/`) and top-level `Makefile`.
 
-[Unreleased]: https://github.com/ghchinoy/omi-pixel/compare/v0.5.4...HEAD
+[Unreleased]: https://github.com/ghchinoy/omi-pixel/compare/v0.5.5...HEAD
+[0.5.5]: https://github.com/ghchinoy/omi-pixel/compare/v0.5.4...v0.5.5
 [0.5.4]: https://github.com/ghchinoy/omi-pixel/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/ghchinoy/omi-pixel/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/ghchinoy/omi-pixel/compare/v0.5.1...v0.5.2
