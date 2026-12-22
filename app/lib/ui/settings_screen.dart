@@ -17,6 +17,7 @@ import '../services/session_manager.dart';
 import '../services/settings_service.dart';
 import '../theme/lustrous_theme.dart';
 import 'login_screen.dart';
+import 'widgets/accessible_status_banner.dart';
 import 'widgets/semantic_section_heading.dart';
 
 class SettingsScreen extends StatefulWidget {
@@ -47,6 +48,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _hardwareButtonEnabled = true;
   bool _testingConnection = false;
   bool _savingSettings = false;
+  String? _urlValidationError;
   String? _connectionStatusMessage;
   bool _connectionSuccess = false;
   String? _backendVersion;
@@ -74,7 +76,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     if (s.cloudRunUrl.isNotEmpty) {
       _fetchBackendVersion(s.cloudRunUrl);
     } else if (s.hasInvalidStoredCloudRunUrl) {
-      _connectionStatusMessage =
+      _urlValidationError =
           'Your saved backend URL used insecure http:// and was disabled. Enter an https:// URL to reconnect.';
       _connectionSuccess = false;
     }
@@ -226,7 +228,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
       if (!validation.isValid || validation.normalizedUrl == null) {
         final errMsg = validation.errorMessage ?? 'Enter a valid https:// backend URL.';
         setState(() {
-          _connectionStatusMessage = errMsg;
+          _urlValidationError = errMsg;
+          _connectionStatusMessage = null;
           _connectionSuccess = false;
         });
         final theme = Theme.of(context);
@@ -245,7 +248,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
       urlStr = validation.normalizedUrl!;
     }
 
-    setState(() => _savingSettings = true);
+    setState(() {
+      _savingSettings = true;
+      _urlValidationError = null;
+    });
 
     final s = SettingsService.instance;
     s.cloudRunUrl = urlStr;
@@ -313,7 +319,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final urlStr = _cloudRunUrlController.text.trim();
     if (urlStr.isEmpty) {
       setState(() {
-        _connectionStatusMessage = 'Please enter a Cloud Run URL';
+        _urlValidationError = 'Please enter a Cloud Run URL';
+        _connectionStatusMessage = null;
         _connectionSuccess = false;
       });
       return;
@@ -322,8 +329,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final validation = BackendUrlValidator.validate(urlStr);
     if (!validation.isValid || validation.normalizedUrl == null) {
       setState(() {
-        _connectionStatusMessage =
+        _urlValidationError =
             validation.errorMessage ?? 'Enter a valid https:// backend URL.';
+        _connectionStatusMessage = null;
         _connectionSuccess = false;
       });
       return;
@@ -332,6 +340,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
     setState(() {
       _testingConnection = true;
+      _urlValidationError = null;
       _connectionStatusMessage = null;
     });
 
@@ -500,13 +509,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
             controller: _cloudRunUrlController,
             keyboardType: TextInputType.url,
             autocorrect: false,
-            decoration: const InputDecoration(
+            onChanged: (_) {
+              if (_urlValidationError != null) {
+                setState(() => _urlValidationError = null);
+              }
+            },
+            decoration: InputDecoration(
               labelText: 'Cloud Run Service URL',
               hintText: 'https://omi-pixel-service-xyz.a.run.app',
-              border: OutlineInputBorder(),
-              prefixIcon: Icon(Icons.cloud),
+              border: const OutlineInputBorder(),
+              prefixIcon: const Icon(Icons.cloud),
               helperText: 'Provides Gemini Live streaming, batch diarization & auth config',
               helperMaxLines: 2,
+              errorText: _urlValidationError,
+              errorMaxLines: 3,
             ),
           ),
           const SizedBox(height: 12),
@@ -523,12 +539,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
           if (_connectionStatusMessage != null) ...[
             const SizedBox(height: 8),
-            Text(
-              _connectionStatusMessage!,
-              style: TextStyle(
-                color: _connectionSuccess ? lustrous.positive : lustrous.danger,
-                fontWeight: FontWeight.w500,
-              ),
+            AccessibleStatusBanner(
+              tone: _connectionSuccess
+                  ? AccessibleStatusTone.positive
+                  : AccessibleStatusTone.danger,
+              message: _connectionStatusMessage!,
             ),
           ],
           const SizedBox(height: 24),

@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 import '../services/auth_service.dart';
 import '../theme/lustrous_theme.dart';
+import 'widgets/accessible_status_banner.dart';
 import 'widgets/semantic_section_heading.dart';
 
 class LoginScreen extends StatefulWidget {
@@ -97,10 +98,9 @@ class _LoginScreenState extends State<LoginScreen> {
                             ),
                             const SizedBox(height: 32),
                             if (_errorMessage != null) ...[
-                              Text(
-                                _errorMessage!,
-                                style: TextStyle(color: theme.colorScheme.error),
-                                textAlign: TextAlign.center,
+                              AccessibleStatusBanner(
+                                tone: AccessibleStatusTone.danger,
+                                message: _errorMessage!,
                               ),
                               const SizedBox(height: 16),
                             ],

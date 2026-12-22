@@ -499,4 +499,72 @@ void main() {
       expect(violations, hasLength(1));
     });
   });
+
+  group('AccessibleStatusBanner & input errorText regression guards', () {
+    test('AccessibleStatusBanner declares Semantics(liveRegion: true)', () {
+      final bannerFile = File('lib/ui/widgets/accessible_status_banner.dart');
+      expect(
+        bannerFile.existsSync(),
+        isTrue,
+        reason: 'Expected lib/ui/widgets/accessible_status_banner.dart to exist',
+      );
+      final code = _stripCommentsPreservingStrings(bannerFile.readAsStringSync());
+      expect(
+        RegExp(r'\bliveRegion\s*:\s*true\b').hasMatch(code),
+        isTrue,
+        reason: 'AccessibleStatusBanner must set Semantics(liveRegion: true)',
+      );
+    });
+
+    test('all six Android screens use AccessibleStatusBanner for dynamic status banners', () {
+      const screens = [
+        'lib/ui/setup_wizard_screen.dart',
+        'lib/ui/settings_screen.dart',
+        'lib/ui/login_screen.dart',
+        'lib/ui/live_screen.dart',
+        'lib/ui/session_detail_screen.dart',
+        'lib/ui/home_screen.dart',
+      ];
+
+      final missing = <String>[];
+      for (final path in screens) {
+        final file = File(path);
+        expect(file.existsSync(), isTrue, reason: 'Expected $path to exist');
+        final code = _stripCommentsPreservingStrings(file.readAsStringSync());
+        if (!RegExp(r'\bAccessibleStatusBanner\s*\(').hasMatch(code)) {
+          missing.add(path);
+        }
+      }
+
+      expect(
+        missing,
+        isEmpty,
+        reason: 'Expected all dynamic status screens to use AccessibleStatusBanner:\n'
+            '${missing.join('\n')}',
+      );
+    });
+
+    test('SetupWizardScreen and SettingsScreen wire InputDecoration.errorText for URL validation', () {
+      const urlScreens = [
+        'lib/ui/setup_wizard_screen.dart',
+        'lib/ui/settings_screen.dart',
+      ];
+
+      for (final path in urlScreens) {
+        final file = File(path);
+        expect(file.existsSync(), isTrue, reason: 'Expected $path to exist');
+        final code = _stripCommentsPreservingStrings(file.readAsStringSync());
+        expect(
+          RegExp(r'\berrorText\s*:').hasMatch(code),
+          isTrue,
+          reason: '$path must bind validation errors via InputDecoration.errorText',
+        );
+        expect(
+          RegExp(r'\berrorMaxLines\s*:').hasMatch(code),
+          isTrue,
+          reason: '$path should set InputDecoration.errorMaxLines so multi-line errors are not truncated',
+        );
+      }
+    });
+  });
 }
