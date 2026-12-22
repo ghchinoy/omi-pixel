@@ -456,15 +456,24 @@ class _LiveScreenState extends State<LiveScreen> {
                         final isStalled = health.stalled;
                         final isQuiet = health.quiet && !isDisconnected && !isStalled;
 
-                        final Color pillColor = isDisconnected
-                            ? lustrous.danger
-                            : (isStalled
-                                ? lustrous.warning
-                                : (isQuiet
-                                    ? theme.colorScheme.onSurfaceVariant
-                                    : (health.bytesReceived > 0
-                                        ? lustrous.positive
-                                        : theme.colorScheme.primary)));
+                        final Color pillBg;
+                        final Color pillFg;
+                        if (isDisconnected) {
+                          pillBg = lustrous.dangerContainer;
+                          pillFg = lustrous.onDangerContainer;
+                        } else if (isStalled) {
+                          pillBg = lustrous.warningContainer;
+                          pillFg = lustrous.onWarningContainer;
+                        } else if (isQuiet) {
+                          pillBg = theme.colorScheme.surfaceContainerHigh;
+                          pillFg = theme.colorScheme.onSurfaceVariant;
+                        } else if (health.bytesReceived > 0) {
+                          pillBg = lustrous.positiveContainer;
+                          pillFg = lustrous.onPositiveContainer;
+                        } else {
+                          pillBg = theme.colorScheme.primaryContainer;
+                          pillFg = theme.colorScheme.onPrimaryContainer;
+                        }
                         final IconData pillIcon = isDisconnected
                             ? Icons.bluetooth_disabled
                             : (isStalled
@@ -535,14 +544,14 @@ class _LiveScreenState extends State<LiveScreen> {
                             Container(
                               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
                               decoration: BoxDecoration(
-                                color: pillColor.withValues(alpha: 0.14),
+                                color: pillBg,
                                 borderRadius: BorderRadius.circular(999),
-                                border: Border.all(color: pillColor.withValues(alpha: 0.45)),
+                                border: Border.all(color: pillFg.withValues(alpha: 0.25)),
                               ),
                               child: Row(
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
-                                  Icon(pillIcon, size: 14, color: pillColor),
+                                  Icon(pillIcon, size: 14, color: pillFg),
                                   const SizedBox(width: 6),
                                   Flexible(
                                     child: Text(
@@ -550,7 +559,7 @@ class _LiveScreenState extends State<LiveScreen> {
                                       textAlign: TextAlign.center,
                                       softWrap: true,
                                       style: theme.textTheme.labelSmall?.copyWith(
-                                        color: pillColor,
+                                        color: pillFg,
                                         fontWeight: FontWeight.w600,
                                       ),
                                     ),

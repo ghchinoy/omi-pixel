@@ -13,6 +13,7 @@ import '../services/settings_service.dart';
 import '../theme/lustrous_theme.dart';
 import 'home_screen.dart';
 import 'widgets/lustrous_action_button.dart';
+import 'widgets/semantic_section_heading.dart';
 import 'widgets/step_progress_pill.dart';
 
 /// Guided two-step first-launch setup wizard.
@@ -393,9 +394,8 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
           color: theme.colorScheme.primary,
         ),
         const SizedBox(height: 16),
-        Text(
+        const SemanticSectionHeading.headlineSmall(
           'Connect Your Backend',
-          style: theme.textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.bold),
           textAlign: TextAlign.center,
         ),
         const SizedBox(height: 8),
@@ -489,9 +489,8 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
           color: lustrous.positive,
         ),
         const SizedBox(height: 16),
-        Text(
+        const SemanticSectionHeading.headlineSmall(
           'Sign In with Google',
-          style: theme.textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.bold),
           textAlign: TextAlign.center,
         ),
         const SizedBox(height: 8),
@@ -607,12 +606,9 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
                   color: lustrous.danger,
                 ),
                 const SizedBox(height: 12),
-                Text(
+                SemanticSectionHeading.headlineSmall(
                   isForbidden ? 'Access Denied' : 'Authentication Required',
-                  style: theme.textTheme.headlineSmall?.copyWith(
-                    fontWeight: FontWeight.bold,
-                    color: lustrous.onDangerContainer,
-                  ),
+                  color: lustrous.onDangerContainer,
                   textAlign: TextAlign.center,
                 ),
                 const SizedBox(height: 8),
