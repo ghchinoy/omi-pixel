@@ -14,6 +14,8 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -147,7 +149,8 @@ func TestServerHealthAndSessions(t *testing.T) {
 		`data-theme="system"`,
 		`https://cdn.jsdelivr.net/npm/@ghchinoy/lustrous-lit@0.3.1/fonts/lustrous-fonts.css`,
 		`https://cdn.jsdelivr.net/npm/@ghchinoy/lustrous-lit@0.3.1/dist/lustrous-theme.css`,
-		`from "/static/lustrous-lit-0.3.1.bundle.js"`,
+		`href="/static/app.css"`,
+		`src="/static/app.js"`,
 		`<lustrous-segmented-control`,
 		`<lustrous-live-region`,
 	} {
@@ -157,6 +160,16 @@ func TestServerHealthAndSessions(t *testing.T) {
 	}
 	if bytes.Contains([]byte(webBody), []byte(`esm.sh/@ghchinoy/lustrous-lit@0.3.1/components/`)) {
 		t.Errorf("GET / body contains multiple esm.sh subpath component imports that cause duplicate customElements.define")
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/static/app.js", nil)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("GET /static/app.js status = %d, want %d", rec.Code, http.StatusOK)
+	}
+	if !bytes.Contains(rec.Body.Bytes(), []byte(`"/static/lustrous-lit-0.3.1.bundle.js"`)) {
+		t.Errorf("GET /static/app.js missing vendored Lustrous bundle reference")
 	}
 
 	// 6. Test Web Session Detail Render
@@ -1599,12 +1612,12 @@ func TestSpeakerRosterAccessibilityMarkup(t *testing.T) {
 	server := NewServer(store, &NoopAudioStore{}, nil, nil, auth, spaTmpl, web.DefaultWebConfig)
 	handler := server.Routes()
 
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req := httptest.NewRequest(http.MethodGet, "/static/app.js", nil)
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
-		t.Fatalf("GET / status = %d, want %d", rec.Code, http.StatusOK)
+		t.Fatalf("GET /static/app.js status = %d, want %d", rec.Code, http.StatusOK)
 	}
 
 	body := rec.Body.String()
@@ -1619,17 +1632,24 @@ func TestSpeakerRosterAccessibilityMarkup(t *testing.T) {
 		`'.speaker-me-btn[data-speaker-id="' + speakerId + '"]'`,
 	} {
 		if !strings.Contains(body, want) {
-			t.Errorf("GET / SPA template missing speaker roster accessibility marker %q", want)
+			t.Errorf("GET /static/app.js missing speaker roster accessibility marker %q", want)
 		}
 	}
 
+	cssReq := httptest.NewRequest(http.MethodGet, "/static/app.css", nil)
+	cssRec := httptest.NewRecorder()
+	handler.ServeHTTP(cssRec, cssReq)
+	if cssRec.Code != http.StatusOK {
+		t.Fatalf("GET /static/app.css status = %d, want %d", cssRec.Code, http.StatusOK)
+	}
+	combined := body + "\n" + cssRec.Body.String()
 	for _, unwanted := range []string{
 		`<lustrous-button class="speaker-me-btn"`,
 		`<button type="button" class="speaker-me-btn"`,
 		`.speaker-me-btn {`,
 	} {
-		if strings.Contains(body, unwanted) {
-			t.Errorf("GET / SPA template unexpectedly contains %q, want <lustrous-togglable-button>", unwanted)
+		if strings.Contains(combined, unwanted) {
+			t.Errorf("SPA assets unexpectedly contain %q, want <lustrous-togglable-button>", unwanted)
 		}
 	}
 }
@@ -1658,10 +1678,25 @@ func TestWebSPALiveRegionMarkup(t *testing.T) {
 	}
 
 	body := rec.Body.String()
-	requiredMarkers := []string{
+	htmlMarkers := []string{
 		`<lustrous-live-region id="app-live-region" region-role="status"></lustrous-live-region>`,
 		`id="dup-dialog-content"`,
 		`<lustrous-live-region id="dup-live-region" region-role="status"></lustrous-live-region>`,
+	}
+	for _, marker := range htmlMarkers {
+		if !strings.Contains(body, marker) {
+			t.Errorf("GET / body missing live-region marker %q", marker)
+		}
+	}
+
+	jsReq := httptest.NewRequest(http.MethodGet, "/static/app.js", nil)
+	jsRec := httptest.NewRecorder()
+	handler.ServeHTTP(jsRec, jsReq)
+	if jsRec.Code != http.StatusOK {
+		t.Fatalf("GET /static/app.js status = %d, want %d", jsRec.Code, http.StatusOK)
+	}
+	jsBody := jsRec.Body.String()
+	jsMarkers := []string{
 		`function announceStatus(`,
 		`function renderLoadingState(`,
 		`function renderStatusBanner(`,
@@ -1669,9 +1704,9 @@ func TestWebSPALiveRegionMarkup(t *testing.T) {
 		`updateSessionCards({ announceSearch: false })`,
 		`loadAudioPlayer(sessionId, token, { autoplay: true })`,
 	}
-	for _, marker := range requiredMarkers {
-		if !strings.Contains(body, marker) {
-			t.Errorf("GET / body missing live-region marker %q", marker)
+	for _, marker := range jsMarkers {
+		if !strings.Contains(jsBody, marker) {
+			t.Errorf("GET /static/app.js missing live-region marker %q", marker)
 		}
 	}
 	forbiddenMarkers := []string{
@@ -1681,8 +1716,8 @@ func TestWebSPALiveRegionMarkup(t *testing.T) {
 		`id="dup-sr-live-assertive"`,
 	}
 	for _, marker := range forbiddenMarkers {
-		if strings.Contains(body, marker) {
-			t.Errorf("GET / body should not contain duplicate live-region marker %q", marker)
+		if strings.Contains(body, marker) || strings.Contains(jsBody, marker) {
+			t.Errorf("SPA assets should not contain duplicate live-region marker %q", marker)
 		}
 	}
 }
@@ -1823,15 +1858,15 @@ func TestListSessionsOmitsSmartTranscriptAndPreservesDetail(t *testing.T) {
 	}
 
 	// 3. Web SPA list badge check must evaluate has_smart_transcript
-	req = httptest.NewRequest(http.MethodGet, "/", nil)
+	req = httptest.NewRequest(http.MethodGet, "/static/app.js", nil)
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("GET / status = %d, want %d", rec.Code, http.StatusOK)
+		t.Fatalf("GET /static/app.js status = %d, want %d", rec.Code, http.StatusOK)
 	}
 	wantBadgeCheck := `s.transcription_mode === "smart" || Boolean(s.has_smart_transcript) || Boolean(s.smart_transcript)`
 	if !strings.Contains(rec.Body.String(), wantBadgeCheck) {
-		t.Errorf("GET / SPA template missing updated SMART badge check %q", wantBadgeCheck)
+		t.Errorf("GET /static/app.js missing updated SMART badge check %q", wantBadgeCheck)
 	}
 }
 
@@ -4065,7 +4100,11 @@ func TestWebSPASecurityHeadersAndSRI(t *testing.T) {
 		seenNonces = append(seenNonces, nonce)
 
 		body := rec.Body.String()
-		wantModuleTag := fmt.Sprintf(`<script type="module" nonce="%s">`, nonce)
+		wantConfigTag := fmt.Sprintf(`<script nonce="%s">`, nonce)
+		if !strings.Contains(body, wantConfigTag) {
+			t.Errorf("GET %s body missing nonce-bound config script tag %q", path, wantConfigTag)
+		}
+		wantModuleTag := fmt.Sprintf(`<script type="module" src="/static/app.js" nonce="%s"></script>`, nonce)
 		if !strings.Contains(body, wantModuleTag) {
 			t.Errorf("GET %s body missing nonce-bound module script tag %q", path, wantModuleTag)
 		}
@@ -4111,8 +4150,33 @@ func TestWebSPASecurityHeadersAndSRI(t *testing.T) {
 		t.Errorf("GET /static/lustrous-lit-0.3.1.bundle.js returned empty body")
 	}
 
-	// Verify /static/ directory listing is disabled and missing assets are not immutable-cached.
-	for _, missingPath := range []string{"/static/", "/static/missing.js"} {
+	// Verify embedded SPA assets (/static/app.css, /static/app.js) are served with proper MIME types and no-cache.
+	for _, tc := range []struct {
+		path     string
+		wantMime string
+	}{
+		{"/static/app.css", "text/css"},
+		{"/static/app.js", "javascript"},
+	} {
+		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want %d", tc.path, rec.Code, http.StatusOK)
+		}
+		if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, tc.wantMime) {
+			t.Errorf("GET %s Content-Type = %q, want substring %q", tc.path, ct, tc.wantMime)
+		}
+		if got := rec.Header().Get("Cache-Control"); got != "no-cache" {
+			t.Errorf("GET %s Cache-Control = %q, want %q", tc.path, got, "no-cache")
+		}
+		if rec.Body.Len() == 0 {
+			t.Errorf("GET %s returned empty body", tc.path)
+		}
+	}
+
+	// Verify /static/ directory listing is disabled, raw templates are not exposed, and missing assets are not immutable-cached.
+	for _, missingPath := range []string{"/static/", "/static/missing.js", "/static/index.html"} {
 		req = httptest.NewRequest(http.MethodGet, missingPath, nil)
 		rec = httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
@@ -4147,6 +4211,107 @@ func TestWebSPASecurityHeadersAndSRI(t *testing.T) {
 	maliciousCSP := buildSPACSP("testnonce", "evil.example.com; script-src 'unsafe-inline'")
 	if strings.Contains(maliciousCSP, "evil.example.com") {
 		t.Errorf("buildSPACSP interpolated malformed AuthDomain: %q", maliciousCSP)
+	}
+}
+
+func TestWebSPADevDirLiveReloadAndErrorHandling(t *testing.T) {
+	ctx := t.Context()
+	store := NewMemoryStore()
+	auth, err := NewAuthenticator(ctx, "test-proj", store, true)
+	if err != nil {
+		t.Fatalf("NewAuthenticator failed: %v", err)
+	}
+	spaTmpl, err := web.ParseTemplates()
+	if err != nil {
+		t.Fatalf("ParseTemplates failed: %v", err)
+	}
+
+	devDir := t.TempDir()
+	indexPath := filepath.Join(devDir, "index.html")
+	cssPath := filepath.Join(devDir, "app.css")
+	jsPath := filepath.Join(devDir, "app.js")
+
+	if err := os.WriteFile(indexPath, []byte(`<!doctype html><html><body>v1-{{.CSPNonce}}</body></html>`), 0o600); err != nil {
+		t.Fatalf("WriteFile(index.html) error = %v", err)
+	}
+	if err := os.WriteFile(cssPath, []byte(`body { color: red; }`), 0o600); err != nil {
+		t.Fatalf("WriteFile(app.css) error = %v", err)
+	}
+	if err := os.WriteFile(jsPath, []byte(`console.log("v1");`), 0o600); err != nil {
+		t.Fatalf("WriteFile(app.js) error = %v", err)
+	}
+
+	server := NewServer(store, &NoopAudioStore{}, nil, nil, auth, spaTmpl, web.WebConfig{AuthDisabled: true})
+	server.SetWebDevDir(devDir)
+	handler := server.Routes()
+
+	// 1. Initial load reads index.html and static assets from disk with Cache-Control: no-store.
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / status = %d, want %d", rec.Code, http.StatusOK)
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("GET / Cache-Control = %q, want %q", got, "no-store")
+	}
+	if !strings.Contains(rec.Body.String(), "v1-") {
+		t.Errorf("GET / body = %q, want v1- content from WEB_DEV_DIR", rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/static/app.css", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "color: red") {
+		t.Fatalf("GET /static/app.css status=%d body=%q", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("GET /static/app.css Cache-Control = %q, want %q", got, "no-store")
+	}
+
+	// Vendored lustrous bundle still resolves from embedded staticFS when WEB_DEV_DIR is set.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/static/lustrous-lit-0.3.1.bundle.js", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /static/lustrous-lit-0.3.1.bundle.js status = %d, want %d", rec.Code, http.StatusOK)
+	}
+
+	// 2. Updating files on disk is immediately reflected without restarting the server.
+	if err := os.WriteFile(indexPath, []byte(`<!doctype html><html><body>v2-live</body></html>`), 0o600); err != nil {
+		t.Fatalf("WriteFile(index.html v2) error = %v", err)
+	}
+	if err := os.WriteFile(jsPath, []byte(`console.log("v2");`), 0o600); err != nil {
+		t.Fatalf("WriteFile(app.js v2) error = %v", err)
+	}
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "v2-live") {
+		t.Fatalf("GET / after edit status=%d body=%q, want v2-live", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/static/app.js", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `console.log("v2")`) {
+		t.Fatalf("GET /static/app.js after edit status=%d body=%q", rec.Code, rec.Body.String())
+	}
+
+	// 3. Broken template syntax returns HTTP 500 without panicking.
+	if err := os.WriteFile(indexPath, []byte(`<!doctype html>{{if .AuthDisabled}`), 0o600); err != nil {
+		t.Fatalf("WriteFile(broken index.html) error = %v", err)
+	}
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusInternalServerError {
+		t.Errorf("GET / with broken template status = %d, want %d", rec.Code, http.StatusInternalServerError)
+	}
+
+	// 4. Missing template file returns HTTP 500 without panicking.
+	if err := os.Remove(indexPath); err != nil {
+		t.Fatalf("Remove(index.html) error = %v", err)
+	}
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusInternalServerError {
+		t.Errorf("GET / with missing template status = %d, want %d", rec.Code, http.StatusInternalServerError)
 	}
 }
 

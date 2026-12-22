@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en" data-theme="system" class="lustrous-root">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Omi-Pixel Review</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🎙️</text></svg>" />
+
+  <!-- Lustrous Design System (@ghchinoy/lustrous-lit@0.3.1) -->
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@ghchinoy/lustrous-lit@0.3.1/fonts/lustrous-fonts.css" integrity="sha384-f3RN3zbRgDKIEU4Gp10/RdpbX37uamh0Wx/3jZ18sdoRahDmkz2BKq2z2RNVr9/L" crossorigin="anonymous" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@ghchinoy/lustrous-lit@0.3.1/dist/lustrous-theme.css" integrity="sha384-PQP8FI9Pa8AnMC9v1iptJ1etpgmKBizavh1fC2yGmFP07rLAHG2GjBKg8XCc/5PH" crossorigin="anonymous" />
+  <link rel="stylesheet" href="/static/app.css" />
+{{- if not .AuthDisabled}}
+
+  <!-- Firebase App & Auth SDKs (Compat) -->
+  <script src="https://www.gstatic.com/firebasejs/13.4.0/firebase-app-compat.js" integrity="sha384-vUeQRrZnYEGSJG28QTRheyEPzsOvJZ7eZtcwAXRYwqdXxbds3zzelpA5IkfJst4T" crossorigin="anonymous"></script>
+  <script src="https://www.gstatic.com/firebasejs/13.4.0/firebase-auth-compat.js" integrity="sha384-8vGoPNF0eSBQDVwYPTtpMBKGLPlwt3i4Fcm0S2n/yBS9Hm/K73f8BEbq5QVm8LGu" crossorigin="anonymous"></script>
+{{- end}}
+</head>
+<body>
+  <div class="page-shell">
+    <header class="app-header">
+      <lustrous-flex align="center" justify="space-between" gap="m" wrap="wrap">
+        <h1 class="brand-heading">
+          <button id="brand-home-btn" class="brand-link" type="button" aria-label="Omi-Pixel Review Home">
+            <lustrous-icon name="mic" tone="primary" size="l"></lustrous-icon>
+            <lustrous-text variant="title-large">Omi-Pixel Review</lustrous-text>
+          </button>
+        </h1>
+
+        <lustrous-flex align="center" gap="s" wrap="wrap">
+          <lustrous-segmented-control
+            id="theme-switcher"
+            class="theme-switcher"
+            label="Color theme"
+            size="s"
+          ></lustrous-segmented-control>
+          <div id="header-actions"></div>
+        </lustrous-flex>
+      </lustrous-flex>
+    </header>
+
+    <main id="app-view" tabindex="-1">
+      <div class="centered-state" role="status">
+        <lustrous-spinner size="l"></lustrous-spinner>
+        <lustrous-text variant="body-medium" muted>Initializing authentication…</lustrous-text>
+      </div>
+    </main>
+  </div>
+
+  <dialog id="dup-compare-dialog" class="dup-dialog" aria-labelledby="dup-dialog-title">
+    <div id="dup-dialog-content"></div>
+    <lustrous-live-region id="dup-live-region" region-role="status"></lustrous-live-region>
+  </dialog>
+  <lustrous-live-region id="app-live-region" region-role="status"></lustrous-live-region>
+
+  <script{{if .CSPNonce}} nonce="{{.CSPNonce}}"{{end}}>
+    window.__OMI_CONFIG__ = {
+      authDisabled: {{.AuthDisabled}},
+      firebaseConfig: {
+        apiKey: "{{.APIKey}}",
+        authDomain: "{{.AuthDomain}}",
+        projectId: "{{.ProjectID}}",
+        storageBucket: "{{.StorageBucket}}",
+        messagingSenderId: "{{.MessagingSenderID}}",
+        appId: "{{.AppID}}"
+      }
+    };
+  </script>
+  <script type="module" src="/static/app.js"{{if .CSPNonce}} nonce="{{.CSPNonce}}"{{end}}></script>
+</body>
+</html>
