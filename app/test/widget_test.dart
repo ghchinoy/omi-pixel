@@ -30,6 +30,8 @@ import 'package:omi_pixel/ui/home_screen.dart';
 import 'package:omi_pixel/ui/live_screen.dart';
 import 'package:omi_pixel/ui/session_detail_screen.dart';
 import 'package:omi_pixel/ui/settings_screen.dart';
+import 'package:omi_pixel/ui/widgets/accessible_audio_scrubber.dart';
+import 'package:omi_pixel/ui/widgets/transcript_segment_tile.dart';
 
 void main() {
   group('Models & Codec Tests', () {
@@ -2510,6 +2512,220 @@ void main() {
       expect(position.extentAfter, lessThan(1.0));
       expect(tester.takeException(), isNull);
     });
+  });
+
+  group('SessionDetailScreen Playback Performance & Virtualization Tests', () {
+    testWidgets(
+      'SessionDetailScreen scopes 5 Hz playback ticks to scrubber and visible segment boundaries on 200-segment sessions',
+      (WidgetTester tester) async {
+        tester.view.physicalSize = const Size(800, 915);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        SharedPreferences.setMockInitialValues({});
+        await SettingsService.instance.init();
+
+        final playerStateController = StreamController<PlayerState>.broadcast(sync: true);
+        final positionController = StreamController<Duration>.broadcast(sync: true);
+        addTearDown(playerStateController.close);
+        addTearDown(positionController.close);
+
+        final segments = List<Segment>.generate(
+          200,
+          (i) => Segment(
+            speaker: 'Speaker ${(i % 3) + 1}',
+            speakerId: i % 3,
+            text: 'Speaker turn #$i discussing architecture and playback performance.',
+            start: i * 5.0,
+            end: (i + 1) * 5.0,
+          ),
+        );
+
+        final session = Session(
+          id: 'sess_playback_perf_200',
+          deviceId: 'omi_dev',
+          title: '200-Segment Playback Performance',
+          summary: 'Verifying scoped ValueNotifier updates and SliverList virtualization.',
+          status: SessionStatus.completed,
+          hasAudio: true,
+          durationSeconds: 1000.0,
+          startedAt: DateTime(2026, 12, 21, 10, 0),
+          createdAt: DateTime(2026, 12, 21, 10, 0),
+          segments: segments,
+        );
+
+        int headerBuilds = 0;
+        int scrubberBuilds = 0;
+        int segmentBuilds = 0;
+        final builtSegmentIndices = <int>{};
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: LustrousTheme.light(),
+            home: SessionDetailScreen(
+              session: session,
+              playerStateStreamForTesting: playerStateController.stream,
+              positionStreamForTesting: positionController.stream,
+              onHeaderBuild: () => headerBuilds++,
+              onScrubberBuild: () => scrubberBuilds++,
+              onSegmentBuild: (idx) {
+                segmentBuilds++;
+                builtSegmentIndices.add(idx);
+              },
+            ),
+          ),
+        );
+        await tester.pump();
+
+        expect(headerBuilds, 1);
+        expect(find.byType(CustomScrollView), findsOneWidget);
+        expect(find.byType(ListView), findsNothing);
+
+        final mountedTiles = tester.widgetList<TranscriptSegmentTile>(
+          find.byType(TranscriptSegmentTile, skipOffstage: false),
+        ).toList();
+        expect(mountedTiles.length, greaterThanOrEqualTo(2));
+        expect(mountedTiles.length, lessThan(200));
+        expect(builtSegmentIndices.length, lessThan(200));
+        expect(mountedTiles[0].isPlaying, isTrue);
+        expect(mountedTiles[1].isPlaying, isFalse);
+
+        // Reset counters before emitting 50 synthetic 5 Hz ticks (0.2s -> 10.0s)
+        headerBuilds = 0;
+        scrubberBuilds = 0;
+        segmentBuilds = 0;
+        builtSegmentIndices.clear();
+
+        for (int tick = 1; tick <= 50; tick++) {
+          positionController.add(Duration(milliseconds: tick * 200));
+          await tester.pump();
+
+          if (tick == 24) {
+            // At 4.8s: still inside segment 0, zero segment tile rebuilds should have occurred
+            expect(segmentBuilds, 0);
+            final tiles = tester.widgetList<TranscriptSegmentTile>(
+              find.byType(TranscriptSegmentTile, skipOffstage: false),
+            ).toList();
+            expect(tiles[0].isPlaying, isTrue);
+            expect(tiles[1].isPlaying, isFalse);
+          } else if (tick == 25) {
+            // At 5.0s: shared boundary highlights both segment 0 [0, 5] and segment 1 [5, 10]
+            final tiles = tester.widgetList<TranscriptSegmentTile>(
+              find.byType(TranscriptSegmentTile, skipOffstage: false),
+            ).toList();
+            expect(tiles[0].isPlaying, isTrue);
+            expect(tiles[1].isPlaying, isTrue);
+          } else if (tick == 26) {
+            // At 5.2s: strictly inside segment 1
+            final tiles = tester.widgetList<TranscriptSegmentTile>(
+              find.byType(TranscriptSegmentTile, skipOffstage: false),
+            ).toList();
+            expect(tiles[0].isPlaying, isFalse);
+            expect(tiles[1].isPlaying, isTrue);
+          }
+        }
+
+        // ignore: avoid_print
+        print(
+          'POST-FIX playback (200 segments, 50 ticks @ 5 Hz): '
+          'headerBuilds=$headerBuilds, scrubberBuilds=$scrubberBuilds, '
+          'segmentBuilds=$segmentBuilds (mountedTiles=${mountedTiles.length})',
+        );
+
+        // 0 additional header rebuilds across 50 ticks (baseline: 50)
+        expect(headerBuilds, 0);
+        // Exactly 50 scrubber rebuilds across 50 ticks
+        expect(scrubberBuilds, 50);
+        // Only visible/cached viewport tiles rebuilt on the 3 boundary crossings (5.0s, 5.2s, 10.0s)
+        // vs 10,000 baseline builds (200 segments * 50 ticks)
+        expect(segmentBuilds, greaterThan(0));
+        expect(segmentBuilds, lessThanOrEqualTo(mountedTiles.length * 3));
+        expect(builtSegmentIndices.length, lessThan(200));
+
+        // Scrubber and elapsed time reflect final 10.0s position
+        final scrubber = tester.widget<AccessibleAudioScrubber>(
+          find.byType(AccessibleAudioScrubber),
+        );
+        expect(scrubber.value, closeTo(10.0, 0.001));
+        expect(find.text('00:10'), findsOneWidget);
+
+        // Dispose cleanly while position stream is still open
+        await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
+        await tester.pump();
+        positionController.add(const Duration(seconds: 12));
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'SessionDetailScreen recomputes active segment highlights when session updates replace segments',
+      (WidgetTester tester) async {
+        tester.view.physicalSize = const Size(800, 915);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        SharedPreferences.setMockInitialValues({});
+        await SettingsService.instance.init();
+
+        final positionController = StreamController<Duration>.broadcast(sync: true);
+        addTearDown(positionController.close);
+
+        final initialSession = Session(
+          id: 'sess_update_active_seg',
+          deviceId: 'omi_dev',
+          title: 'Session Update Highlight Test',
+          status: SessionStatus.completed,
+          hasAudio: true,
+          durationSeconds: 15.0,
+          startedAt: DateTime(2026, 12, 21, 11, 0),
+          createdAt: DateTime(2026, 12, 21, 11, 0),
+          segments: [
+            Segment(speaker: 'Speaker 1', speakerId: 0, text: 'First turn.', start: 0.0, end: 4.0),
+            Segment(speaker: 'Speaker 2', speakerId: 1, text: 'Second turn.', start: 4.0, end: 8.0),
+          ],
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: LustrousTheme.light(),
+            home: SessionDetailScreen(
+              session: initialSession,
+              positionStreamForTesting: positionController.stream,
+            ),
+          ),
+        );
+        await tester.pump();
+
+        positionController.add(const Duration(seconds: 6));
+        await tester.pump();
+
+        var tiles = tester.widgetList<TranscriptSegmentTile>(
+          find.byType(TranscriptSegmentTile, skipOffstage: false),
+        ).toList();
+        expect(tiles[0].isPlaying, isFalse);
+        expect(tiles[1].isPlaying, isTrue);
+
+        // Replace session segments so 6.0s now falls inside segment 0
+        final updatedSession = initialSession.copyWith(
+          segments: [
+            Segment(speaker: 'Speaker 1', speakerId: 0, text: 'Extended first turn.', start: 0.0, end: 7.0),
+            Segment(speaker: 'Speaker 2', speakerId: 1, text: 'Shifted second turn.', start: 7.0, end: 12.0),
+          ],
+        );
+        SessionManager.instance.updateCachedSession(updatedSession);
+        await tester.pump();
+        await tester.pump();
+
+        tiles = tester.widgetList<TranscriptSegmentTile>(
+          find.byType(TranscriptSegmentTile, skipOffstage: false),
+        ).toList();
+        expect(tiles[0].isPlaying, isTrue);
+        expect(tiles[1].isPlaying, isFalse);
+      },
+    );
   });
 }
 

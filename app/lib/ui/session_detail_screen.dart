@@ -24,6 +24,18 @@ class SessionDetailScreen extends StatefulWidget {
   final Stream<PlayerState>? playerStateStreamForTesting;
 
   @visibleForTesting
+  final Stream<Duration>? positionStreamForTesting;
+
+  @visibleForTesting
+  final VoidCallback? onHeaderBuild;
+
+  @visibleForTesting
+  final VoidCallback? onScrubberBuild;
+
+  @visibleForTesting
+  final ValueChanged<int>? onSegmentBuild;
+
+  @visibleForTesting
   final Future<void> Function(String audioUrl, {Map<String, String>? headers})? audioLoader;
 
   @visibleForTesting
@@ -36,6 +48,10 @@ class SessionDetailScreen extends StatefulWidget {
     super.key,
     required this.session,
     this.playerStateStreamForTesting,
+    this.positionStreamForTesting,
+    this.onHeaderBuild,
+    this.onScrubberBuild,
+    this.onSegmentBuild,
     this.audioLoader,
     this.tokenProvider,
     this.baseUrlOverride,
@@ -46,6 +62,9 @@ class SessionDetailScreen extends StatefulWidget {
 }
 
 class _SessionDetailScreenState extends State<SessionDetailScreen> {
+  static final DateFormat _headerDateFormat = DateFormat('MMM dd, yyyy • HH:mm');
+  static final DateFormat _copyDateFormat = DateFormat('yyyy-MM-dd HH:mm');
+
   late Session _session;
   final AudioPlayer _audioPlayer = AudioPlayer();
   bool _audioAvailable = false;
@@ -53,12 +72,45 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
   String? _audioError;
   bool _detailLoading = false;
   bool _retryingUpload = false;
-  double _currentPositionSec = 0.0;
+  final ValueNotifier<double> _positionSecNotifier = ValueNotifier<double>(0.0);
+  final ValueNotifier<Set<int>> _activeSegmentIndicesNotifier =
+      ValueNotifier<Set<int>>(const <int>{});
   String _transcriptView = 'diarized';
 
-  StreamSubscription? _posSub;
+  StreamSubscription<Duration>? _posSub;
   StreamSubscription<List<Session>>? _sessionsSub;
   Timer? _processingPollTimer;
+
+  Set<int> _computeActiveSegmentIndices(double posSec) {
+    if (!_audioAvailable) return const <int>{};
+    final active = <int>{};
+    final segments = _session.segments;
+    for (int i = 0; i < segments.length; i++) {
+      final seg = segments[i];
+      if (posSec >= seg.start && posSec <= seg.end) {
+        active.add(i);
+      }
+    }
+    return active;
+  }
+
+  void _syncActiveSegmentIndices([double? posSec]) {
+    final next = _computeActiveSegmentIndices(posSec ?? _positionSecNotifier.value);
+    final current = _activeSegmentIndicesNotifier.value;
+    if (next.length != current.length || !current.containsAll(next)) {
+      _activeSegmentIndicesNotifier.value = Set<int>.unmodifiable(next);
+    }
+  }
+
+  void _subscribePositionStream(Stream<Duration> stream) {
+    _posSub?.cancel();
+    _posSub = stream.listen((pos) {
+      if (!mounted) return;
+      final posSec = pos.inMilliseconds / 1000.0;
+      _positionSecNotifier.value = posSec;
+      _syncActiveSegmentIndices(posSec);
+    });
+  }
 
   @override
   void initState() {
@@ -85,6 +137,7 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
               _transcriptView = 'smart';
             }
           });
+          _syncActiveSegmentIndices();
           if (hadNoAudio && (s.hasAudio || s.audioUrl.isNotEmpty)) {
             _initAudio();
           }
@@ -97,8 +150,13 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
       }
     });
     _fetchFullSessionDetail();
-    if (widget.playerStateStreamForTesting != null) {
+    if (widget.playerStateStreamForTesting != null ||
+        (widget.positionStreamForTesting != null && widget.audioLoader == null)) {
       _audioAvailable = true;
+      _syncActiveSegmentIndices();
+      if (widget.positionStreamForTesting != null) {
+        _subscribePositionStream(widget.positionStreamForTesting!);
+      }
     } else {
       _initAudio();
     }
@@ -144,6 +202,7 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
             _transcriptView = 'smart';
           }
         });
+        _syncActiveSegmentIndices();
         SessionManager.instance.updateCachedSession(detailed);
 
         // If audio became available from detail fetch, initialize audio player
@@ -203,6 +262,7 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
           _audioAvailable = false;
           _audioError = errMsg;
         });
+        _syncActiveSegmentIndices();
       }
       return;
     }
@@ -235,19 +295,16 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
       _posSub = null;
       if (!mounted) return;
 
-      _posSub = _audioPlayer.positionStream.listen((pos) {
-        if (mounted) {
-          setState(() {
-            _currentPositionSec = pos.inMilliseconds / 1000.0;
-          });
-        }
-      });
+      _subscribePositionStream(
+        widget.positionStreamForTesting ?? _audioPlayer.positionStream,
+      );
 
       setState(() {
         _audioAvailable = true;
         _audioLoading = false;
         _audioError = null;
       });
+      _syncActiveSegmentIndices();
     } catch (e, st) {
       DiagnosticLogService.instance.error(
         'SessionDetail',
@@ -261,6 +318,7 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
           _audioAvailable = false;
           _audioError = _formatAudioError(e);
         });
+        _syncActiveSegmentIndices();
       }
     }
   }
@@ -270,6 +328,8 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
     _processingPollTimer?.cancel();
     _sessionsSub?.cancel();
     _posSub?.cancel();
+    _positionSecNotifier.dispose();
+    _activeSegmentIndicesNotifier.dispose();
     _audioPlayer.dispose();
     super.dispose();
   }
@@ -288,7 +348,7 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
   void _copyTranscript(BuildContext context) {
     final buffer = StringBuffer();
     buffer.writeln('Title: ${_session.title}');
-    buffer.writeln('Date: ${DateFormat('yyyy-MM-dd HH:mm').format(_session.startedAt.toLocal())}');
+    buffer.writeln('Date: ${_copyDateFormat.format(_session.startedAt.toLocal())}');
     if (_session.summary.isNotEmpty) {
       buffer.writeln('\nSummary:\n${_session.summary}');
     }
@@ -318,6 +378,7 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
         setState(() {
           _session = result.session!;
         });
+        _syncActiveSegmentIndices();
         _initAudio();
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('Audio uploaded and diarized.')),
@@ -382,9 +443,9 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
 
   @override
   Widget build(BuildContext context) {
+    widget.onHeaderBuild?.call();
     final theme = Theme.of(context);
     final lustrous = LustrousColors.of(context);
-    final dateFormat = DateFormat('MMM dd, yyyy • HH:mm');
     final session = _session;
 
     return Scaffold(
@@ -403,9 +464,14 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
           ),
         ],
       ),
-      body: ListView(
-        padding: const EdgeInsets.all(16.0),
-        children: [
+      body: CustomScrollView(
+        slivers: [
+          SliverPadding(
+            padding: const EdgeInsets.fromLTRB(16.0, 16.0, 16.0, 0.0),
+            sliver: SliverToBoxAdapter(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
           // Header Card
           Card(
             shape: RoundedRectangleBorder(
@@ -435,7 +501,7 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
                           Icon(Icons.calendar_today, size: 14, color: theme.colorScheme.onSurfaceVariant),
                           const SizedBox(width: 4),
                           Text(
-                            dateFormat.format(session.startedAt.toLocal()),
+                            _headerDateFormat.format(session.startedAt.toLocal()),
                             style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
                           ),
                         ],
@@ -728,20 +794,36 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
                                     ? totalDur.inMilliseconds / 1000.0
                                     : session.durationSeconds;
 
-                                return AccessibleAudioScrubber(
-                                  value: _currentPositionSec,
-                                  max: maxSec,
-                                  activeColor: theme.colorScheme.primary,
-                                  onChanged: (val) {
-                                    _audioPlayer.seek(Duration(milliseconds: (val * 1000).toInt()));
+                                return ValueListenableBuilder<double>(
+                                  valueListenable: _positionSecNotifier,
+                                  builder: (context, currentPositionSec, _) {
+                                    widget.onScrubberBuild?.call();
+                                    return Row(
+                                      children: [
+                                        Expanded(
+                                          child: AccessibleAudioScrubber(
+                                            value: currentPositionSec,
+                                            max: maxSec,
+                                            activeColor: theme.colorScheme.primary,
+                                            onChanged: (val) {
+                                              _audioPlayer.seek(
+                                                Duration(milliseconds: (val * 1000).toInt()),
+                                              );
+                                            },
+                                          ),
+                                        ),
+                                        Text(
+                                          _formatDuration(currentPositionSec),
+                                          style: theme.textTheme.bodySmall?.copyWith(
+                                            color: theme.colorScheme.onSurfaceVariant,
+                                          ),
+                                        ),
+                                      ],
+                                    );
                                   },
                                 );
                               },
                             ),
-                          ),
-                          Text(
-                            _formatDuration(_currentPositionSec),
-                            style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
                           ),
                         ],
                       ),
@@ -844,82 +926,108 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
             ),
             const SizedBox(height: 12),
           ],
+                ],
+              ),
+            ),
+          ),
 
           if (session.smartTranscript.trim().isNotEmpty && _transcriptView == 'smart')
-            Card(
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(14),
-                side: BorderSide(color: theme.colorScheme.outlineVariant),
-              ),
-              child: Padding(
-                padding: const EdgeInsets.all(16.0),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
+            SliverPadding(
+              padding: const EdgeInsets.fromLTRB(16.0, 0.0, 16.0, 16.0),
+              sliver: SliverToBoxAdapter(
+                child: Card(
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(14),
+                    side: BorderSide(color: theme.colorScheme.outlineVariant),
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.all(16.0),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Icon(Icons.auto_fix_high, size: 16, color: lustrous.speakerColorFor(0).onContainer),
-                        const SizedBox(width: 6),
-                        Expanded(
-                          child: Text(
-                            'Smart Corrected Transcript (self-corrections resolved)',
-                            style: theme.textTheme.labelMedium?.copyWith(
-                              color: theme.colorScheme.onSurfaceVariant,
-                              fontWeight: FontWeight.w600,
+                        Row(
+                          children: [
+                            Icon(Icons.auto_fix_high, size: 16, color: lustrous.speakerColorFor(0).onContainer),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              child: Text(
+                                'Smart Corrected Transcript (self-corrections resolved)',
+                                style: theme.textTheme.labelMedium?.copyWith(
+                                  color: theme.colorScheme.onSurfaceVariant,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
                             ),
-                          ),
+                          ],
+                        ),
+                        const SizedBox(height: 12),
+                        SelectableText(
+                          session.smartTranscript.trim(),
+                          style: theme.textTheme.bodyLarge?.copyWith(height: 1.6, fontSize: 15.5),
                         ),
                       ],
                     ),
-                    const SizedBox(height: 12),
-                    SelectableText(
-                      session.smartTranscript.trim(),
-                      style: theme.textTheme.bodyLarge?.copyWith(height: 1.6, fontSize: 15.5),
-                    ),
-                  ],
+                  ),
                 ),
               ),
             )
           else if (session.segments.isEmpty)
-            Card(
-              child: Padding(
-                padding: const EdgeInsets.all(32.0),
-                child: Center(
-                  child: _detailLoading
-                      ? const Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            CircularProgressIndicator(),
-                            SizedBox(height: 12),
-                            Text('Loading speaker diarization...'),
-                          ],
-                        )
-                      : Text(
-                          'No speaker segments available for this session.',
-                          style: TextStyle(color: theme.colorScheme.onSurfaceVariant),
-                        ),
+            SliverPadding(
+              padding: const EdgeInsets.fromLTRB(16.0, 0.0, 16.0, 16.0),
+              sliver: SliverToBoxAdapter(
+                child: Card(
+                  child: Padding(
+                    padding: const EdgeInsets.all(32.0),
+                    child: Center(
+                      child: _detailLoading
+                          ? const Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                CircularProgressIndicator(),
+                                SizedBox(height: 12),
+                                Text('Loading speaker diarization...'),
+                              ],
+                            )
+                          : Text(
+                              'No speaker segments available for this session.',
+                              style: TextStyle(color: theme.colorScheme.onSurfaceVariant),
+                            ),
+                    ),
+                  ),
                 ),
               ),
             )
           else
-            ...session.segments.map((seg) => _buildSegmentBubble(context, seg)),
+            SliverPadding(
+              padding: const EdgeInsets.fromLTRB(16.0, 0.0, 16.0, 16.0),
+              sliver: SliverList.builder(
+                itemCount: session.segments.length,
+                itemBuilder: (context, index) =>
+                    _buildSegmentBubble(context, index, session.segments[index]),
+              ),
+            ),
         ],
       ),
     );
   }
 
-  Widget _buildSegmentBubble(BuildContext context, Segment seg) {
+  Widget _buildSegmentBubble(BuildContext context, int index, Segment seg) {
     final speakerPalette = _getSpeakerCategory(context, seg.speakerId);
-    final isPlayingThisSegment = _audioAvailable &&
-        _currentPositionSec >= seg.start &&
-        _currentPositionSec <= seg.end;
+    final onTap = _audioAvailable ? () => _seekTo(seg.start) : null;
 
-    return TranscriptSegmentTile(
-      segment: seg,
-      speakerPalette: speakerPalette,
-      audioAvailable: _audioAvailable,
-      isPlaying: isPlayingThisSegment,
-      onTap: _audioAvailable ? () => _seekTo(seg.start) : null,
+    return ValueListenableBuilder<Set<int>>(
+      valueListenable: _activeSegmentIndicesNotifier,
+      builder: (context, activeIndices, _) {
+        final isPlayingThisSegment = _audioAvailable && activeIndices.contains(index);
+        widget.onSegmentBuild?.call(index);
+        return TranscriptSegmentTile(
+          segment: seg,
+          speakerPalette: speakerPalette,
+          audioAvailable: _audioAvailable,
+          isPlaying: isPlayingThisSegment,
+          onTap: onTap,
+        );
+      },
     );
   }
 }
