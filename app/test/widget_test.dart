@@ -1106,6 +1106,10 @@ void main() {
       expect(SessionManager.instance.isDiarizing('sess_bg_1'), isTrue);
       expect(await wavFile!.exists(), isTrue);
 
+      // Subscribe before completing uploadCompleter so we never miss the emission.
+      final diarizationDone = SessionManager.instance.diarizingSessionsStream
+          .firstWhere((ids) => !ids.contains('sess_bg_1'));
+
       // Now complete background diarization
       uploadCompleter.complete(
         AudioUploadResult(
@@ -1116,7 +1120,7 @@ void main() {
           ),
         ),
       );
-      await Future<void>.delayed(const Duration(milliseconds: 50));
+      await diarizationDone;
 
       expect(SessionManager.instance.isDiarizing('sess_bg_1'), isFalse);
       expect(SessionManager.instance.hasPendingUpload('sess_bg_1'), isFalse);

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -210,6 +211,59 @@ void main() {
       // Empty ID is safely ignored.
       expect(SessionCacheStore.sanitizeSessionId(''), isNull);
       expect(await cacheStore.loadDetail(''), isNull);
+    });
+
+    test('concurrent clear() during legacy migration aborts remaining writes and leaves no stale files or sessions', () async {
+      final s1 = _buildRichSession('sess_race_1', segmentCount: 2);
+      final s2 = _buildRichSession('sess_race_2', segmentCount: 2);
+      final legacyJson = jsonEncode([s1.toJson(), s2.toJson()]);
+      SharedPreferences.setMockInitialValues({
+        SessionCacheStore.legacyPrefsKey: legacyJson,
+      });
+
+      final firstWriteStarted = Completer<void>();
+      final allowFirstWriteToFinish = Completer<void>();
+      final writtenTargets = <String>[];
+
+      final racingStore = SessionCacheStore(
+        baseDirProvider: () async => tempDir,
+        atomicWriterForTesting: (File target, String content) async {
+          writtenTargets.add(target.uri.pathSegments.last);
+          if (writtenTargets.length == 1) {
+            firstWriteStarted.complete();
+            await allowFirstWriteToFinish.future;
+          }
+          await target.writeAsString(content, flush: true);
+        },
+      );
+
+      // Start legacy migration via loadIndex().
+      final loadFuture = racingStore.loadIndex();
+      await firstWriteStarted.future;
+
+      // Trigger concurrent clear() while migration is mid-write on s1.
+      final clearFuture = racingStore.clear();
+
+      // Release s1's in-flight write; migration must see clearGeneration changed,
+      // skip s2 + sessions_index.json, and let serialized clear() wipe disk + prefs.
+      allowFirstWriteToFinish.complete();
+
+      final loaded = await loadFuture;
+      await clearFuture;
+
+      expect(loaded, isEmpty);
+      // Only the already-in-flight first write ran; s2 and sessions_index.json were aborted.
+      expect(writtenTargets, ['sess_race_1.json']);
+
+      // Neither cache directory nor legacy SharedPreferences key survives clear().
+      final cacheDir = Directory('${tempDir.path}/omi_session_cache');
+      expect(await cacheDir.exists(), isFalse);
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getString(SessionCacheStore.legacyPrefsKey), isNull);
+
+      expect(await racingStore.loadDetail('sess_race_1'), isNull);
+      expect(await racingStore.loadDetail('sess_race_2'), isNull);
+      expect(await racingStore.loadIndex(), isEmpty);
     });
   });
 

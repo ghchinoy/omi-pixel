@@ -35,6 +35,7 @@ class SessionCacheStore {
 
   Future<void>? _activeWrite;
   int _tempWriteCounter = 0;
+  int _clearGeneration = 0;
 
   @visibleForTesting
   int indexWriteCount = 0;
@@ -175,13 +176,15 @@ class SessionCacheStore {
   /// when present.
   Future<List<Session>> loadIndex() async {
     await flushPendingWrites();
+    final clearGen = _clearGeneration;
 
     // 1. Check for legacy SharedPreferences cache and migrate if present.
     try {
       final prefs = await SharedPreferences.getInstance();
+      if (_clearGeneration != clearGen) return const <Session>[];
       final legacyRaw = prefs.getString(legacyPrefsKey);
       if (legacyRaw != null) {
-        final migrated = await _migrateLegacyCache(prefs, legacyRaw);
+        final migrated = await _migrateLegacyCache(prefs, legacyRaw, clearGen);
         if (migrated != null) {
           return migrated;
         }
@@ -190,11 +193,15 @@ class SessionCacheStore {
       debugPrint('[SessionCacheStore] Legacy migration check failed: $e');
     }
 
+    if (_clearGeneration != clearGen) return const <Session>[];
+
     // 2. Load lightweight metadata index from disk.
     try {
       final file = await _indexFile(create: false);
+      if (_clearGeneration != clearGen) return const <Session>[];
       if (file == null || !await file.exists()) return [];
       final raw = await file.readAsString();
+      if (_clearGeneration != clearGen) return const <Session>[];
       final decoded = jsonDecode(raw);
       if (decoded is! List<dynamic>) return [];
       return decoded
@@ -211,12 +218,19 @@ class SessionCacheStore {
   /// and `sessions_index.json`. Removes [legacyPrefsKey] ONLY after all files
   /// are written cleanly.
   ///
+  /// Serializes all disk writes and `prefs.remove(legacyPrefsKey)` through
+  /// [_enqueueWrite] and checks [_clearGeneration] against [clearGen] so a
+  /// concurrent [clear] call cannot be overwritten or resurrected by an
+  /// in-progress migration.
+  ///
   /// Returns the lightweight index sessions if [legacyRaw] parsed cleanly (even
-  /// if disk persistence failed, so startup does not lose user history), or
-  /// `null` if [legacyRaw] was corrupt so caller can fall back to existing files.
+  /// if disk persistence failed, so startup does not lose user history), an
+  /// empty list if aborted by a concurrent [clear], or `null` if [legacyRaw]
+  /// was corrupt so caller can fall back to existing files.
   Future<List<Session>?> _migrateLegacyCache(
     SharedPreferences prefs,
     String legacyRaw,
+    int clearGen,
   ) async {
     final List<Session> fullSessions;
     try {
@@ -238,17 +252,44 @@ class SessionCacheStore {
       return null;
     }
 
-    try {
-      final baseDir = await _resolveBaseDir();
-      if (baseDir != null) {
-        for (final session in fullSessions) {
-          await _writeDetailUnlocked(session);
-        }
-        await _writeIndexUnlocked(fullSessions);
-        await prefs.remove(legacyPrefsKey);
+    var aborted = false;
+    await _enqueueWrite(() async {
+      if (_clearGeneration != clearGen) {
+        aborted = true;
+        return;
       }
-    } catch (e) {
-      debugPrint('[SessionCacheStore] Migration write failed ($e); keeping legacy cache intact');
+      try {
+        final baseDir = await _resolveBaseDir();
+        if (_clearGeneration != clearGen) {
+          aborted = true;
+          return;
+        }
+        if (baseDir != null) {
+          for (final session in fullSessions) {
+            if (_clearGeneration != clearGen) {
+              aborted = true;
+              return;
+            }
+            await _writeDetailUnlocked(session);
+          }
+          if (_clearGeneration != clearGen) {
+            aborted = true;
+            return;
+          }
+          await _writeIndexUnlocked(fullSessions);
+          if (_clearGeneration != clearGen) {
+            aborted = true;
+            return;
+          }
+          await prefs.remove(legacyPrefsKey);
+        }
+      } catch (e) {
+        debugPrint('[SessionCacheStore] Migration write failed ($e); keeping legacy cache intact');
+      }
+    });
+
+    if (aborted || _clearGeneration != clearGen) {
+      return const <Session>[];
     }
 
     // Return lightweight index-shaped sessions matching sessions_index.json.
@@ -345,6 +386,7 @@ class SessionCacheStore {
   /// Clears all cached session files (`sessions_index.json` and `sessions/`)
   /// as well as the legacy `SharedPreferences` `'local_sessions_cache'` key.
   Future<void> clear() {
+    _clearGeneration++;
     return _enqueueWrite(() async {
       try {
         final prefs = await SharedPreferences.getInstance();
