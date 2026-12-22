@@ -99,7 +99,9 @@ class Session {
     }
   }
 
-  Map<String, dynamic> toJson() => {
+  /// Serializes lightweight session metadata for `sessions_index.json` without
+  /// `smart_transcript` or `segments`.
+  Map<String, dynamic> toIndexJson() => {
     'id': id,
     'device_id': deviceId,
     'title': title,
@@ -110,13 +112,54 @@ class Session {
     'language': language,
     'transcription_mode': transcriptionMode,
     'has_smart_transcript': hasSmartTranscript || smartTranscript.trim().isNotEmpty,
-    if (smartTranscript.isNotEmpty) 'smart_transcript': smartTranscript,
     'duration_seconds': durationSeconds,
     'started_at': startedAt.toUtc().toIso8601String(),
     'finished_at': finishedAt?.toUtc().toIso8601String(),
     'created_at': createdAt.toUtc().toIso8601String(),
+  };
+
+  Map<String, dynamic> toJson() => {
+    ...toIndexJson(),
+    if (smartTranscript.isNotEmpty) 'smart_transcript': smartTranscript,
     'segments': segments.map((s) => s.toJson()).toList(),
   };
+
+  /// Returns true when all lightweight index metadata fields match [other].
+  bool metadataEquals(Session other) {
+    final thisHasSmart = hasSmartTranscript || smartTranscript.trim().isNotEmpty;
+    final otherHasSmart = other.hasSmartTranscript || other.smartTranscript.trim().isNotEmpty;
+    return id == other.id &&
+        deviceId == other.deviceId &&
+        title == other.title &&
+        summary == other.summary &&
+        audioUrl == other.audioUrl &&
+        hasAudio == other.hasAudio &&
+        status == other.status &&
+        language == other.language &&
+        transcriptionMode == other.transcriptionMode &&
+        thisHasSmart == otherHasSmart &&
+        durationSeconds == other.durationSeconds &&
+        startedAt.isAtSameMomentAs(other.startedAt) &&
+        _dateTimesEqual(finishedAt, other.finishedAt) &&
+        createdAt.isAtSameMomentAs(other.createdAt);
+  }
+
+  /// Returns true when all metadata fields, `smartTranscript`, and `segments` match [other].
+  bool deepEquals(Session other) {
+    if (!metadataEquals(other)) return false;
+    if (smartTranscript != other.smartTranscript) return false;
+    if (segments.length != other.segments.length) return false;
+    for (int i = 0; i < segments.length; i++) {
+      if (!segments[i].contentEquals(other.segments[i])) return false;
+    }
+    return true;
+  }
+
+  static bool _dateTimesEqual(DateTime? a, DateTime? b) {
+    if (a == null && b == null) return true;
+    if (a == null || b == null) return false;
+    return a.isAtSameMomentAs(b);
+  }
 
   Session copyWith({
     String? title,

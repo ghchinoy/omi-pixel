@@ -34,4 +34,13 @@ class Segment {
     'end': end,
     'is_user': isUser,
   };
+
+  bool contentEquals(Segment other) {
+    return speaker == other.speaker &&
+        speakerId == other.speakerId &&
+        text == other.text &&
+        start == other.start &&
+        end == other.end &&
+        isUser == other.isUser;
+  }
 }

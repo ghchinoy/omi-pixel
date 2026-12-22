@@ -15,6 +15,7 @@ import 'package:omi_pixel/models/session.dart';
 import 'package:omi_pixel/services/api_client.dart';
 import 'package:omi_pixel/services/auth_service.dart';
 import 'package:omi_pixel/services/gemini_live_service.dart';
+import 'package:omi_pixel/services/session_cache_store.dart';
 import 'package:omi_pixel/services/session_manager.dart';
 import 'package:omi_pixel/services/settings_service.dart';
 import 'package:omi_pixel/theme/lustrous_theme.dart';
@@ -118,10 +119,16 @@ class _AuthTestWebSocketChannel implements WebSocketChannel {
 }
 
 void main() {
+  late Directory cacheTempDir;
+  late SessionCacheStore cacheStore;
+
   setUp(() async {
     SharedPreferences.setMockInitialValues({});
     await SettingsService.instance.init();
     AuthService.instance.resetForTesting();
+    cacheTempDir = await Directory.systemTemp.createTemp('omi_auth_cache_test_');
+    cacheStore = SessionCacheStore(baseDirProvider: () async => cacheTempDir);
+    SessionManager.instance.setCacheStoreForTesting(cacheStore);
     await SessionManager.instance.clearCachedSessions();
     SessionManager.instance.setBackendAccessStatusForTesting(
       const BackendAccessStatus.unknown(),
@@ -129,6 +136,14 @@ void main() {
     SessionManager.instance.setLiveTranscriptionStateForTesting(
       LiveTranscriptionState.disabled,
     );
+  });
+
+  tearDown(() async {
+    await SessionManager.instance.flushCacheWritesForTesting();
+    SessionManager.instance.setCacheStoreForTesting(SessionCacheStore());
+    if (await cacheTempDir.exists()) {
+      await cacheTempDir.delete(recursive: true);
+    }
   });
 
   group('ApiClient HTTP 401 single-retry and typed auth results', () {
@@ -373,7 +388,7 @@ void main() {
       expect(status401.isUnauthenticated, isTrue);
       expect(status401.statusCode, 401);
 
-      // 3. HTTP 200 with empty list accurately replaces _cachedSessions & local_sessions_cache
+      // 3. HTTP 200 with empty list accurately replaces _cachedSessions & persisted index
       final status200Empty = await sm.refreshSessions(
         isApiConfigured: true,
         listSessionsDetailed: () async => const ApiResult<List<Session>>(
@@ -383,8 +398,8 @@ void main() {
       );
       expect(status200Empty.isAuthorized, isTrue);
       expect(sm.cachedSessions, isEmpty);
-      final prefs = await SharedPreferences.getInstance();
-      expect(prefs.getString('local_sessions_cache'), '[]');
+      expect(await cacheStore.loadIndex(), isEmpty);
+      expect(await cacheStore.loadDetail('sess_old'), isNull);
 
       expect(
         emittedStatuses.map((s) => s.state).toList(),
@@ -396,18 +411,21 @@ void main() {
       );
     });
 
-    test('sign-out, backend switch, and clearRuntimeConfig clear _cachedSessions and local_sessions_cache', () async {
+    test('sign-out, backend switch, and clearRuntimeConfig clear _cachedSessions and persisted cache', () async {
       final sm = SessionManager.instance;
       final prefs = await SharedPreferences.getInstance();
 
       // 1. Sign out clears cached sessions
       sm.updateCachedSession(_sampleSession('sess_a'));
-      await Future<void>.delayed(Duration.zero);
+      await sm.flushCacheWritesForTesting();
       expect(sm.cachedSessions, hasLength(1));
-      expect(prefs.getString('local_sessions_cache'), isNotNull);
+      expect(await cacheStore.loadIndex(), hasLength(1));
+      expect(await cacheStore.loadDetail('sess_a'), isNotNull);
 
       await AuthService.instance.signOut();
       expect(sm.cachedSessions, isEmpty);
+      expect(await cacheStore.loadIndex(), isEmpty);
+      expect(await cacheStore.loadDetail('sess_a'), isNull);
       expect(prefs.getString('local_sessions_cache'), isNull);
 
       // 2. Switching backend from Project A to Project B clears cached sessions
@@ -418,8 +436,9 @@ void main() {
         signOutFn: () async {},
       );
       sm.updateCachedSession(_sampleSession('sess_proj_a'));
-      await Future<void>.delayed(Duration.zero);
+      await sm.flushCacheWritesForTesting();
       expect(sm.cachedSessions, hasLength(1));
+      expect(await cacheStore.loadDetail('sess_proj_a'), isNotNull);
 
       await AuthService.instance.bootstrapFromBackend(
         'https://proj-b.run.app',
@@ -428,15 +447,19 @@ void main() {
         signOutFn: () async {},
       );
       expect(sm.cachedSessions, isEmpty);
+      expect(await cacheStore.loadIndex(), isEmpty);
+      expect(await cacheStore.loadDetail('sess_proj_a'), isNull);
       expect(prefs.getString('local_sessions_cache'), isNull);
 
       // 3. clearRuntimeConfig clears cached sessions
       sm.updateCachedSession(_sampleSession('sess_proj_b'));
-      await Future<void>.delayed(Duration.zero);
+      await sm.flushCacheWritesForTesting();
       expect(sm.cachedSessions, hasLength(1));
 
       await AuthService.instance.clearRuntimeConfig(signOutFn: () async {});
       expect(sm.cachedSessions, isEmpty);
+      expect(await cacheStore.loadIndex(), isEmpty);
+      expect(await cacheStore.loadDetail('sess_proj_b'), isNull);
       expect(prefs.getString('local_sessions_cache'), isNull);
 
       // 4. Switching Firebase -> localNoAuth clears cache AFTER updating authMode
@@ -448,7 +471,7 @@ void main() {
         signOutFn: () async {},
       );
       sm.updateCachedSession(_sampleSession('sess_proj_c'));
-      await Future<void>.delayed(Duration.zero);
+      await sm.flushCacheWritesForTesting();
 
       final emittedDuringSwitch = <BackendAccessState>[];
       final switchSub = sm.backendAccessStatusStream.listen((s) => emittedDuringSwitch.add(s.state));
@@ -459,10 +482,12 @@ void main() {
         httpGet: _mockBootstrapHttp(clientConfig: {'auth_disabled': true}),
         signOutFn: () async {},
       );
-      await Future<void>.delayed(Duration.zero);
+      await sm.flushCacheWritesForTesting();
 
       expect(AuthService.instance.authMode, BackendAuthMode.localNoAuth);
       expect(sm.cachedSessions, isEmpty);
+      expect(await cacheStore.loadIndex(), isEmpty);
+      expect(await cacheStore.loadDetail('sess_proj_c'), isNull);
       expect(prefs.getString('local_sessions_cache'), isNull);
       expect(emittedDuringSwitch, isNot(contains(BackendAccessState.unauthenticated)));
       expect(sm.backendAccessStatus.state, BackendAccessState.unknown);

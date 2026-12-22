@@ -1,11 +1,9 @@
 import 'dart:async';
 import 'dart:collection';
-import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 
 import '../models/backend_access_status.dart';
@@ -19,6 +17,7 @@ import 'ble_service.dart';
 import 'diagnostic_log_service.dart';
 import 'gemini_live_service.dart';
 import 'recording_file_store.dart';
+import 'session_cache_store.dart';
 import 'settings_service.dart';
 
 /// Snapshot of live BLE connection and PCM audio capture health during a recording.
@@ -126,6 +125,7 @@ class SessionManager with WidgetsBindingObserver {
 
   final GeminiLiveService _geminiLive = GeminiLiveService();
   RecordingFileStore _fileStore = RecordingFileStore();
+  SessionCacheStore _cacheStore = SessionCacheStore();
   static const Duration _audioHealthEmitInterval = Duration(milliseconds: 500);
   int _totalRecordedBytes = 0;
   int _receivedPacketCount = 0;
@@ -228,6 +228,17 @@ class SessionManager with WidgetsBindingObserver {
   void setFileStoreForTesting(RecordingFileStore store) {
     _fileStore = store;
   }
+
+  @visibleForTesting
+  void setCacheStoreForTesting(SessionCacheStore store) {
+    _cacheStore = store;
+  }
+
+  @visibleForTesting
+  Future<void> loadLocalSessionsForTesting() => _loadLocalSessions();
+
+  @visibleForTesting
+  Future<void> flushCacheWritesForTesting() => _cacheStore.flushPendingWrites();
 
   @visibleForTesting
   void setRecordingStateForTesting(bool recording, {int elapsedSeconds = 0}) {
@@ -1409,7 +1420,10 @@ class SessionManager with WidgetsBindingObserver {
       if (status.isAuthorized) {
         _cachedSessions = result.data ?? [];
         _sessionsController.add(_cachedSessions);
-        await _persistLocalSessions();
+        await _cacheStore.saveIndex(_cachedSessions);
+        await _cacheStore.pruneDetails(
+          _cachedSessions.map((s) => s.id).toSet(),
+        );
         _setBackendAccessStatus(status);
         return status;
       }
@@ -1433,12 +1447,7 @@ class SessionManager with WidgetsBindingObserver {
   Future<void> clearCachedSessions({BackendAccessStatus? nextStatus}) async {
     _cachedSessions = [];
     _sessionsController.add(_cachedSessions);
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.remove('local_sessions_cache');
-    } catch (e) {
-      debugPrint('[SessionManager] Failed clearing local_sessions_cache: $e');
-    }
+    await _cacheStore.clear();
     if (nextStatus != null) {
       _setBackendAccessStatus(nextStatus);
     } else if (AuthService.instance.isFirebaseConfigured && !AuthService.instance.isSignedIn) {
@@ -1456,14 +1465,24 @@ class SessionManager with WidgetsBindingObserver {
     _saveSessionLocally(session);
   }
 
+  /// Loads full cached session detail (including `segments` and `smartTranscript`)
+  /// from on-device storage for offline viewing.
+  Future<Session?> loadCachedSessionDetail(String sessionId) {
+    return _cacheStore.loadDetail(sessionId);
+  }
+
   /// Deletes a session from backend, local cache, and any queued local WAV file.
-  Future<bool> deleteSession(String sessionId) async {
-    final remoteOk = await ApiClient.instance.deleteSession(sessionId);
+  Future<bool> deleteSession(
+    String sessionId, {
+    @visibleForTesting Future<bool> Function(String sessionId)? deleteRemote,
+  }) async {
+    final remoteOk = await (deleteRemote ?? ApiClient.instance.deleteSession)(sessionId);
     if (!remoteOk) return false;
 
     _cachedSessions.removeWhere((s) => s.id == sessionId);
     _sessionsController.add(_cachedSessions);
-    await _persistLocalSessions();
+    await _cacheStore.saveIndex(_cachedSessions);
+    await _cacheStore.deleteDetail(sessionId);
 
     _pendingUploads = await _fileStore.markUploadComplete(sessionId);
     _pendingUploadsController.add(_pendingUploads);
@@ -1471,29 +1490,26 @@ class SessionManager with WidgetsBindingObserver {
   }
 
   void _saveSessionLocally(Session session) {
-    int idx = _cachedSessions.indexWhere((s) => s.id == session.id);
+    final idx = _cachedSessions.indexWhere((s) => s.id == session.id);
+    final Session? existing = idx >= 0 ? _cachedSessions[idx] : null;
+    if (existing != null && existing.deepEquals(session)) {
+      return;
+    }
+    final indexChanged = existing == null || !existing.metadataEquals(session);
     if (idx >= 0) {
       _cachedSessions[idx] = session;
     } else {
       _cachedSessions.insert(0, session);
     }
     _sessionsController.add(_cachedSessions);
-    _persistLocalSessions();
+    unawaited(_cacheStore.saveDetail(session));
+    if (indexChanged) {
+      unawaited(_cacheStore.saveIndex(_cachedSessions));
+    }
   }
 
   Future<void> _loadLocalSessions() async {
-    final prefs = await SharedPreferences.getInstance();
-    final raw = prefs.getString('local_sessions_cache') ?? '[]';
-    try {
-      final list = jsonDecode(raw) as List<dynamic>;
-      _cachedSessions = list.map((s) => Session.fromJson(s as Map<String, dynamic>)).toList();
-      _sessionsController.add(_cachedSessions);
-    } catch (_) {}
-  }
-
-  Future<void> _persistLocalSessions() async {
-    final prefs = await SharedPreferences.getInstance();
-    final raw = jsonEncode(_cachedSessions.map((s) => s.toJson()).toList());
-    await prefs.setString('local_sessions_cache', raw);
+    _cachedSessions = List<Session>.from(await _cacheStore.loadIndex());
+    _sessionsController.add(_cachedSessions);
   }
 }

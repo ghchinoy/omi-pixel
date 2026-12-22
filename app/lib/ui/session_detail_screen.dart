@@ -46,6 +46,9 @@ class SessionDetailScreen extends StatefulWidget {
   @visibleForTesting
   final String? baseUrlOverride;
 
+  @visibleForTesting
+  final Future<Session?> Function(String sessionId)? sessionDetailFetcher;
+
   const SessionDetailScreen({
     super.key,
     required this.session,
@@ -57,6 +60,7 @@ class SessionDetailScreen extends StatefulWidget {
     this.audioLoader,
     this.tokenProvider,
     this.baseUrlOverride,
+    this.sessionDetailFetcher,
   });
 
   @override
@@ -73,6 +77,7 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
   bool _audioLoading = false;
   String? _audioError;
   bool _detailLoading = false;
+  bool _fetchedFromRemote = false;
   bool _retryingUpload = false;
   final ValueNotifier<double> _positionSecNotifier = ValueNotifier<double>(0.0);
   final ValueNotifier<Set<int>> _activeSegmentIndicesNotifier =
@@ -127,12 +132,17 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
         if (s.id == _session.id) {
           final hadNoAudio = !_session.hasAudio && _session.audioUrl.isEmpty;
           final hadNoSmart = _session.smartTranscript.trim().isEmpty;
-          final merged = (s.smartTranscript.trim().isEmpty && !hadNoSmart)
-              ? s.copyWith(
-                  smartTranscript: _session.smartTranscript,
-                  hasSmartTranscript: true,
-                )
-              : s;
+          final preservedSmart = (s.smartTranscript.trim().isEmpty && !hadNoSmart)
+              ? _session.smartTranscript
+              : s.smartTranscript;
+          final preservedSegments = (s.segments.isEmpty && _session.segments.isNotEmpty)
+              ? _session.segments
+              : s.segments;
+          final merged = s.copyWith(
+            smartTranscript: preservedSmart,
+            hasSmartTranscript: s.hasSmartTranscript || preservedSmart.trim().isNotEmpty,
+            segments: preservedSegments,
+          );
           setState(() {
             _session = merged;
             if (hadNoSmart && merged.smartTranscript.trim().isNotEmpty) {
@@ -151,6 +161,7 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
         }
       }
     });
+    _loadCachedDetailIfNeeded();
     _fetchFullSessionDetail();
     if (widget.playerStateStreamForTesting != null ||
         (widget.positionStreamForTesting != null && widget.audioLoader == null)) {
@@ -165,8 +176,51 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
     _startProcessingPollIfNeeded();
   }
 
+  Future<void> _loadCachedDetailIfNeeded() async {
+    if (_session.segments.isNotEmpty || _session.smartTranscript.trim().isNotEmpty) {
+      return;
+    }
+    final cached = await SessionManager.instance.loadCachedSessionDetail(_session.id);
+    if (!mounted || cached == null || _fetchedFromRemote) return;
+    final hadNoAudio = !_session.hasAudio && _session.audioUrl.isEmpty;
+    final hadNoSmart = _session.smartTranscript.trim().isEmpty;
+    final merged = _session.copyWith(
+      summary: _session.summary.isEmpty && cached.summary.isNotEmpty
+          ? cached.summary
+          : _session.summary,
+      audioUrl: _session.audioUrl.isEmpty && cached.audioUrl.isNotEmpty
+          ? cached.audioUrl
+          : _session.audioUrl,
+      hasAudio: _session.hasAudio || cached.hasAudio,
+      smartTranscript: hadNoSmart && cached.smartTranscript.trim().isNotEmpty
+          ? cached.smartTranscript
+          : _session.smartTranscript,
+      hasSmartTranscript: _session.hasSmartTranscript ||
+          cached.hasSmartTranscript ||
+          cached.smartTranscript.trim().isNotEmpty,
+      segments: _session.segments.isEmpty && cached.segments.isNotEmpty
+          ? cached.segments
+          : _session.segments,
+    );
+    if (!_session.deepEquals(merged)) {
+      setState(() {
+        _session = merged;
+        if (hadNoSmart && merged.smartTranscript.trim().isNotEmpty) {
+          _transcriptView = 'smart';
+        }
+      });
+      _syncActiveSegmentIndices();
+      if (hadNoAudio && (merged.hasAudio || merged.audioUrl.isNotEmpty)) {
+        _initAudio();
+      }
+    }
+  }
+
+  bool get _canFetchDetail =>
+      widget.sessionDetailFetcher != null || ApiClient.instance.isConfigured;
+
   void _startProcessingPollIfNeeded() {
-    if (_session.status != SessionStatus.processing || !ApiClient.instance.isConfigured) {
+    if (_session.status != SessionStatus.processing || !_canFetchDetail) {
       _processingPollTimer?.cancel();
       _processingPollTimer = null;
       return;
@@ -183,7 +237,7 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
   }
 
   Future<void> _fetchFullSessionDetail({bool silent = false}) async {
-    if (!ApiClient.instance.isConfigured) return;
+    if (!_canFetchDetail) return;
 
     // If segments or summary are missing, fetch the full SessionDetail from backend
     if (!silent && (_session.segments.isEmpty || _session.summary.isEmpty || !_session.hasAudio)) {
@@ -193,19 +247,26 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
     }
 
     try {
-      final detailed = await ApiClient.instance.getSession(_session.id);
+      final fetcher = widget.sessionDetailFetcher ?? ApiClient.instance.getSession;
+      final detailed = await fetcher(_session.id);
       if (detailed != null && mounted) {
+        _fetchedFromRemote = true;
+        final changed = !_session.deepEquals(detailed);
         final hadNoAudio = !_session.hasAudio && _session.audioUrl.isEmpty;
         final hadNoSmart = _session.smartTranscript.trim().isEmpty;
-        setState(() {
-          _session = detailed;
-          _detailLoading = false;
-          if (hadNoSmart && detailed.smartTranscript.trim().isNotEmpty) {
-            _transcriptView = 'smart';
-          }
-        });
-        _syncActiveSegmentIndices();
-        SessionManager.instance.updateCachedSession(detailed);
+        if (changed || _detailLoading) {
+          setState(() {
+            _session = detailed;
+            _detailLoading = false;
+            if (hadNoSmart && detailed.smartTranscript.trim().isNotEmpty) {
+              _transcriptView = 'smart';
+            }
+          });
+        }
+        if (changed) {
+          _syncActiveSegmentIndices();
+          SessionManager.instance.updateCachedSession(detailed);
+        }
 
         // If audio became available from detail fetch, initialize audio player
         if (hadNoAudio && (detailed.hasAudio || detailed.audioUrl.isNotEmpty)) {
