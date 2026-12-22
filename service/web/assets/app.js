@@ -1083,6 +1083,7 @@ function renderSpeakerRosterPanel(session, segs, preserveOpenState = false) {
     const talkLabel = sp.turns + " turn" + (sp.turns === 1 ? "" : "s") +
       (sp.talkSeconds > 0 ? " · " + formatDurationShort(sp.talkSeconds) : "");
     const defaultName = "Speaker " + (sp.speakerId + 1);
+    const inputId = "speaker-name-input-" + sp.speakerId;
     rowsHtml +=
       '<div class="speaker-row" data-roster-speaker-id="' + sp.speakerId + '">' +
       '<div class="speaker-row-left">' +
@@ -1090,7 +1091,8 @@ function renderSpeakerRosterPanel(session, segs, preserveOpenState = false) {
       '<lustrous-text variant="body-small" muted>' + escapeHtml(talkLabel) + '</lustrous-text>' +
       '</div>' +
       '<div class="speaker-row-controls">' +
-      '<input type="text" class="speaker-name-input" data-speaker-input="' + sp.speakerId + '" ' +
+      '<label class="speaker-name-label" for="' + inputId + '">Name</label>' +
+      '<input type="text" id="' + inputId + '" class="speaker-name-input" data-speaker-input="' + sp.speakerId + '" ' +
       'value="' + escapeHtml(sp.customLabel) + '" placeholder="' + escapeHtml(defaultName) + '" ' +
       'aria-label="Name for ' + escapeHtml(defaultName) + '" maxlength="80" />' +
       '<lustrous-button class="speaker-save-btn" data-speaker-id="' + sp.speakerId + '" variant="outline" size="s" aria-label="Save name for ' + escapeHtml(sp.displayName) + '">Save</lustrous-button>' +

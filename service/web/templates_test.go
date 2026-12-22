@@ -2301,4 +2301,103 @@ function runBoot(authDisabled) {
 	runNodeScript(t, script)
 }
 
+func TestSpeakerInputContrastAndLabels(t *testing.T) {
+	cssBytes, err := os.ReadFile("assets/app.css")
+	if err != nil {
+		t.Fatalf("os.ReadFile(assets/app.css) error = %v", err)
+	}
+	css := string(cssBytes)
+
+	inputRuleIdx := strings.Index(css, ".speaker-name-input {")
+	if inputRuleIdx == -1 {
+		t.Fatalf("assets/app.css missing .speaker-name-input rule")
+	}
+	inputRuleEnd := strings.Index(css[inputRuleIdx:], "}")
+	if inputRuleEnd == -1 {
+		t.Fatalf("assets/app.css missing closing brace for .speaker-name-input rule")
+	}
+	inputRule := css[inputRuleIdx : inputRuleIdx+inputRuleEnd+1]
+	if strings.Contains(inputRule, "--lustrous-color-outline-variant") {
+		t.Errorf(".speaker-name-input must not use low-contrast --lustrous-color-outline-variant:\n%s", inputRule)
+	}
+	if !strings.Contains(inputRule, "border: 1px solid var(--lustrous-color-outline, #8496ae);") {
+		t.Errorf(".speaker-name-input must use --lustrous-color-outline for borders:\n%s", inputRule)
+	}
+
+	placeholderIdx := strings.Index(css, ".speaker-name-input::placeholder {")
+	if placeholderIdx == -1 {
+		t.Fatalf("assets/app.css missing .speaker-name-input::placeholder rule")
+	}
+	placeholderEnd := strings.Index(css[placeholderIdx:], "}")
+	if placeholderEnd == -1 {
+		t.Fatalf("assets/app.css missing closing brace for .speaker-name-input::placeholder rule")
+	}
+	placeholderRule := css[placeholderIdx : placeholderIdx+placeholderEnd+1]
+	for _, want := range []string{
+		"color: var(--lustrous-color-on-surface-variant, #9aa9be);",
+		"opacity: 1;",
+	} {
+		if !strings.Contains(placeholderRule, want) {
+			t.Errorf(".speaker-name-input::placeholder missing %q:\n%s", want, placeholderRule)
+		}
+	}
+
+	labelIdx := strings.Index(css, ".speaker-name-label {")
+	if labelIdx == -1 {
+		t.Fatalf("assets/app.css missing .speaker-name-label rule")
+	}
+	labelEnd := strings.Index(css[labelIdx:], "}")
+	if labelEnd == -1 {
+		t.Fatalf("assets/app.css missing closing brace for .speaker-name-label rule")
+	}
+	labelRule := css[labelIdx : labelIdx+labelEnd+1]
+	for _, want := range []string{
+		"color: var(--lustrous-color-on-surface-variant, #9aa9be);",
+		"font-size: 0.84rem;",
+		"font-weight: 500;",
+	} {
+		if !strings.Contains(labelRule, want) {
+			t.Errorf(".speaker-name-label missing %q:\n%s", want, labelRule)
+		}
+	}
+
+	inlineScript := extractInlineScript(t)
+	harness := buildHarnessPrefix(inlineScript) + `
+const ctx = createSpaContext();
+const rosterContainer = makeMockElement("speaker-roster-container");
+ctx.elements.set("speaker-roster-container", rosterContainer);
+
+const session = {
+  id: "sess-turns-3",
+  title: "Product Design Review",
+  status: "completed",
+  speaker_labels: {},
+};
+const segments = [
+  { speaker_id: 0, speaker: "Speaker 1", start: 0, end: 12, text: "Hello." },
+  { speaker_id: 1, speaker: "Speaker 2", start: 13, end: 29, text: "World." },
+  { speaker_id: 2, speaker: "Speaker 3", start: 30, end: 46, text: "Review." },
+];
+
+ctx.spa.renderSpeakerRosterPanel(session, segments, false);
+const html = rosterContainer.innerHTML;
+
+for (const [sid, defaultName] of [[0, "Speaker 1"], [1, "Speaker 2"], [2, "Speaker 3"]]) {
+  const inputId = "speaker-name-input-" + sid;
+  const wantLabel = '<label class="speaker-name-label" for="' + inputId + '">Name</label>';
+  const wantInputPrefix = '<input type="text" id="' + inputId + '" class="speaker-name-input" data-speaker-input="' + sid + '" ';
+  const wantAria = 'aria-label="Name for ' + defaultName + '"';
+
+  const labelPos = html.indexOf(wantLabel);
+  const inputPos = html.indexOf(wantInputPrefix);
+  assert.notEqual(labelPos, -1, "missing explicit label for speaker " + sid);
+  assert.notEqual(inputPos, -1, "missing input with stable id for speaker " + sid);
+  assert.equal(labelPos + wantLabel.length, inputPos, "label must immediately precede input for speaker " + sid);
+  assert.ok(html.includes(wantAria), "input must preserve aria-label for " + defaultName);
+}
+`
+	runNodeScript(t, harness)
+}
+
+
 
