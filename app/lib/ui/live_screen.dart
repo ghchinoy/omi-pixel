@@ -9,6 +9,7 @@ import '../services/session_manager.dart';
 import '../theme/lustrous_theme.dart';
 import 'session_detail_screen.dart';
 import 'widgets/live_status_dot.dart';
+import 'widgets/lustrous_action_button.dart';
 
 class LiveScreen extends StatefulWidget {
   static bool isActive = false;
@@ -489,40 +490,44 @@ class _LiveScreenState extends State<LiveScreen> {
                               children: [
                                 LiveStatusDot(isDisconnected: isDisconnected),
                                 const SizedBox(width: 8),
-                                StreamBuilder<LiveTranscriptionState>(
-                                  stream: SessionManager.instance.liveTranscriptionStateStream,
-                                  initialData: SessionManager.instance.currentLiveTranscriptionState,
-                                  builder: (context, liveSnap) {
-                                    final liveState = liveSnap.data ?? LiveTranscriptionState.connected;
-                                    final String label;
-                                    switch (liveState) {
-                                      case LiveTranscriptionState.connecting:
-                                        label = 'Connecting live preview…';
-                                        break;
-                                      case LiveTranscriptionState.reconnecting:
-                                        label = 'Live preview reconnecting…';
-                                        break;
-                                      case LiveTranscriptionState.paused:
-                                        label = 'Live preview paused';
-                                        break;
-                                      case LiveTranscriptionState.authError:
-                                        label = 'Live preview blocked (auth required)';
-                                        break;
-                                      case LiveTranscriptionState.disabled:
-                                        label = 'Gemini Transcribe Live 1 (offline)';
-                                        break;
-                                      case LiveTranscriptionState.connected:
-                                        label = 'Gemini Transcribe Live 1';
-                                        break;
-                                    }
-                                    return Text(
-                                      label,
-                                      style: theme.textTheme.bodySmall?.copyWith(
-                                        color: theme.colorScheme.onSurfaceVariant,
-                                        fontWeight: FontWeight.w500,
-                                      ),
-                                    );
-                                  },
+                                Flexible(
+                                  child: StreamBuilder<LiveTranscriptionState>(
+                                    stream: SessionManager.instance.liveTranscriptionStateStream,
+                                    initialData: SessionManager.instance.currentLiveTranscriptionState,
+                                    builder: (context, liveSnap) {
+                                      final liveState = liveSnap.data ?? LiveTranscriptionState.connected;
+                                      final String label;
+                                      switch (liveState) {
+                                        case LiveTranscriptionState.connecting:
+                                          label = 'Connecting live preview…';
+                                          break;
+                                        case LiveTranscriptionState.reconnecting:
+                                          label = 'Live preview reconnecting…';
+                                          break;
+                                        case LiveTranscriptionState.paused:
+                                          label = 'Live preview paused';
+                                          break;
+                                        case LiveTranscriptionState.authError:
+                                          label = 'Live preview blocked (auth required)';
+                                          break;
+                                        case LiveTranscriptionState.disabled:
+                                          label = 'Gemini Transcribe Live 1 (offline)';
+                                          break;
+                                        case LiveTranscriptionState.connected:
+                                          label = 'Gemini Transcribe Live 1';
+                                          break;
+                                      }
+                                      return Text(
+                                        label,
+                                        textAlign: TextAlign.center,
+                                        softWrap: true,
+                                        style: theme.textTheme.bodySmall?.copyWith(
+                                          color: theme.colorScheme.onSurfaceVariant,
+                                          fontWeight: FontWeight.w500,
+                                        ),
+                                      );
+                                    },
+                                  ),
                                 ),
                               ],
                             ),
@@ -539,11 +544,15 @@ class _LiveScreenState extends State<LiveScreen> {
                                 children: [
                                   Icon(pillIcon, size: 14, color: pillColor),
                                   const SizedBox(width: 6),
-                                  Text(
-                                    pillText,
-                                    style: theme.textTheme.labelSmall?.copyWith(
-                                      color: pillColor,
-                                      fontWeight: FontWeight.w600,
+                                  Flexible(
+                                    child: Text(
+                                      pillText,
+                                      textAlign: TextAlign.center,
+                                      softWrap: true,
+                                      style: theme.textTheme.labelSmall?.copyWith(
+                                        color: pillColor,
+                                        fontWeight: FontWeight.w600,
+                                      ),
                                     ),
                                   ),
                                 ],
@@ -572,31 +581,35 @@ class _LiveScreenState extends State<LiveScreen> {
 
                       if (transcript.isEmpty) {
                         return Center(
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                Icons.mic_none,
-                                size: 48,
-                                color: lustrous.subtleIcon,
-                              ),
-                              const SizedBox(height: 12),
-                              Text(
-                                'Listening via Omi device...',
-                                style: TextStyle(
-                                  color: theme.colorScheme.onSurfaceVariant,
-                                  fontSize: 16,
+                          child: SingleChildScrollView(
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.mic_none,
+                                  size: 48,
+                                  color: lustrous.subtleIcon,
                                 ),
-                              ),
-                              const SizedBox(height: 4),
-                              Text(
-                                'Speech will appear live in real-time',
-                                style: TextStyle(
-                                  color: lustrous.subtleText,
-                                  fontSize: 13,
+                                const SizedBox(height: 12),
+                                Text(
+                                  'Listening via Omi device...',
+                                  textAlign: TextAlign.center,
+                                  style: TextStyle(
+                                    color: theme.colorScheme.onSurfaceVariant,
+                                    fontSize: 16,
+                                  ),
                                 ),
-                              ),
-                            ],
+                                const SizedBox(height: 4),
+                                Text(
+                                  'Speech will appear live in real-time',
+                                  textAlign: TextAlign.center,
+                                  style: TextStyle(
+                                    color: lustrous.subtleText,
+                                    fontSize: 13,
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
                         );
                       }
@@ -646,32 +659,16 @@ class _LiveScreenState extends State<LiveScreen> {
                   color: theme.colorScheme.surface,
                   border: Border(top: BorderSide(color: theme.colorScheme.outlineVariant)),
                 ),
-                child: SizedBox(
-                  width: double.infinity,
-                  height: 56,
-                  child: FilledButton.icon(
-                    style: LustrousTheme.destructiveButtonStyle(
-                      context,
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(16),
-                      ),
-                    ),
-                    onPressed: _stopping ? null : _stopAndProcess,
-                    icon: _stopping
-                        ? SizedBox(
-                            width: 20,
-                            height: 20,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2,
-                              color: theme.colorScheme.onError,
-                            ),
-                          )
-                        : const Icon(Icons.stop),
-                    label: Text(
-                      _stopping ? 'Saving Recording...' : 'Finish Recording & Diarize',
-                      style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-                    ),
-                  ),
+                child: LustrousActionButton(
+                  minHeight: 56,
+                  destructive: true,
+                  loading: _stopping,
+                  borderRadius: 16,
+                  spinnerSize: 20,
+                  onPressed: _stopping ? null : _stopAndProcess,
+                  icon: const Icon(Icons.stop),
+                  label: _stopping ? 'Saving Recording...' : 'Finish Recording & Diarize',
+                  labelStyle: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
                 ),
               ),
             ],
