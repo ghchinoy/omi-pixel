@@ -2046,7 +2046,7 @@ function renderDuplicateDialogHeader(badgesHtml = "") {
     '<lustrous-text id="dup-dialog-title" variant="title-large" heading="2">Compare Duplicate Recordings</lustrous-text>' +
     badgesHtml +
     '</lustrous-flex>' +
-    '<lustrous-button id="dup-close-btn" variant="ghost" size="s">Close</lustrous-button>' +
+    '<lustrous-button id="dup-close-btn" variant="on-surface-variant" size="s">Close</lustrous-button>' +
     '</lustrous-flex>'
   );
 }
@@ -2076,8 +2076,10 @@ async function openDuplicateCompareModal(idA, idB, reason) {
       apiFetch("/api/sessions/" + idA),
       apiFetch("/api/sessions/" + idB),
     ]);
+    if (!dialog.open) return;
     renderDuplicateCompareContent(dialog, a, b, reason);
   } catch (e) {
+    if (!dialog.open) return;
     content.innerHTML =
       '<div class="dup-dialog-inner">' +
       renderDuplicateDialogHeader() +

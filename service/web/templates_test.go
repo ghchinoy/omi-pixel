@@ -2656,10 +2656,18 @@ func TestAccessibleLabelsDialogAudioAndCompareButtons(t *testing.T) {
   );
   const loadingCloseBtn = content.querySelector("#dup-close-btn");
   assert.ok(loadingCloseBtn, "loading state must render #dup-close-btn");
+  assert.equal(
+    loadingCloseBtn.getAttribute("variant"),
+    "on-surface-variant",
+    "#dup-close-btn must use Lustrous 0.3.1 on-surface-variant token"
+  );
+  const appLiveRegion = ctx.document.getElementById("app-live-region");
+  const dupLiveRegion = ctx.document.getElementById("dup-live-region");
+  appLiveRegion.setAttribute("message", "");
   loadingCloseBtn.dispatchEvent("click");
   assert.equal(dialog.open, false, "clicking #dup-close-btn in loading state must close dialog");
 
-  // Unblock loading promise so it settles cleanly
+  // Unblock loading promise after closing mid-load: must not render or announce late status
   resolvePendingFetch({
     ok: true,
     status: 200,
@@ -2673,6 +2681,44 @@ func TestAccessibleLabelsDialogAudioAndCompareButtons(t *testing.T) {
     }),
   });
   await loadingRun;
+  assert.equal(
+    content.querySelector("#dup-audio-a"),
+    null,
+    "closing dialog mid-load must prevent late loaded content render"
+  );
+  assert.equal(
+    appLiveRegion.getAttribute("message"),
+    "",
+    "closing dialog mid-load must not emit late live-region announcement on resolve"
+  );
+  assert.equal(
+    dupLiveRegion.getAttribute("message"),
+    "",
+    "closing dialog mid-load must keep modal live region cleared on resolve"
+  );
+
+  // Mid-load rejection after closing must also skip error render and late live-region announcement
+  let rejectPendingFetch;
+  const failingPendingPromise = new Promise((_, reject) => {
+    rejectPendingFetch = reject;
+  });
+  ctx.setFetchImpl(async () => failingPendingPromise);
+  const failingLoadingRun = ctx.spa.openDuplicateCompareModal("s-special-a", "s-special-b", "Exact duplicate audio");
+  appLiveRegion.setAttribute("message", "");
+  content.querySelector("#dup-close-btn").dispatchEvent("click");
+  assert.equal(dialog.open, false, "dialog should close during failing load");
+  rejectPendingFetch(new Error("network aborted"));
+  await failingLoadingRun;
+  assert.equal(
+    content.innerHTML.includes("Failed to load comparison"),
+    false,
+    "closing dialog mid-load must prevent late error banner render"
+  );
+  assert.equal(
+    appLiveRegion.getAttribute("message"),
+    "",
+    "closing dialog mid-load must not emit late live-region announcement on reject"
+  );
 
   // Error state
   ctx.setFetchImpl(async () => ({ ok: false, status: 500, json: async () => ({}) }));
