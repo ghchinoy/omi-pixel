@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:omi_pixel/theme/lustrous_theme.dart';
+import 'package:omi_pixel/ui/widgets/accessible_status_banner.dart';
 import 'package:omi_pixel/ui/widgets/live_status_dot.dart';
 
 double _linearizeChannel(double channel) {
@@ -494,6 +495,28 @@ void main() {
         );
         expect(transformAfter.transform.storage[0], closeTo(1.0, 0.001));
       });
+      testWidgets('$mode AccessibleStatusBanner meets WCAG 2.2 AA contrast for all tones', (tester) async {
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: theme,
+            home: Scaffold(
+              body: Builder(
+                builder: (context) {
+                  for (final tone in AccessibleStatusTone.values) {
+                    final colors = AccessibleStatusBanner.resolveColors(context, tone);
+                    expect(
+                      contrastRatio(colors.foreground, colors.background),
+                      greaterThanOrEqualTo(4.5),
+                      reason: '$mode AccessibleStatusBanner(${tone.name}) foreground contrast failed SC 1.4.3',
+                    );
+                  }
+                  return const SizedBox.shrink();
+                },
+              ),
+            ),
+          ),
+        );
+      });
     }
   });
 
@@ -502,6 +525,7 @@ void main() {
       'lib/ui/home_screen.dart',
       'lib/ui/live_screen.dart',
       'lib/ui/session_detail_screen.dart',
+      'lib/ui/widgets/accessible_status_banner.dart',
     ];
     final forbiddenPattern = RegExp(r'\bColors\.(grey|red|orange|amber)\b');
     final violations = <String>[];

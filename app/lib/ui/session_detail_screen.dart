@@ -15,6 +15,7 @@ import '../services/session_manager.dart';
 import '../services/settings_service.dart';
 import '../theme/lustrous_theme.dart';
 import 'widgets/accessible_audio_scrubber.dart';
+import 'widgets/accessible_status_banner.dart';
 import 'widgets/transcript_segment_tile.dart';
 
 class SessionDetailScreen extends StatefulWidget {
@@ -557,49 +558,20 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
               if (isActivelyDiarizing || session.status == SessionStatus.processing) {
                 return Padding(
                   padding: const EdgeInsets.only(top: 12.0),
-                  child: Card(
-                    color: theme.colorScheme.primaryContainer.withValues(alpha: 0.25),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(12),
-                      side: BorderSide(color: theme.colorScheme.primary.withValues(alpha: 0.45)),
-                    ),
-                    child: Padding(
-                      padding: const EdgeInsets.all(14.0),
-                      child: Row(
-                        children: [
-                          SizedBox(
-                            width: 18,
-                            height: 18,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2,
-                              color: theme.colorScheme.primary,
-                            ),
-                          ),
-                          const SizedBox(width: 12),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  'Diarizing in Background…',
-                                  style: theme.textTheme.titleSmall?.copyWith(
-                                    color: theme.colorScheme.primary,
-                                    fontWeight: FontWeight.bold,
-                                  ),
-                                ),
-                                const SizedBox(height: 2),
-                                Text(
-                                  'Gemini Transcribe 1 is separating speakers and summarizing. This view updates automatically.',
-                                  style: theme.textTheme.bodySmall?.copyWith(
-                                    color: theme.colorScheme.onSurfaceVariant,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ],
+                  child: AccessibleStatusBanner(
+                    tone: AccessibleStatusTone.info,
+                    padding: const EdgeInsets.all(14.0),
+                    leading: SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: theme.colorScheme.onSurfaceVariant,
                       ),
                     ),
+                    title: 'Diarizing in Background…',
+                    message:
+                        'Gemini Transcribe 1 is separating speakers and summarizing. This view updates automatically.',
                   ),
                 );
               }
@@ -611,59 +583,27 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
                   if (pendingItem == null) return const SizedBox.shrink();
                   return Padding(
                     padding: const EdgeInsets.only(top: 12.0),
-                    child: Card(
-                      color: lustrous.warningContainer.withValues(alpha: 0.45),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(12),
-                        side: BorderSide(color: lustrous.warning.withValues(alpha: 0.5)),
-                      ),
-                      child: Padding(
-                        padding: const EdgeInsets.all(14.0),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Row(
-                              children: [
-                                Icon(Icons.cloud_upload_outlined, color: lustrous.warning, size: 18),
-                                const SizedBox(width: 8),
-                                Expanded(
-                                  child: Text(
-                                    'Audio saved on device — upload pending',
-                                    style: theme.textTheme.titleSmall?.copyWith(
-                                      color: lustrous.onWarningContainer,
-                                      fontWeight: FontWeight.bold,
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ),
-                            if (pendingItem.lastError != null && pendingItem.lastError!.isNotEmpty) ...[
-                              const SizedBox(height: 6),
-                              Text(
-                                pendingItem.lastError!,
-                                style: theme.textTheme.bodySmall?.copyWith(
-                                  color: theme.colorScheme.onSurfaceVariant,
-                                ),
-                              ),
-                            ],
-                            const SizedBox(height: 10),
-                            Align(
-                              alignment: Alignment.centerRight,
-                              child: FilledButton.tonalIcon(
-                                onPressed: _retryingUpload ? null : _retrySessionUpload,
-                                icon: _retryingUpload
-                                    ? const SizedBox(
-                                        width: 14,
-                                        height: 14,
-                                        child: CircularProgressIndicator(strokeWidth: 2),
-                                      )
-                                    : const Icon(Icons.refresh, size: 16),
-                                label: Text(_retryingUpload ? 'Uploading...' : 'Retry Upload'),
-                              ),
-                            ),
-                          ],
+                    child: AccessibleStatusBanner(
+                      tone: AccessibleStatusTone.warning,
+                      padding: const EdgeInsets.all(14.0),
+                      icon: Icons.cloud_upload_outlined,
+                      title: 'Audio saved on device — upload pending',
+                      message: (pendingItem.lastError != null && pendingItem.lastError!.isNotEmpty)
+                          ? pendingItem.lastError!
+                          : null,
+                      actions: [
+                        FilledButton.tonalIcon(
+                          onPressed: _retryingUpload ? null : _retrySessionUpload,
+                          icon: _retryingUpload
+                              ? const SizedBox(
+                                  width: 14,
+                                  height: 14,
+                                  child: CircularProgressIndicator(strokeWidth: 2),
+                                )
+                              : const Icon(Icons.refresh, size: 16),
+                          label: Text(_retryingUpload ? 'Uploading...' : 'Retry Upload'),
                         ),
-                      ),
+                      ],
                     ),
                   );
                 },
@@ -720,26 +660,19 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
                     ),
                     if (_audioError != null && !_audioLoading) ...[
                       const SizedBox(height: 8),
-                      Row(
-                        crossAxisAlignment: CrossAxisAlignment.center,
-                        children: [
-                          Expanded(
-                            child: Text(
-                              _audioError!,
-                              style: theme.textTheme.bodySmall?.copyWith(
-                                color: lustrous.onDangerContainer,
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 12),
-                          FilledButton.tonalIcon(
-                            onPressed: _audioLoading
-                                ? null
-                                : () => _initAudio(forceRefreshToken: true),
-                            icon: const Icon(Icons.refresh, size: 16),
-                            label: const Text('Retry'),
-                          ),
-                        ],
+                      AccessibleStatusBanner(
+                        tone: AccessibleStatusTone.danger,
+                        showIcon: false,
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                        borderRadius: BorderRadius.circular(8),
+                        message: _audioError!,
+                        trailing: FilledButton.tonalIcon(
+                          onPressed: _audioLoading
+                              ? null
+                              : () => _initAudio(forceRefreshToken: true),
+                          icon: const Icon(Icons.refresh, size: 16),
+                          label: const Text('Retry'),
+                        ),
                       ),
                     ],
                     if (_audioAvailable) ...[
@@ -909,10 +842,14 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
                     ),
                     if (_detailLoading) ...[
                       const SizedBox(width: 8),
-                      const SizedBox(
-                        width: 14,
-                        height: 14,
-                        child: CircularProgressIndicator(strokeWidth: 2),
+                      Semantics(
+                        liveRegion: true,
+                        label: 'Loading speaker diarization',
+                        child: const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        ),
                       ),
                     ],
                   ],

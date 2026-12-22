@@ -12,6 +12,7 @@ import '../services/session_manager.dart';
 import '../services/settings_service.dart';
 import '../theme/lustrous_theme.dart';
 import 'home_screen.dart';
+import 'widgets/accessible_status_banner.dart';
 import 'widgets/step_progress_pill.dart';
 
 /// Guided two-step first-launch setup wizard.
@@ -53,6 +54,7 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
   bool _connecting = false;
   bool _signingIn = false;
   bool _verifyingAccess = false;
+  String? _urlValidationError;
   String? _step1Error;
   String? _step2Error;
   BackendAccessStatus? _accessStatus;
@@ -96,7 +98,8 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
     final rawUrl = _urlController.text.trim();
     if (rawUrl.isEmpty) {
       setState(() {
-        _step1Error = 'Please enter your Cloud Run or local backend URL.';
+        _urlValidationError = 'Please enter your Cloud Run or local backend URL.';
+        _step1Error = null;
       });
       return;
     }
@@ -104,7 +107,8 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
     final validation = BackendUrlValidator.validate(rawUrl);
     if (!validation.isValid || validation.normalizedUrl == null) {
       setState(() {
-        _step1Error = validation.errorMessage ?? 'Enter a valid https:// backend URL.';
+        _urlValidationError = validation.errorMessage ?? 'Enter a valid https:// backend URL.';
+        _step1Error = null;
       });
       return;
     }
@@ -112,6 +116,7 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
 
     setState(() {
       _connecting = true;
+      _urlValidationError = null;
       _step1Error = null;
     });
 
@@ -410,6 +415,11 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
           keyboardType: TextInputType.url,
           autocorrect: false,
           textInputAction: TextInputAction.done,
+          onChanged: (_) {
+            if (_urlValidationError != null) {
+              setState(() => _urlValidationError = null);
+            }
+          },
           onSubmitted: (_) {
             if (!_connecting) _handleConnectBackend();
           },
@@ -420,34 +430,17 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
                 ? 'Use http://localhost:8080 for local make run-local-noauth'
                 : 'Use an https:// URL for your Cloud Run backend',
             helperMaxLines: 2,
+            errorText: _urlValidationError,
+            errorMaxLines: 3,
             border: const OutlineInputBorder(),
             prefixIcon: const Icon(Icons.cloud),
           ),
         ),
         if (_step1Error != null) ...[
           const SizedBox(height: 12),
-          Container(
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: lustrous.dangerContainer.withValues(alpha: 0.5),
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: lustrous.danger.withValues(alpha: 0.5)),
-            ),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Icon(Icons.error_outline, size: 18, color: lustrous.danger),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    _step1Error!,
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      color: lustrous.onDangerContainer,
-                    ),
-                  ),
-                ),
-              ],
-            ),
+          AccessibleStatusBanner(
+            tone: AccessibleStatusTone.danger,
+            message: _step1Error!,
           ),
         ],
         const SizedBox(height: 20),
@@ -530,17 +523,9 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
         ),
         if (_step2Error != null) ...[
           const SizedBox(height: 12),
-          Container(
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: lustrous.dangerContainer.withValues(alpha: 0.5),
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: lustrous.danger.withValues(alpha: 0.5)),
-            ),
-            child: Text(
-              _step2Error!,
-              style: theme.textTheme.bodySmall?.copyWith(color: lustrous.onDangerContainer),
-            ),
+          AccessibleStatusBanner(
+            tone: AccessibleStatusTone.danger,
+            message: _step2Error!,
           ),
         ],
         const SizedBox(height: 20),
@@ -600,114 +585,92 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Card(
-          color: lustrous.dangerContainer.withValues(alpha: 0.35),
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(16),
-            side: BorderSide(color: lustrous.danger.withValues(alpha: 0.6)),
-          ),
-          child: Padding(
-            padding: const EdgeInsets.all(20.0),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Icon(
-                  isForbidden ? Icons.gpp_bad_outlined : Icons.lock_outline,
-                  size: 48,
-                  color: lustrous.danger,
-                ),
-                const SizedBox(height: 12),
-                Text(
-                  isForbidden ? 'Access Denied' : 'Authentication Required',
-                  style: theme.textTheme.headlineSmall?.copyWith(
-                    fontWeight: FontWeight.bold,
-                    color: lustrous.onDangerContainer,
-                  ),
-                  textAlign: TextAlign.center,
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  isForbidden
-                      ? 'Your account (${email.isNotEmpty ? email : 'signed-in user'}) is authenticated, '
-                          'but is not on the authorized users allowlist.'
-                      : (status.message ??
-                          'Your backend rejected the authentication token (HTTP 401). Sign in again or retry verification.'),
-                  style: theme.textTheme.bodyMedium?.copyWith(
-                    color: theme.colorScheme.onSurface,
-                  ),
-                  textAlign: TextAlign.center,
-                ),
-                if (isForbidden) ...[
-                  const SizedBox(height: 16),
-                  Text(
-                    'Run this command from your omi-pixel checkout to authorize your account:',
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      color: theme.colorScheme.onSurfaceVariant,
+        AccessibleStatusBanner(
+          tone: AccessibleStatusTone.danger,
+          centered: true,
+          padding: const EdgeInsets.all(20.0),
+          borderRadius: BorderRadius.circular(16),
+          icon: isForbidden ? Icons.gpp_bad_outlined : Icons.lock_outline,
+          title: isForbidden ? 'Access Denied' : 'Authentication Required',
+          message: isForbidden
+              ? 'Your account (${email.isNotEmpty ? email : 'signed-in user'}) is authenticated, '
+                  'but is not on the authorized users allowlist.'
+              : (status.message ??
+                  'Your backend rejected the authentication token (HTTP 401). Sign in again or retry verification.'),
+          body: isForbidden
+              ? Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    const SizedBox(height: 6),
+                    Text(
+                      'Run this command from your omi-pixel checkout to authorize your account:',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: lustrous.onDangerContainer,
+                      ),
+                      textAlign: TextAlign.center,
                     ),
-                    textAlign: TextAlign.center,
-                  ),
-                  const SizedBox(height: 8),
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                    decoration: BoxDecoration(
-                      color: theme.colorScheme.surfaceContainerHighest,
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(color: theme.colorScheme.outlineVariant),
-                    ),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: SelectableText(
-                            command,
-                            style: const TextStyle(
-                              fontFamily: 'monospace',
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w600,
+                    const SizedBox(height: 8),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                      decoration: BoxDecoration(
+                        color: theme.colorScheme.surfaceContainerHighest,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: theme.colorScheme.outlineVariant),
+                      ),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: SelectableText(
+                              command,
+                              style: const TextStyle(
+                                fontFamily: 'monospace',
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                              ),
                             ),
                           ),
-                        ),
-                        IconButton(
-                          icon: const Icon(Icons.copy, size: 18),
-                          tooltip: 'Copy allowlist command',
-                          onPressed: () => _copyAuthorizeCommand(command),
-                        ),
-                      ],
+                          IconButton(
+                            icon: const Icon(Icons.copy, size: 18),
+                            tooltip: 'Copy allowlist command',
+                            onPressed: () => _copyAuthorizeCommand(command),
+                          ),
+                        ],
+                      ),
                     ),
-                  ),
-                ],
-                const SizedBox(height: 20),
-                SizedBox(
-                  height: 46,
-                  child: FilledButton.icon(
-                    onPressed: busy
-                        ? null
-                        : () async {
-                            final ok = await _verifyBackendAccess();
-                            if (ok && mounted) {
-                              _finishToHome();
-                            }
-                          },
-                    icon: _verifyingAccess
-                        ? const SizedBox(
-                            width: 16,
-                            height: 16,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        : const Icon(Icons.refresh),
-                    label: Text(
-                      _verifyingAccess ? 'Verifying...' : 'Retry Verification',
-                    ),
-                  ),
+                  ],
+                )
+              : null,
+          actionsVertical: true,
+          actions: [
+            SizedBox(
+              height: 46,
+              child: FilledButton.icon(
+                onPressed: busy
+                    ? null
+                    : () async {
+                        final ok = await _verifyBackendAccess();
+                        if (ok && mounted) {
+                          _finishToHome();
+                        }
+                      },
+                icon: _verifyingAccess
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.refresh),
+                label: Text(
+                  _verifyingAccess ? 'Verifying...' : 'Retry Verification',
                 ),
-                const SizedBox(height: 10),
-                OutlinedButton.icon(
-                  onPressed: busy ? null : _handleSignOutFromStep2,
-                  icon: const Icon(Icons.logout, size: 18),
-                  label: const Text('Sign Out'),
-                ),
-              ],
+              ),
             ),
-          ),
+            OutlinedButton.icon(
+              onPressed: busy ? null : _handleSignOutFromStep2,
+              icon: const Icon(Icons.logout, size: 18),
+              label: const Text('Sign Out'),
+            ),
+          ],
         ),
         const SizedBox(height: 12),
         Row(

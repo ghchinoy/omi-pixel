@@ -6,16 +6,21 @@ import 'package:http/http.dart' as http;
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'package:omi_pixel/models/backend_access_status.dart';
 import 'package:omi_pixel/models/segment.dart';
 import 'package:omi_pixel/models/session.dart';
 import 'package:omi_pixel/services/auth_service.dart';
+import 'package:omi_pixel/services/gemini_live_service.dart';
 import 'package:omi_pixel/services/session_manager.dart';
 import 'package:omi_pixel/services/settings_service.dart';
 import 'package:omi_pixel/theme/lustrous_theme.dart';
 import 'package:omi_pixel/ui/home_screen.dart';
+import 'package:omi_pixel/ui/live_screen.dart';
 import 'package:omi_pixel/ui/session_detail_screen.dart';
+import 'package:omi_pixel/ui/settings_screen.dart';
 import 'package:omi_pixel/ui/setup_wizard_screen.dart';
 import 'package:omi_pixel/ui/widgets/accessible_audio_scrubber.dart';
+import 'package:omi_pixel/ui/widgets/accessible_status_banner.dart';
 import 'package:omi_pixel/ui/widgets/selectable_option_card.dart';
 import 'package:omi_pixel/ui/widgets/step_progress_pill.dart';
 import 'package:omi_pixel/ui/widgets/transcript_segment_tile.dart';
@@ -627,6 +632,364 @@ void main() {
       );
 
       handle.dispose();
+    });
+  });
+
+  group('AccessibleStatusBanner semantics', () {
+    testWidgets('exposes isLiveRegion on all tone variants with decorative icon excluded', (
+      WidgetTester tester,
+    ) async {
+      final SemanticsHandle handle = tester.ensureSemantics();
+      try {
+        for (final tone in AccessibleStatusTone.values) {
+          await tester.pumpWidget(
+            _wrapWithApp(
+              AccessibleStatusBanner(
+                key: ValueKey(tone),
+                tone: tone,
+                message: 'Status message for ${tone.name}',
+              ),
+            ),
+          );
+
+          final node = tester.getSemantics(find.byType(AccessibleStatusBanner));
+          expect(
+            node,
+            matchesSemantics(
+              label: 'Status message for ${tone.name}',
+              isLiveRegion: true,
+            ),
+            reason: 'Expected AccessibleStatusBanner(${tone.name}) to expose liveRegion',
+          );
+
+          expect(
+            find.ancestor(
+              of: find.descendant(
+                of: find.byType(AccessibleStatusBanner),
+                matching: find.byType(Icon),
+              ),
+              matching: find.byType(ExcludeSemantics),
+            ),
+            findsOneWidget,
+          );
+        }
+      } finally {
+        handle.dispose();
+      }
+    });
+
+    testWidgets('keeps interactive actions and trailing buttons focusable outside the live-region summary', (
+      WidgetTester tester,
+    ) async {
+      final SemanticsHandle handle = tester.ensureSemantics();
+      try {
+        var actionTapped = 0;
+        var trailingTapped = 0;
+
+        await tester.pumpWidget(
+          _wrapWithApp(
+            AccessibleStatusBanner(
+              tone: AccessibleStatusTone.danger,
+              title: 'Access Denied',
+              message: 'Your account is not allowlisted.',
+              trailing: TextButton(
+                onPressed: () => trailingTapped++,
+                child: const Text('Help'),
+              ),
+              actions: [
+                FilledButton(
+                  onPressed: () => actionTapped++,
+                  child: const Text('Retry'),
+                ),
+              ],
+            ),
+          ),
+        );
+
+        final liveSummaryFinder = find.descendant(
+          of: find.byType(AccessibleStatusBanner),
+          matching: find.byWidgetPredicate(
+            (w) => w is Semantics && w.properties.liveRegion == true,
+          ),
+        );
+        expect(liveSummaryFinder, findsOneWidget);
+
+        final summaryNode = tester.getSemantics(liveSummaryFinder);
+        expect(
+          summaryNode,
+          matchesSemantics(
+            label: 'Access Denied\nYour account is not allowlisted.',
+            isLiveRegion: true,
+          ),
+        );
+
+        final retryNode = tester.getSemantics(find.widgetWithText(FilledButton, 'Retry'));
+        expect(retryNode.getSemanticsData().flagsCollection.isLiveRegion, isFalse);
+
+        final helpNode = tester.getSemantics(find.widgetWithText(TextButton, 'Help'));
+        expect(helpNode.getSemanticsData().flagsCollection.isLiveRegion, isFalse);
+
+        await tester.tap(find.text('Retry'));
+        await tester.tap(find.text('Help'));
+        await tester.pump();
+        expect(actionTapped, 1);
+        expect(trailingTapped, 1);
+      } finally {
+        handle.dispose();
+      }
+    });
+  });
+
+  group('URL InputDecoration.errorText and screen live-region semantics', () {
+    testWidgets('SetupWizardScreen binds URL validation errors to InputDecoration.errorText and uses liveRegion for backend errors', (
+      WidgetTester tester,
+    ) async {
+      final SemanticsHandle handle = tester.ensureSemantics();
+      try {
+        SharedPreferences.setMockInitialValues({});
+        await SettingsService.instance.init();
+        AuthService.instance.resetForTesting();
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: LustrousTheme.light(),
+            home: SetupWizardScreen(
+              httpGet: (_) async => throw Exception('Connection refused'),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        // 1. Empty URL -> InputDecoration.errorText (not detached banner)
+        await tester.tap(find.text('Connect & Continue'));
+        await tester.pumpAndSettle();
+
+        var field = tester.widget<TextField>(find.byType(TextField));
+        expect(field.decoration?.errorText, isNotNull);
+        expect(field.decoration?.errorText, contains('Please enter'));
+        expect(field.decoration?.errorMaxLines, 3);
+        expect(find.byType(AccessibleStatusBanner), findsNothing);
+
+        // 2. Non-HTTPS URL -> InputDecoration.errorText
+        await tester.enterText(find.byType(TextField), 'http://backend.example.invalid');
+        await tester.pump();
+        // Editing clears prior errorText
+        field = tester.widget<TextField>(find.byType(TextField));
+        expect(field.decoration?.errorText, isNull);
+
+        await tester.tap(find.text('Connect & Continue'));
+        await tester.pumpAndSettle();
+
+        field = tester.widget<TextField>(find.byType(TextField));
+        expect(field.decoration?.errorText, contains('https://'));
+        expect(find.byType(AccessibleStatusBanner), findsNothing);
+
+        // 3. Valid HTTPS URL that fails network check -> AccessibleStatusBanner with liveRegion
+        await tester.enterText(find.byType(TextField), 'https://unreachable.run.app');
+        await tester.tap(find.text('Connect & Continue'));
+        await tester.pumpAndSettle();
+
+        field = tester.widget<TextField>(find.byType(TextField));
+        expect(field.decoration?.errorText, isNull);
+        expect(find.byType(AccessibleStatusBanner), findsOneWidget);
+        expect(
+          tester.getSemantics(find.byType(AccessibleStatusBanner))
+              .getSemanticsData()
+              .flagsCollection
+              .isLiveRegion,
+          isTrue,
+        );
+      } finally {
+        handle.dispose();
+      }
+    });
+
+    testWidgets('SettingsScreen separates URL InputDecoration.errorText from async AccessibleStatusBanner', (
+      WidgetTester tester,
+    ) async {
+      final SemanticsHandle handle = tester.ensureSemantics();
+      try {
+        SharedPreferences.setMockInitialValues({});
+        await SettingsService.instance.init();
+        AuthService.instance.resetForTesting();
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: LustrousTheme.light(),
+            home: SettingsScreen(
+              httpGet: (Uri uri) async {
+                if (uri.path.endsWith('/api/health')) {
+                  return http.Response(
+                    jsonEncode({'status': 'ok', 'service': 'omi-pixel', 'version': '0.5.5'}),
+                    200,
+                  );
+                }
+                if (uri.path.endsWith('/api/client-config')) {
+                  return http.Response(jsonEncode({'auth_disabled': true}), 200);
+                }
+                return http.Response('not found', 404);
+              },
+            ),
+          ),
+        );
+        await tester.pump();
+
+        // 1. Empty URL on Test Connection -> InputDecoration.errorText
+        await tester.tap(find.text('Test Connection'));
+        await tester.pumpAndSettle();
+
+        var field = tester.widget<TextField>(find.byType(TextField));
+        expect(field.decoration?.errorText, 'Please enter a Cloud Run URL');
+        expect(field.decoration?.errorMaxLines, 3);
+        expect(find.byType(AccessibleStatusBanner), findsNothing);
+
+        // 2. Invalid http:// URL -> InputDecoration.errorText
+        await tester.enterText(find.byType(TextField), 'http://backend.example.invalid');
+        await tester.tap(find.text('Test Connection'));
+        await tester.pumpAndSettle();
+
+        field = tester.widget<TextField>(find.byType(TextField));
+        expect(field.decoration?.errorText, contains('https://'));
+        expect(find.byType(AccessibleStatusBanner), findsNothing);
+
+        // 3. Valid HTTPS URL -> async result rendered in AccessibleStatusBanner with liveRegion
+        await tester.enterText(find.byType(TextField), 'https://example.run.app');
+        await tester.tap(find.text('Test Connection'));
+        await tester.pumpAndSettle();
+
+        field = tester.widget<TextField>(find.byType(TextField));
+        expect(field.decoration?.errorText, isNull);
+        final bannerFinder = find.byType(AccessibleStatusBanner);
+        expect(bannerFinder, findsOneWidget);
+        expect(
+          tester.widget<AccessibleStatusBanner>(bannerFinder).tone,
+          AccessibleStatusTone.positive,
+        );
+        expect(
+          tester.getSemantics(bannerFinder)
+              .getSemanticsData()
+              .flagsCollection
+              .isLiveRegion,
+          isTrue,
+        );
+      } finally {
+        handle.dispose();
+      }
+    });
+
+    testWidgets('LiveScreen uses liveRegion for reconnect banner while keeping 1Hz timer and transcript non-live-region', (
+      WidgetTester tester,
+    ) async {
+      final SemanticsHandle handle = tester.ensureSemantics();
+      try {
+        SharedPreferences.setMockInitialValues({});
+        await SettingsService.instance.init();
+        SessionManager.instance.setRecordingStateForTesting(true);
+        SessionManager.instance.setLiveTranscriptionStateForTesting(
+          LiveTranscriptionState.reconnecting,
+        );
+        SessionManager.instance.resetLiveTranscriptForTesting();
+        SessionManager.instance.ingestTranscriptEventForTesting(
+          LiveTranscriptEvent(
+            text: 'Testing interim transcript chunk',
+            isTurnComplete: false,
+            timestamp: 1.0,
+          ),
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: LustrousTheme.light(),
+            home: const LiveScreen(),
+          ),
+        );
+        await tester.pump();
+
+        // Reconnect banner exposes liveRegion
+        final bannerFinder = find.byType(AccessibleStatusBanner);
+        expect(bannerFinder, findsOneWidget);
+        expect(
+          tester.getSemantics(bannerFinder)
+              .getSemanticsData()
+              .flagsCollection
+              .isLiveRegion,
+          isTrue,
+        );
+
+        // 1Hz timer must NOT be a live region
+        final timerNode = tester.getSemantics(find.text('00:00'));
+        expect(timerNode.getSemanticsData().flagsCollection.isLiveRegion, isFalse);
+
+        // Interim live transcript chunk in ListView.builder must NOT be a live region
+        final transcriptNode = tester.getSemantics(
+          find.text('Testing interim transcript chunk'),
+        );
+        expect(transcriptNode.getSemanticsData().flagsCollection.isLiveRegion, isFalse);
+      } finally {
+        SessionManager.instance.setRecordingStateForTesting(false);
+        SessionManager.instance.setLiveTranscriptionStateForTesting(
+          LiveTranscriptionState.disabled,
+        );
+        handle.dispose();
+      }
+    });
+
+    testWidgets('HomeScreen HTTP 403 auth banner exposes liveRegion while keeping action buttons focusable', (
+      WidgetTester tester,
+    ) async {
+      final SemanticsHandle handle = tester.ensureSemantics();
+      try {
+        SharedPreferences.setMockInitialValues({
+          'cloud_run_url': 'https://example.run.app',
+          'onboarding_skipped': true,
+        });
+        await SettingsService.instance.init();
+        AuthService.instance.resetForTesting(
+          mode: BackendAuthMode.firebaseConfigured,
+          isAvailable: true,
+        );
+        SessionManager.instance.setRecordingStateForTesting(false);
+        SessionManager.instance.setBackendAccessStatusForTesting(
+          const BackendAccessStatus.forbidden(email: 'user@example.com'),
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: LustrousTheme.light(),
+            home: const HomeScreen(autoRefreshOnInit: false),
+          ),
+        );
+        await tester.pump();
+
+        final bannerFinder = find.byType(AccessibleStatusBanner);
+        expect(bannerFinder, findsOneWidget);
+
+        final liveSummaryFinder = find.descendant(
+          of: bannerFinder,
+          matching: find.byWidgetPredicate(
+            (w) => w is Semantics && w.properties.liveRegion == true,
+          ),
+        );
+        expect(liveSummaryFinder, findsOneWidget);
+        expect(
+          tester.getSemantics(liveSummaryFinder)
+              .getSemanticsData()
+              .flagsCollection
+              .isLiveRegion,
+          isTrue,
+        );
+
+        // Action buttons remain outside the live-region summary and are focusable
+        final copyNode = tester.getSemantics(find.text('Copy Command'));
+        expect(copyNode.getSemanticsData().flagsCollection.isLiveRegion, isFalse);
+        final retryNode = tester.getSemantics(find.text('Retry'));
+        expect(retryNode.getSemanticsData().flagsCollection.isLiveRegion, isFalse);
+      } finally {
+        SessionManager.instance.setBackendAccessStatusForTesting(
+          const BackendAccessStatus.unknown(),
+        );
+        handle.dispose();
+      }
     });
   });
 }

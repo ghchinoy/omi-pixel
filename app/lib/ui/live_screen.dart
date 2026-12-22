@@ -8,6 +8,7 @@ import '../services/gemini_live_service.dart';
 import '../services/session_manager.dart';
 import '../theme/lustrous_theme.dart';
 import 'session_detail_screen.dart';
+import 'widgets/accessible_status_banner.dart';
 import 'widgets/live_status_dot.dart';
 
 class LiveScreen extends StatefulWidget {
@@ -329,22 +330,11 @@ class _LiveScreenState extends State<LiveScreen> {
           child: Column(
             children: [
               if (_foregroundWarning != null)
-                Container(
-                  width: double.infinity,
-                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-                  color: lustrous.warningContainer.withValues(alpha: 0.65),
-                  child: Row(
-                    children: [
-                      Icon(Icons.warning_amber_rounded, color: lustrous.warning, size: 18),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Text(
-                          _foregroundWarning!,
-                          style: theme.textTheme.bodySmall?.copyWith(color: lustrous.onWarningContainer),
-                        ),
-                      ),
-                    ],
-                  ),
+                AccessibleStatusBanner(
+                  tone: AccessibleStatusTone.warning,
+                  icon: Icons.warning_amber_rounded,
+                  message: _foregroundWarning!,
+                  fullWidth: true,
                 ),
               // Reassuring live-preview reconnect/pause/auth-blocked banner (distinct from BLE audio capture)
               StreamBuilder<LiveTranscriptionState>(
@@ -362,30 +352,11 @@ class _LiveScreenState extends State<LiveScreen> {
                         final bannerText = isForbidden
                             ? 'Live transcription blocked (account not allowlisted — run ${authErr!.authorizeCommand}). Audio is still saved locally and will upload after allowlist authorization.'
                             : 'Live transcription blocked (sign-in required). Audio is still saved locally and will upload after you sign in.';
-                        return Container(
-                          width: double.infinity,
-                          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-                          color: lustrous.dangerContainer.withValues(alpha: 0.75),
-                          child: Row(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Icon(
-                                isForbidden ? Icons.gpp_bad_outlined : Icons.lock_outline,
-                                color: lustrous.danger,
-                                size: 18,
-                              ),
-                              const SizedBox(width: 10),
-                              Expanded(
-                                child: Text(
-                                  bannerText,
-                                  style: theme.textTheme.bodySmall?.copyWith(
-                                    color: lustrous.onDangerContainer,
-                                    fontWeight: FontWeight.w500,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
+                        return AccessibleStatusBanner(
+                          tone: AccessibleStatusTone.danger,
+                          icon: isForbidden ? Icons.gpp_bad_outlined : Icons.lock_outline,
+                          message: bannerText,
+                          fullWidth: true,
                         );
                       },
                     );
@@ -398,28 +369,11 @@ class _LiveScreenState extends State<LiveScreen> {
                   final bannerText = isReconnecting
                       ? 'Live transcription reconnecting — audio is still recording safely and will be fully transcribed on Finish.'
                       : 'Live transcription paused — audio is still recording safely and will be fully transcribed on Finish.';
-                  return Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-                    color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.85),
-                    child: Row(
-                      children: [
-                        Icon(
-                          isReconnecting ? Icons.sync : Icons.cloud_off_outlined,
-                          color: theme.colorScheme.onSurfaceVariant,
-                          size: 18,
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Text(
-                            bannerText,
-                            style: theme.textTheme.bodySmall?.copyWith(
-                              color: theme.colorScheme.onSurfaceVariant,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
+                  return AccessibleStatusBanner(
+                    tone: AccessibleStatusTone.info,
+                    icon: isReconnecting ? Icons.sync : Icons.cloud_off_outlined,
+                    message: bannerText,
+                    fullWidth: true,
                   );
                 },
               ),
