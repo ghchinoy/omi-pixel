@@ -2717,3 +2717,249 @@ func TestSessionCardHeaderAndBadgeRowsWrap(t *testing.T) {
 `
 	runNodeScript(t, harness)
 }
+
+func TestAccessibleLabelsDialogAudioAndCompareButtons(t *testing.T) {
+	tmpl, err := ParseTemplates()
+	if err != nil {
+		t.Fatalf("ParseTemplates() error = %v", err)
+	}
+
+	var buf bytes.Buffer
+	if err := tmpl.Execute(&buf, WebConfig{AuthDisabled: true}); err != nil {
+		t.Fatalf("tmpl.Execute() error = %v", err)
+	}
+	html := buf.String()
+	if !strings.Contains(html, `<dialog id="dup-compare-dialog" class="dup-dialog" aria-labelledby="dup-dialog-title">`) {
+		t.Fatalf("rendered SPA HTML missing aria-labelledby=\"dup-dialog-title\" on #dup-compare-dialog")
+	}
+
+	inlineScript := extractInlineScript(t)
+	harness := buildDomHarnessPrefix(inlineScript) + `
+(async () => {
+  // 1. Compare buttons (.compare-dup-btn) have pair-specific aria-label starting with "Compare & Resolve"
+  const sessions = [
+    {
+      id: "s-special-a",
+      title: 'Q&A <"Alpha">',
+      status: "completed",
+      started_at: "2026-06-01T09:00:00Z",
+      duration_seconds: 120,
+      audio_sha256: "hash-pair-1",
+    },
+    {
+      id: "s-special-b",
+      title: "Team's Sync",
+      status: "completed",
+      started_at: "2026-06-01T09:00:05Z",
+      duration_seconds: 115,
+      audio_sha256: "hash-pair-1",
+    },
+    {
+      id: "s-untitled-a",
+      title: "   ",
+      status: "completed",
+      started_at: "2026-06-01T11:00:00Z",
+      duration_seconds: 60,
+      audio_sha256: "hash-pair-2",
+    },
+    {
+      id: "s-untitled-b",
+      title: "",
+      status: "completed",
+      started_at: "2026-06-01T11:00:05Z",
+      duration_seconds: 65,
+      audio_sha256: "hash-pair-2",
+    },
+  ];
+
+  const ctx = createDomSpaContext({ sessions });
+  await ctx.spa.renderSessionList(false);
+
+  const banner = ctx.document.getElementById("duplicates-banner");
+  const compareBtns = banner.querySelectorAll(".compare-dup-btn");
+  assert.equal(compareBtns.length, 2, "expected 2 compare buttons for 2 duplicate pairs");
+  assert.equal(
+    compareBtns[0].getAttribute("aria-label"),
+    "Compare &amp; Resolve: Q&amp;A &lt;&quot;Alpha&quot;&gt; and Team&#039;s Sync",
+    "compare button must escape special characters and start with Compare & Resolve"
+  );
+  assert.equal(
+    compareBtns[1].getAttribute("aria-label"),
+    "Compare &amp; Resolve: s-untitled-a and s-untitled-b",
+    "compare button must fall back to session id when title is empty/whitespace"
+  );
+  assert.notEqual(
+    compareBtns[0].getAttribute("aria-label"),
+    compareBtns[1].getAttribute("aria-label"),
+    "compare buttons for different pairs must have distinct aria-label values"
+  );
+
+  // 2. #dup-compare-dialog renders #dup-dialog-title and working #dup-close-btn in loading, error, and loaded states
+  const dialog = ctx.document.getElementById("dup-compare-dialog");
+  const content = ctx.document.getElementById("dup-dialog-content");
+
+  let resolvePendingFetch;
+  const pendingPromise = new Promise((resolve) => {
+    resolvePendingFetch = resolve;
+  });
+  ctx.setFetchImpl(async () => pendingPromise);
+
+  const loadingRun = ctx.spa.openDuplicateCompareModal("s-special-a", "s-special-b", "Exact duplicate audio");
+  assert.equal(dialog.open, true, "dialog should open immediately in loading state");
+  assert.ok(
+    content.querySelector("#dup-dialog-title"),
+    "loading state must render #dup-dialog-title so aria-labelledby resolves"
+  );
+  assert.ok(
+    content.innerHTML.includes('id="dup-dialog-title"'),
+    "loading state HTML must contain #dup-dialog-title"
+  );
+  const loadingCloseBtn = content.querySelector("#dup-close-btn");
+  assert.ok(loadingCloseBtn, "loading state must render #dup-close-btn");
+  loadingCloseBtn.dispatchEvent("click");
+  assert.equal(dialog.open, false, "clicking #dup-close-btn in loading state must close dialog");
+
+  // Unblock loading promise so it settles cleanly
+  resolvePendingFetch({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      id: "s-special-a",
+      title: "Same Title",
+      status: "completed",
+      duration_seconds: 100,
+      has_audio: true,
+      segments: [],
+    }),
+  });
+  await loadingRun;
+
+  // Error state
+  ctx.setFetchImpl(async () => ({ ok: false, status: 500, json: async () => ({}) }));
+  await ctx.spa.openDuplicateCompareModal("s-special-a", "s-special-b", "Exact duplicate audio");
+  assert.equal(dialog.open, true, "dialog should remain open in error state");
+  assert.ok(
+    content.querySelector("#dup-dialog-title"),
+    "error state must render #dup-dialog-title so aria-labelledby resolves"
+  );
+  const errorCloseBtns = content.querySelectorAll("#dup-close-btn");
+  assert.equal(errorCloseBtns.length, 1, "error state must render exactly one #dup-close-btn");
+  errorCloseBtns[0].dispatchEvent("click");
+  assert.equal(dialog.open, false, "clicking #dup-close-btn in error state must close dialog");
+
+  // Loaded state with identical titles + special characters
+  const identicalA = {
+    id: "dup-1",
+    title: 'Design & "Review"',
+    status: "completed",
+    duration_seconds: 120,
+    has_audio: true,
+    segments: [],
+  };
+  const identicalB = {
+    id: "dup-2",
+    title: 'Design & "Review"',
+    status: "completed",
+    duration_seconds: 118,
+    has_audio: true,
+    segments: [],
+  };
+  ctx.setFetchImpl(async (url) => {
+    if (url === "/api/sessions/dup-1") return { ok: true, status: 200, json: async () => identicalA };
+    if (url === "/api/sessions/dup-2") return { ok: true, status: 200, json: async () => identicalB };
+    return { ok: true, status: 200, json: async () => [] };
+  });
+  await ctx.spa.openDuplicateCompareModal("dup-1", "dup-2", "Overlapping recording window");
+  assert.ok(content.querySelector("#dup-dialog-title"), "loaded state must render #dup-dialog-title");
+  const audioA = content.querySelector("#dup-audio-a");
+  const audioB = content.querySelector("#dup-audio-b");
+  assert.ok(audioA && audioB, "loaded state must render both #dup-audio-a and #dup-audio-b");
+  assert.equal(
+    audioA.getAttribute("aria-label"),
+    "Recording A audio: Design &amp; &quot;Review&quot;",
+    "#dup-audio-a must include Recording A prefix and escaped title"
+  );
+  assert.equal(
+    audioB.getAttribute("aria-label"),
+    "Recording B audio: Design &amp; &quot;Review&quot;",
+    "#dup-audio-b must include Recording B prefix and escaped title"
+  );
+  assert.notEqual(
+    audioA.getAttribute("aria-label"),
+    audioB.getAttribute("aria-label"),
+    "modal audio players must remain distinguishable even when recording titles are identical"
+  );
+
+  // Loaded state with missing titles falls back to Untitled Conversation
+  ctx.setFetchImpl(async (url) => {
+    if (url === "/api/sessions/u-1") return { ok: true, status: 200, json: async () => ({ id: "u-1", title: "", status: "completed", duration_seconds: 30, has_audio: true, segments: [] }) };
+    if (url === "/api/sessions/u-2") return { ok: true, status: 200, json: async () => ({ id: "u-2", title: "  ", status: "completed", duration_seconds: 30, has_audio: true, segments: [] }) };
+    return { ok: true, status: 200, json: async () => [] };
+  });
+  await ctx.spa.openDuplicateCompareModal("u-1", "u-2", "Exact duplicate audio");
+  assert.equal(
+    content.querySelector("#dup-audio-a").getAttribute("aria-label"),
+    "Recording A audio: Untitled Conversation"
+  );
+  assert.equal(
+    content.querySelector("#dup-audio-b").getAttribute("aria-label"),
+    "Recording B audio: Untitled Conversation"
+  );
+
+  // 3. #session-audio-player in session detail view has escaped aria-label with fallback
+  ctx.setFetchImpl(async (url) => {
+    if (url === "/api/sessions/detail-1") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          id: "detail-1",
+          title: 'Sync & <"Launch">',
+          status: "completed",
+          duration_seconds: 90,
+          has_audio: true,
+          segments: [],
+        }),
+      };
+    }
+    if (url === "/api/sessions/detail-empty") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          id: "detail-empty",
+          title: "   ",
+          status: "completed",
+          duration_seconds: 45,
+          has_audio: true,
+          segments: [],
+        }),
+      };
+    }
+    return { ok: true, status: 200, json: async () => [] };
+  });
+
+  await ctx.spa.renderSessionDetail("detail-1", false);
+  const player1 = ctx.document.getElementById("session-audio-player");
+  assert.ok(player1, "expected #session-audio-player on session detail view");
+  assert.equal(
+    player1.getAttribute("aria-label"),
+    "Session recording audio: Sync &amp; &lt;&quot;Launch&quot;&gt;",
+    "#session-audio-player must escape special characters in aria-label"
+  );
+
+  await ctx.spa.renderSessionDetail("detail-empty", false);
+  const player2 = ctx.document.getElementById("session-audio-player");
+  assert.ok(player2, "expected #session-audio-player when title is empty");
+  assert.equal(
+    player2.getAttribute("aria-label"),
+    "Session recording audio: Conversation Session",
+    "#session-audio-player must fall back to Conversation Session when title is empty"
+  );
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+	runNodeScript(t, harness)
+}

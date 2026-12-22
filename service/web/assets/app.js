@@ -1444,7 +1444,8 @@ async function renderSessionDetail(sessionId, silent = false, options = {}) {
         '>' + escapeHtml(formatLoadAudioLabel(s)) + '</lustrous-button>' +
         '<lustrous-text variant="body-small" muted>Audio is loaded on demand to save bandwidth</lustrous-text>' +
         '</lustrous-flex>' +
-        '<audio id="session-audio-player" controls preload="metadata"' +
+        '<audio id="session-audio-player" controls preload="metadata" aria-label="Session recording audio: ' +
+        escapeHtml(sessionTitle) + '"' +
         (hasLoadedSessionAudio ? "" : " hidden") +
         '></audio>' +
         '</lustrous-flex>' +
@@ -1888,6 +1889,9 @@ function renderDuplicatesBanner(pairs, options = {}) {
     const diffSec = Math.round(Math.abs((p.a.duration_seconds || 0) - (p.b.duration_seconds || 0)));
     const diffLabel = diffSec > 0 ? " · " + formatDurationShort(diffSec) + " length difference" : "";
     const pairKey = duplicatePairKey(p.a.id, p.b.id);
+    const titleA = (p.a.title || "").trim() || p.a.id || "Untitled Conversation";
+    const titleB = (p.b.title || "").trim() || p.b.id || "Untitled Conversation";
+    const compareLabel = "Compare & Resolve: " + titleA + " and " + titleB;
     rowsHtml +=
       '<div class="dup-pair-row">' +
       '<lustrous-flex direction="column" gap="xs">' +
@@ -1901,7 +1905,7 @@ function renderDuplicatesBanner(pairs, options = {}) {
       escapeHtml(p.a.title || p.a.id) + '  ↔  ' + escapeHtml(p.b.title || p.b.id) +
       '</lustrous-text>' +
       '</lustrous-flex>' +
-      '<lustrous-button class="compare-dup-btn" data-pair-idx="' + idx + '" data-pair-key="' + escapeHtml(pairKey) + '" variant="outline" size="s">Compare &amp; Resolve</lustrous-button>' +
+      '<lustrous-button class="compare-dup-btn" data-pair-idx="' + idx + '" data-pair-key="' + escapeHtml(pairKey) + '" aria-label="' + escapeHtml(compareLabel) + '" variant="outline" size="s">Compare &amp; Resolve</lustrous-button>' +
       '</div>';
   });
 
@@ -2037,6 +2041,18 @@ function transcriptPreviewText(detail) {
   return first + "\n…\n" + last;
 }
 
+function renderDuplicateDialogHeader(badgesHtml = "") {
+  return (
+    '<lustrous-flex align="center" justify="space-between" gap="s" wrap="wrap">' +
+    '<lustrous-flex direction="column" gap="xs">' +
+    '<lustrous-text id="dup-dialog-title" variant="title-large" heading="2">Compare Duplicate Recordings</lustrous-text>' +
+    badgesHtml +
+    '</lustrous-flex>' +
+    '<lustrous-button id="dup-close-btn" variant="ghost" size="s">Close</lustrous-button>' +
+    '</lustrous-flex>'
+  );
+}
+
 async function openDuplicateCompareModal(idA, idB, reason) {
   const dialog = document.getElementById("dup-compare-dialog");
   const content = document.getElementById("dup-dialog-content");
@@ -2052,8 +2068,10 @@ async function openDuplicateCompareModal(idA, idB, reason) {
 
   content.innerHTML =
     '<div class="dup-dialog-inner">' +
+    renderDuplicateDialogHeader() +
     renderLoadingState("Loading recording details for comparison…") +
     '</div>';
+  document.getElementById("dup-close-btn")?.addEventListener("click", () => dialog.close());
 
   try {
     const [a, b] = await Promise.all([
@@ -2064,12 +2082,12 @@ async function openDuplicateCompareModal(idA, idB, reason) {
   } catch (e) {
     content.innerHTML =
       '<div class="dup-dialog-inner">' +
+      renderDuplicateDialogHeader() +
       renderStatusBanner({
         variant: "error",
         icon: "warning",
         message: "Failed to load comparison: " + e.message,
       }) +
-      '<div class="dup-actions"><lustrous-button id="dup-close-btn" variant="outline" size="s">Close</lustrous-button></div>' +
       '</div>';
     document.getElementById("dup-close-btn")?.addEventListener("click", () => dialog.close());
   }
@@ -2087,6 +2105,8 @@ function renderDuplicateCompareContent(dialog, a, b, reason) {
     const ts = item.started_at || item.created_at;
     const timeStr = ts ? new Date(ts).toLocaleString("en-US", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "—";
     const idleAudioHint = sameHash ? "Identical audio — loads both players" : "Click Load audio to listen";
+    const itemTitle = (item.title || "").trim() || "Untitled Conversation";
+    const audioAriaLabel = label + " audio: " + itemTitle;
     return (
       '<div class="dup-col">' +
       '<lustrous-flex align="center" justify="space-between" gap="xs" wrap="wrap">' +
@@ -2096,7 +2116,7 @@ function renderDuplicateCompareContent(dialog, a, b, reason) {
       '<lustrous-badge tone="' + statusBadgeTone(item.status) + '">' + escapeHtml((item.status || "unknown").toUpperCase()) + '</lustrous-badge>' +
       '</lustrous-flex>' +
       '</lustrous-flex>' +
-      '<lustrous-text variant="title-medium">' + escapeHtml(item.title || "Untitled Conversation") + '</lustrous-text>' +
+      '<lustrous-text variant="title-medium">' + escapeHtml(itemTitle) + '</lustrous-text>' +
       '<div class="meta-row">' +
       '<span class="meta-item">Duration: <strong>' + escapeHtml(formatDurationShort(item.duration_seconds)) + '</strong></span>' +
       '<span class="meta-item">Size: <strong>' + escapeHtml(formatBytesMb(item.audio_bytes)) + '</strong></span>' +
@@ -2105,7 +2125,7 @@ function renderDuplicateCompareContent(dialog, a, b, reason) {
       '<lustrous-text variant="body-small" muted>Started: ' + escapeHtml(timeStr) + ' · Mode: ' + escapeHtml(item.transcription_mode || "verbatim") + '</lustrous-text>' +
       (item.has_audio
         ? '<lustrous-button id="' + loadBtnId + '" class="dup-load-audio-btn" variant="outline" size="s" icon="download">' + escapeHtml(formatLoadAudioLabel(item)) + '</lustrous-button>' +
-          '<audio id="' + playerId + '" controls preload="metadata" hidden></audio>' +
+          '<audio id="' + playerId + '" controls preload="metadata" aria-label="' + escapeHtml(audioAriaLabel) + '" hidden></audio>' +
           '<lustrous-text id="' + statusId + '" variant="body-small" muted>' + escapeHtml(idleAudioHint) + '</lustrous-text>'
         : '<lustrous-text variant="body-small" muted>No audio file</lustrous-text>') +
       '<pre class="dup-snippet">' + escapeHtml(transcriptPreviewText(item)) + '</pre>' +
@@ -2115,20 +2135,16 @@ function renderDuplicateCompareContent(dialog, a, b, reason) {
 
   const content = document.getElementById("dup-dialog-content");
   if (!content) return;
-  content.innerHTML =
-    '<div class="dup-dialog-inner">' +
-    '<lustrous-flex align="center" justify="space-between" gap="s" wrap="wrap">' +
-    '<lustrous-flex direction="column" gap="xs">' +
-    '<lustrous-text id="dup-dialog-title" variant="title-large" heading="2">Compare Duplicate Recordings</lustrous-text>' +
+  const badgesHtml =
     '<lustrous-flex align="center" gap="xs" wrap="wrap">' +
     '<lustrous-badge tone="warning">' + escapeHtml(reason) + '</lustrous-badge>' +
     (sameHash
       ? '<lustrous-badge tone="cobalt">Identical audio (SHA-256 match)</lustrous-badge>'
       : '<lustrous-badge tone="neutral">Different audio payloads</lustrous-badge>') +
-    '</lustrous-flex>' +
-    '</lustrous-flex>' +
-    '<lustrous-button id="dup-close-btn" variant="ghost" size="s">Close</lustrous-button>' +
-    '</lustrous-flex>' +
+    '</lustrous-flex>';
+  content.innerHTML =
+    '<div class="dup-dialog-inner">' +
+    renderDuplicateDialogHeader(badgesHtml) +
     '<div class="dup-grid">' +
     renderCol(a, durB, "Recording A", "dup-audio-a", "dup-audio-status-a", "dup-load-audio-a") +
     renderCol(b, durA, "Recording B", "dup-audio-b", "dup-audio-status-b", "dup-load-audio-b") +
