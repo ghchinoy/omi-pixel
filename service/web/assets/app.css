@@ -6,6 +6,64 @@ body {
   color: var(--lustrous-color-on-background, #e2e8f0);
   font-family: var(--lustrous-font-sans, system-ui, -apple-system, sans-serif);
 }
+.skip-link {
+  position: absolute;
+  left: -9999px;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-decoration: none;
+}
+.skip-link:focus,
+.skip-link:focus-visible {
+  position: fixed;
+  top: var(--lustrous-space-s, 8px);
+  left: var(--lustrous-space-l, 16px);
+  width: auto;
+  height: auto;
+  overflow: visible;
+  z-index: 1000;
+  display: inline-flex;
+  align-items: center;
+  padding: var(--lustrous-space-xs, 6px) var(--lustrous-space-m, 12px);
+  border-radius: var(--lustrous-radius-full, var(--lustrous-radius-s, 9999px));
+  background-color: var(--lustrous-color-primary, #2563eb);
+  color: var(--lustrous-color-on-primary, #ffffff);
+  font-size: 0.85rem;
+  font-weight: 600;
+  line-height: 1.25;
+  outline: 2px solid var(--lustrous-color-primary, #2563eb);
+  outline-offset: 2px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
+}
+.primary-nav {
+  display: inline-flex;
+  align-items: center;
+}
+.primary-nav lustrous-link::part(link) {
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  padding: 0 var(--lustrous-space-m, 12px);
+  border: 1px solid var(--lustrous-color-outline-variant, #334155);
+  border-radius: var(--lustrous-radius-full, 9999px);
+  font-size: 0.85rem;
+  font-weight: 500;
+  line-height: 1.25;
+  text-decoration: none;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+.primary-nav lustrous-link::part(link):hover {
+  background: var(--lustrous-color-surface-container-high, rgba(148, 163, 184, 0.12));
+  border-color: var(--lustrous-color-outline, #64748b);
+}
+.primary-nav lustrous-link[aria-current="page"]::part(link) {
+  border-color: var(--lustrous-color-primary, #2563eb);
+  color: var(--lustrous-color-primary, #2563eb);
+  font-weight: 600;
+}
 .page-shell {
   max-width: 920px;
   margin: 0 auto;
@@ -283,6 +341,10 @@ audio {
 .turn-play-btn:focus-visible {
   outline: 2px solid var(--lustrous-color-primary, #60a5fa);
   outline-offset: 2px;
+}
+#app-view:focus:not(:focus-visible),
+#app-view lustrous-text[heading="2"][tabindex="-1"]:focus:not(:focus-visible) {
+  outline: none;
 }
 #app-view:focus-visible,
 #app-view lustrous-text[heading="2"][tabindex="-1"]:focus-visible {

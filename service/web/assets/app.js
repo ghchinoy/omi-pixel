@@ -512,6 +512,15 @@ function isCurrentNavigation(token) {
   return token === navigationToken;
 }
 
+const skipLinkEl = typeof document.querySelector === "function" ? document.querySelector(".skip-link") : null;
+skipLinkEl?.addEventListener("click", (e) => {
+  const main = document.getElementById("app-view");
+  if (!main) return;
+  if (e && typeof e.preventDefault === "function") e.preventDefault();
+  if (typeof main.focus === "function") main.focus();
+  if (typeof main.scrollIntoView === "function") main.scrollIntoView({ block: "start" });
+});
+
 document.getElementById("brand-home-btn")?.addEventListener("click", () => navigate("/"));
 
 if (authDisabled) {
@@ -550,23 +559,48 @@ if (authDisabled) {
   });
 }
 
+function syncPrimaryNavState(isCurrentPage) {
+  const sessionsLink = document.getElementById("nav-sessions-btn");
+  if (!sessionsLink) return;
+  const active = typeof isCurrentPage === "boolean"
+    ? isCurrentPage
+    : window.location.pathname === "/";
+  if (active) {
+    sessionsLink.setAttribute("aria-current", "page");
+  } else if (typeof sessionsLink.removeAttribute === "function") {
+    sessionsLink.removeAttribute("aria-current");
+  }
+}
+
 function renderHeaderUser(user) {
   const el = document.getElementById("header-actions");
   if (!el) return;
   const name = user.displayName || user.email;
+  const isSessionsPage = window.location.pathname === "/";
   const signOutBtnHtml = authDisabled
     ? ""
     : '<lustrous-button id="sign-out-btn" variant="tonal" size="s">Sign Out</lustrous-button>';
   el.innerHTML =
     '<lustrous-flex align="center" gap="s" wrap="wrap">' +
     '<lustrous-text variant="label-medium" muted title="' + escapeHtml(user.email) + '">' + escapeHtml(name) + '</lustrous-text>' +
-    '<lustrous-button id="nav-sessions-btn" variant="outline" size="s">Sessions</lustrous-button>' +
+    '<nav aria-label="Primary" class="primary-nav">' +
+    '<lustrous-link id="nav-sessions-btn" href="/" variant="default" underline="none"' +
+    (isSessionsPage ? ' aria-current="page"' : '') +
+    '>Sessions</lustrous-link>' +
+    '</nav>' +
     signOutBtnHtml +
     '</lustrous-flex>';
-  document.getElementById("nav-sessions-btn")?.addEventListener("click", () => navigate("/"));
+  document.getElementById("nav-sessions-btn")?.addEventListener("click", (e) => {
+    if (e && (e.defaultPrevented || (typeof e.button === "number" && e.button !== 0) || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey)) {
+      return;
+    }
+    if (e && typeof e.preventDefault === "function") e.preventDefault();
+    navigate("/");
+  });
   if (!authDisabled) {
     document.getElementById("sign-out-btn")?.addEventListener("click", signOut);
   }
+  syncPrimaryNavState();
 }
 
 function renderHeaderGuest() {
@@ -701,6 +735,7 @@ function routeView(options = {}) {
   clearPollTimer();
   cleanupSessionAudio();
   cleanupDupBlobUrls();
+  syncPrimaryNavState();
   if (!currentUser) return;
   const token = nextNavigationToken();
   const moveFocus = Boolean(options.moveFocus);
@@ -2227,6 +2262,7 @@ function renderAccessDenied() {
   cleanupSessionAudio();
   cleanupDupBlobUrls();
   nextNavigationToken();
+  syncPrimaryNavState(false);
   const main = document.getElementById("app-view");
   const email = currentUser ? currentUser.email : "";
   main.innerHTML =
