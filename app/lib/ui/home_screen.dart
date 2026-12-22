@@ -19,6 +19,7 @@ import 'settings_screen.dart';
 import 'setup_wizard_screen.dart';
 import 'widgets/accessible_status_banner.dart';
 import 'widgets/selectable_option_card.dart';
+import 'widgets/semantic_section_heading.dart';
 
 class HomeScreen extends StatefulWidget {
   @visibleForTesting
@@ -179,11 +180,10 @@ class _HomeScreenState extends State<HomeScreen> {
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                Expanded(
-                  child: Text(
+                const Expanded(
+                  child: SemanticSectionHeading.titleMedium(
                     'Recent Conversations',
                     overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.bold),
                   ),
                 ),
                 IconButton(
@@ -683,10 +683,7 @@ class _HomeScreenState extends State<HomeScreen> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
-                  'Live Transcription Mode',
-                  style: theme.textTheme.titleLarge?.copyWith(fontWeight: FontWeight.bold),
-                ),
+                const SemanticSectionHeading.titleLarge('Live Transcription Mode'),
                 const SizedBox(height: 6),
                 Text(
                   'Choose how Gemini Transcribe Live 1 formats real-time speech.',
@@ -1198,9 +1195,11 @@ class _ScanBottomSheetContentState extends State<_ScanBottomSheetContent> {
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  const Text(
-                    'Discover Omi Devices',
-                    style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                  const Expanded(
+                    child: SemanticSectionHeading.titleLarge(
+                      'Discover Omi Devices',
+                      overflow: TextOverflow.ellipsis,
+                    ),
                   ),
                   if (isScanning || _connecting)
                     const SizedBox(

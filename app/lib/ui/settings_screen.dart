@@ -18,6 +18,7 @@ import '../services/settings_service.dart';
 import '../theme/lustrous_theme.dart';
 import 'login_screen.dart';
 import 'widgets/accessible_status_banner.dart';
+import 'widgets/semantic_section_heading.dart';
 
 class SettingsScreen extends StatefulWidget {
   static const String appVersion = String.fromEnvironment('APP_VERSION', defaultValue: '0.5.5+18');
@@ -499,12 +500,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
       body: ListView(
         padding: const EdgeInsets.all(16.0),
         children: [
-          Text(
+          SemanticSectionHeading.titleMedium(
             'Cloud Run Backend Service',
-            style: theme.textTheme.titleMedium?.copyWith(
-              color: theme.colorScheme.primary,
-              fontWeight: FontWeight.bold,
-            ),
+            color: theme.colorScheme.primary,
           ),
           const SizedBox(height: 8),
           TextField(
@@ -551,24 +549,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
           const SizedBox(height: 24),
           const Divider(),
           const SizedBox(height: 12),
-          Text(
+          SemanticSectionHeading.titleMedium(
             'Google Account & Authentication',
-            style: theme.textTheme.titleMedium?.copyWith(
-              color: theme.colorScheme.primary,
-              fontWeight: FontWeight.bold,
-            ),
+            color: theme.colorScheme.primary,
           ),
           const SizedBox(height: 8),
           _buildAuthenticationCard(context),
           const SizedBox(height: 24),
           const Divider(),
           const SizedBox(height: 12),
-          Text(
+          SemanticSectionHeading.titleMedium(
             'Google Gemini Models (Vertex AI)',
-            style: theme.textTheme.titleMedium?.copyWith(
-              color: theme.colorScheme.primary,
-              fontWeight: FontWeight.bold,
-            ),
+            color: theme.colorScheme.primary,
           ),
           const SizedBox(height: 8),
           const ListTile(
@@ -624,12 +616,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
           const SizedBox(height: 24),
           const Divider(),
           const SizedBox(height: 12),
-          Text(
+          SemanticSectionHeading.titleMedium(
             'Appearance & Preferences',
-            style: theme.textTheme.titleMedium?.copyWith(
-              color: theme.colorScheme.primary,
-              fontWeight: FontWeight.bold,
-            ),
+            color: theme.colorScheme.primary,
           ),
           const SizedBox(height: 12),
           SegmentedButton<String>(
@@ -694,12 +683,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
           const SizedBox(height: 32),
           if (Platform.isAndroid && _ignoringBatteryOptimizations != null) ...[
-            Text(
+            SemanticSectionHeading.titleMedium(
               'Background Recording Reliability',
-              style: theme.textTheme.titleMedium?.copyWith(
-                color: theme.colorScheme.primary,
-                fontWeight: FontWeight.bold,
-              ),
+              color: theme.colorScheme.primary,
             ),
             const SizedBox(height: 8),
             Card(
@@ -740,12 +726,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
             const SizedBox(height: 24),
           ],
-          Text(
+          SemanticSectionHeading.titleMedium(
             'Omi Hardware Button Control',
-            style: theme.textTheme.titleMedium?.copyWith(
-              color: theme.colorScheme.primary,
-              fontWeight: FontWeight.bold,
-            ),
+            color: theme.colorScheme.primary,
           ),
           const SizedBox(height: 8),
           Card(
@@ -845,12 +828,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
           const SizedBox(height: 24),
           const Divider(),
           const SizedBox(height: 12),
-          Text(
+          SemanticSectionHeading.titleMedium(
             'Diagnostics & Logs',
-            style: theme.textTheme.titleMedium?.copyWith(
-              color: theme.colorScheme.primary,
-              fontWeight: FontWeight.bold,
-            ),
+            color: theme.colorScheme.primary,
           ),
           const SizedBox(height: 8),
           Card(

@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 import '../services/auth_service.dart';
 import '../theme/lustrous_theme.dart';
 import 'widgets/accessible_status_banner.dart';
+import 'widgets/semantic_section_heading.dart';
 
 class LoginScreen extends StatefulWidget {
   final VoidCallback? onSignedIn;
@@ -71,11 +72,10 @@ class _LoginScreenState extends State<LoginScreen> {
                     color: isLocalNoAuth ? lustrous.positive : theme.colorScheme.primary,
                   ),
                   const SizedBox(height: 24),
-                  Text(
+                  SemanticSectionHeading.headlineSmall(
                     isLocalNoAuth
                         ? 'Local No-Auth Mode'
                         : 'Omi Pixel Authentication',
-                    style: theme.textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.bold),
                     textAlign: TextAlign.center,
                   ),
                   const SizedBox(height: 12),
