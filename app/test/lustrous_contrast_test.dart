@@ -3,7 +3,9 @@ import 'dart:math' as math;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:omi_pixel/services/session_manager.dart';
 import 'package:omi_pixel/theme/lustrous_theme.dart';
+import 'package:omi_pixel/ui/live_screen.dart';
 import 'package:omi_pixel/ui/widgets/live_status_dot.dart';
 
 double _linearizeChannel(double channel) {
@@ -151,6 +153,23 @@ void main() {
           greaterThanOrEqualTo(4.5),
           reason: '$mode subtleText on scaffoldBackgroundColor failed SC 1.4.3',
         );
+
+        // LiveScreen audio health pill token pairs (all 5 states)
+        final audioPillPairs = <String, (Color, Color)>{
+          'disconnected': (lustrous.onDangerContainer, lustrous.dangerContainer),
+          'stalled': (lustrous.onWarningContainer, lustrous.warningContainer),
+          'quiet': (scheme.onSurfaceVariant, scheme.surfaceContainerHigh),
+          'active': (lustrous.onPositiveContainer, lustrous.positiveContainer),
+          'waiting': (scheme.onPrimaryContainer, scheme.primaryContainer),
+        };
+        for (final pair in audioPillPairs.entries) {
+          final (fg, bg) = pair.value;
+          expect(
+            contrastRatio(fg, bg),
+            greaterThanOrEqualTo(4.5),
+            reason: '$mode LiveScreen audio pill (${pair.key}) contrast failed SC 1.4.3',
+          );
+        }
       });
 
       test('$mode theme meets SC 1.4.11 (>= 3.0:1) for all audited icons and status dots', () {
@@ -493,6 +512,136 @@ void main() {
           ),
         );
         expect(transformAfter.transform.storage[0], closeTo(1.0, 0.001));
+      });
+
+      testWidgets('$mode LiveScreen audio health pill meets SC 1.4.3 across all 5 states', (tester) async {
+        final sm = SessionManager.instance;
+        final lustrous = theme.extension<LustrousColors>()!;
+        final scheme = theme.colorScheme;
+        final t0 = DateTime.utc(2026, 12, 13, 3, 20, 0);
+
+        sm.setRecordingStateForTesting(true, elapsedSeconds: 5);
+        sm.resetAudioHealthForTesting(now: t0);
+        addTearDown(() {
+          sm.setRecordingStateForTesting(false);
+          sm.resetAudioHealthForTesting();
+        });
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: theme,
+            home: const LiveScreen(),
+          ),
+        );
+        await tester.pump();
+
+        void expectPill({
+          required String stateName,
+          required Finder textFinder,
+          required IconData expectedIcon,
+          required Color expectedBg,
+          required Color expectedFg,
+        }) {
+          expect(textFinder, findsOneWidget, reason: '$mode $stateName pill text missing');
+
+          final pillText = tester.widget<Text>(textFinder);
+          final pillContainer = tester.widget<Container>(
+            find.ancestor(of: textFinder, matching: find.byType(Container)).first,
+          );
+          final pillIcon = tester.widget<Icon>(
+            find.descendant(
+              of: find.ancestor(of: textFinder, matching: find.byType(Container)).first,
+              matching: find.byIcon(expectedIcon),
+            ),
+          );
+          final decoration = pillContainer.decoration! as BoxDecoration;
+          final bgColor = decoration.color!;
+          final textColor = pillText.style!.color!;
+          final border = decoration.border! as Border;
+
+          expect(bgColor, expectedBg, reason: '$mode $stateName pill background mismatch');
+          expect(bgColor.a, 1.0, reason: '$mode $stateName pill background must be opaque');
+          expect(textColor, expectedFg, reason: '$mode $stateName pill text color mismatch');
+          expect(pillIcon.color, expectedFg, reason: '$mode $stateName pill icon color mismatch');
+          expect(
+            border.top.color,
+            expectedFg.withValues(alpha: 0.25),
+            reason: '$mode $stateName pill border color mismatch',
+          );
+          expect(
+            contrastRatio(textColor, bgColor),
+            greaterThanOrEqualTo(4.5),
+            reason: '$mode $stateName pill text contrast failed SC 1.4.3',
+          );
+        }
+
+        // 1. Waiting state (initial 0 B, connected, not stalled, not quiet)
+        expectPill(
+          stateName: 'waiting',
+          textFinder: find.text('Waiting for Omi audio...'),
+          expectedIcon: Icons.graphic_eq,
+          expectedBg: scheme.primaryContainer,
+          expectedFg: scheme.onPrimaryContainer,
+        );
+
+        // 2. Stalled state (zero-byte stall)
+        sm.evaluateAudioHealthTickForTesting(
+          elapsedSeconds: 5,
+          now: t0.add(const Duration(seconds: 5)),
+        );
+        await tester.pump();
+        expectPill(
+          stateName: 'stalled',
+          textFinder: find.text('No audio received from Omi (0 B)'),
+          expectedIcon: Icons.warning_amber_rounded,
+          expectedBg: lustrous.warningContainer,
+          expectedFg: lustrous.onWarningContainer,
+        );
+
+        // 3. Active audio state (packets received)
+        ScaffoldMessenger.of(tester.element(find.byType(LiveScreen))).clearSnackBars();
+        sm.recordAudioPacketHealthForTesting(1024, now: t0.add(const Duration(seconds: 6)));
+        await tester.pump();
+        expectPill(
+          stateName: 'active',
+          textFinder: find.textContaining('Audio active • 1.0 KB'),
+          expectedIcon: Icons.graphic_eq,
+          expectedBg: lustrous.positiveContainer,
+          expectedFg: lustrous.onPositiveContainer,
+        );
+
+        // 4. Quiet state (Omi VAD silence after packets received)
+        sm.evaluateAudioHealthTickForTesting(
+          elapsedSeconds: 12,
+          now: t0.add(const Duration(seconds: 12)),
+        );
+        await tester.pump();
+        expectPill(
+          stateName: 'quiet',
+          textFinder: find.text('Listening (quiet) • 1.0 KB'),
+          expectedIcon: Icons.hearing,
+          expectedBg: scheme.surfaceContainerHigh,
+          expectedFg: scheme.onSurfaceVariant,
+        );
+
+        // 5. Disconnected state (BLE link dropped)
+        sm.emitAudioHealthForTesting(
+          bleConnected: false,
+          stalled: true,
+          force: true,
+          now: t0.add(const Duration(seconds: 13)),
+        );
+        await tester.pump();
+        expectPill(
+          stateName: 'disconnected',
+          textFinder: find.textContaining('Omi disconnected • 1.0 KB'),
+          expectedIcon: Icons.bluetooth_disabled,
+          expectedBg: lustrous.dangerContainer,
+          expectedFg: lustrous.onDangerContainer,
+        );
+
+        // Drain DiagnosticLogService's 3s debounce flush timer before test teardown.
+        await tester.pump(const Duration(seconds: 4));
       });
     }
   });
