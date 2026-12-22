@@ -2,6 +2,7 @@ package web
 
 import (
 	"bytes"
+	"io/fs"
 	"os"
 	"os/exec"
 	"strings"
@@ -912,6 +913,7 @@ function createDomSpaContext(options = {}) {
       },
       renderSessionList,
       renderSessionDetail,
+      applyUpdatedSpeakerDetail,
       resolveDuplicatePair,
       reprocessSession,
       navigate,
@@ -1188,16 +1190,16 @@ func TestSessionDetailPollingFocusAndNavigationRaceGuard(t *testing.T) {
 
   // 1. Unchanged 5-second silent poll skips re-render and keeps exact activeElement node
   const main = ctx.document.getElementById("app-view");
-  const turnCard0 = main.querySelector('.turn-card[data-turn-key="1.5:0"]');
-  assert.ok(turnCard0, "expected turn-card with data-turn-key=\"1.5:0\"");
-  turnCard0.focus();
+  const turnPlayBtn0 = main.querySelector('.turn-play-btn[data-turn-key="1.5:0"]');
+  assert.ok(turnPlayBtn0, "expected turn-play-btn with data-turn-key=\"1.5:0\"");
+  turnPlayBtn0.focus();
   const mainWritesBefore = main.innerHTMLWrites;
 
   await ctx.spa.renderSessionDetail("d1", true);
   assert.equal(main.innerHTMLWrites, mainWritesBefore, "unchanged detail poll must not overwrite #app-view");
-  assert.equal(ctx.document.activeElement, turnCard0);
+  assert.equal(ctx.document.activeElement, turnPlayBtn0);
 
-  // 2. Changed poll restores focus to .turn-card
+  // 2. Changed poll restores focus to .turn-play-btn
   const detailV2 = {
     Session: baseDetail.Session,
     segments: [
@@ -1207,7 +1209,7 @@ func TestSessionDetailPollingFocusAndNavigationRaceGuard(t *testing.T) {
   };
   ctx.setApiDetail("d1", detailV2);
   await ctx.spa.renderSessionDetail("d1", true);
-  assert.equal(ctx.document.activeElement.classList.contains("turn-card"), true);
+  assert.equal(ctx.document.activeElement.classList.contains("turn-play-btn"), true);
   assert.equal(ctx.document.activeElement.getAttribute("data-turn-key"), "1.5:0");
   assert.equal(ctx.document.activeElement.lastFocusOptions?.preventScroll, true);
 
@@ -1316,9 +1318,9 @@ func TestSessionDetailPollingFocusAndNavigationRaceGuard(t *testing.T) {
   assert.equal(ctx.document.activeElement.lastFocusOptions?.preventScroll, true);
 
   // 6. Removed detail control falls back to detail heading="2" via activateView
-  const turnCardLast = main.querySelector('.turn-card[data-turn-key="18:5"]');
-  assert.ok(turnCardLast);
-  turnCardLast.focus();
+  const turnPlayLast = main.querySelector('.turn-play-btn[data-turn-key="18:5"]');
+  assert.ok(turnPlayLast);
+  turnPlayLast.focus();
   ctx.setApiDetail("d1", { Session: { ...baseDetail.Session, status: "completed" }, segments: [baseDetail.segments[0]] });
   await ctx.spa.renderSessionDetail("d1", true);
   assert.equal(ctx.document.activeElement.tagName, "LUSTROUS-TEXT");
@@ -1911,14 +1913,21 @@ func TestSessionDetailLazyAudioAndBlobLifecycle(t *testing.T) {
   assert.deepEqual(ctx.getRevokedBlobUrls(), [firstBlobUrl], "navigate must revoke prior session Blob URL");
   assert.equal(audioRequests.length, 2, "navigating to second session must not eagerly fetch audio");
 
-  // 6. Clicking a .turn-card fetches audio on demand, seeks to data-start, and starts playback.
+  // 6. Clicking .turn-card does not fetch audio; clicking .turn-play-btn fetches audio on demand, seeks to data-start, and starts playback.
   const turnCard = ctx.document.getElementById("app-view").querySelector(".turn-card");
   assert.ok(turnCard, "expected .turn-card in second session");
+  assert.equal(turnCard.tagName, "LUSTROUS-BOX", ".turn-card must be a non-interactive <lustrous-box>");
   turnCard.dispatchEvent("click", {});
+  await flush();
+  assert.equal(audioRequests.length, 2, "clicking .turn-card container must not trigger audio fetch");
+
+  const turnPlayBtn = ctx.document.getElementById("app-view").querySelector(".turn-play-btn");
+  assert.ok(turnPlayBtn, "expected .turn-play-btn in second session");
+  turnPlayBtn.dispatchEvent("click", {});
   await flush();
   await flush();
 
-  assert.equal(audioRequests.length, 3, "clicking .turn-card must fetch audio once on demand");
+  assert.equal(audioRequests.length, 3, "clicking .turn-play-btn must fetch audio once on demand");
   assert.equal(ctx.getCreatedBlobUrls().length, 2);
   const secondBlobUrl = ctx.getCreatedBlobUrls()[1];
   const player2 = ctx.document.getElementById("session-audio-player");
@@ -2355,8 +2364,8 @@ func TestSkipLinkNavLandmarkAndRouteFocus(t *testing.T) {
 		}
 	}
 
-	// 3. Runtime DOM tests: skip link click focus, <nav aria-label="Primary">, aria-current="page" sync,
-	//    route-change focus movement, and silent polling focus preservation.
+	// 3. Runtime DOM tests: skip link click focus, <nav aria-label="Primary">, <lustrous-link href="/"> aria-current="page" sync,
+	//    modified-click pass-through, renderAccessDenied aria-current clearing, route-change focus movement, and silent polling focus preservation.
 	inlineScript := extractInlineScript(t)
 	harness := buildDomHarnessPrefix(inlineScript) + `
 (async () => {
@@ -2382,15 +2391,17 @@ func TestSkipLinkNavLandmarkAndRouteFocus(t *testing.T) {
   ctx.spa.setAuth();
   ctx.spa.renderHeaderUser({ email: "user@example.com", displayName: "Test User" });
 
-  // Verify <nav aria-label="Primary"> wraps #nav-sessions-btn while #sign-out-btn stays outside <nav>.
+  // Verify <nav aria-label="Primary"> wraps <lustrous-link id="nav-sessions-btn" href="/"> while #sign-out-btn stays outside <nav>.
   const headerActions = ctx.document.getElementById("header-actions");
   const nav = headerActions.querySelector('nav[aria-label="Primary"]');
   assert.ok(nav, 'header must contain <nav aria-label="Primary">');
-  const navSessionsBtn = nav.querySelector("#nav-sessions-btn");
-  assert.ok(navSessionsBtn, '#nav-sessions-btn must be inside <nav aria-label="Primary">');
+  const navSessionsLink = nav.querySelector("#nav-sessions-btn");
+  assert.ok(navSessionsLink, '#nav-sessions-btn must be inside <nav aria-label="Primary">');
+  assert.equal(navSessionsLink.tagName, "LUSTROUS-LINK", "#nav-sessions-btn must be a <lustrous-link> so Shadow DOM forwards aria-current");
+  assert.equal(navSessionsLink.getAttribute("href"), "/", '#nav-sessions-btn must have href="/" so lustrous-link renders <a> and forwards aria-current');
   assert.equal(nav.querySelector("#sign-out-btn"), null, "#sign-out-btn must remain outside <nav>");
   assert.ok(headerActions.querySelector("#sign-out-btn"), "#sign-out-btn must still render in #header-actions");
-  assert.equal(navSessionsBtn.getAttribute("aria-current"), "page", 'aria-current="page" must be set on "/"');
+  assert.equal(navSessionsLink.getAttribute("aria-current"), "page", 'aria-current="page" must be set on "/"');
 
   // Verify activating .skip-link moves document.activeElement to <main id="app-view">.
   const skipLink = ctx.document.querySelector(".skip-link");
@@ -2405,9 +2416,15 @@ func TestSkipLinkNavLandmarkAndRouteFocus(t *testing.T) {
   await ctx.spa.renderSessionList(false, { moveFocus: false });
   ctx.spa.navigate("/sessions/s1");
   await new Promise((r) => setTimeout(r, 0));
-  assert.equal(navSessionsBtn.getAttribute("aria-current"), null, 'aria-current must be cleared on "/sessions/s1"');
+  assert.equal(navSessionsLink.getAttribute("aria-current"), null, 'aria-current must be cleared on "/sessions/s1"');
   assert.notEqual(ctx.document.activeElement, ctx.document.body, "navigating to detail must not leave focus on body");
   assert.equal(main.contains(ctx.document.activeElement), true, "navigating to detail must move focus into #app-view");
+
+  // Modified clicks on #nav-sessions-btn must not be intercepted (allow open-in-new-tab).
+  let modPrevented = false;
+  navSessionsLink.dispatchEvent("click", { button: 0, metaKey: true, preventDefault() { modPrevented = true; } });
+  assert.equal(modPrevented, false, "metaKey click on #nav-sessions-btn must not call preventDefault");
+  assert.equal(ctx.window.location.pathname, "/sessions/s1", "metaKey click must not hijack SPA route");
 
   // Silent background poll on detail must leave document.activeElement unchanged.
   const copyBtn = ctx.document.getElementById("copy-transcript-btn");
@@ -2416,12 +2433,19 @@ func TestSkipLinkNavLandmarkAndRouteFocus(t *testing.T) {
   await ctx.spa.renderSessionDetail("s1", true);
   assert.equal(ctx.document.activeElement, copyBtn, "silent detail poll must not move activeElement");
 
-  // Navigate back to /: focus moves into #app-view and aria-current="page" is restored.
-  ctx.spa.navigate("/");
+  // Unmodified click on #nav-sessions-btn intercepts and navigates back to /, restoring aria-current="page".
+  let navPrevented = false;
+  navSessionsLink.dispatchEvent("click", { button: 0, preventDefault() { navPrevented = true; } });
   await new Promise((r) => setTimeout(r, 0));
-  assert.equal(navSessionsBtn.getAttribute("aria-current"), "page", 'aria-current="page" must be restored on "/"');
+  assert.equal(navPrevented, true, "unmodified click on #nav-sessions-btn must preventDefault and SPA-navigate");
+  assert.equal(ctx.window.location.pathname, "/", "unmodified click on #nav-sessions-btn must navigate to /");
+  assert.equal(navSessionsLink.getAttribute("aria-current"), "page", 'aria-current="page" must be restored on "/"');
   assert.notEqual(ctx.document.activeElement, ctx.document.body, "navigating back to list must not leave focus on body");
   assert.equal(main.contains(ctx.document.activeElement), true, "navigating back to list must move focus into #app-view");
+
+  // Rendering Access Denied while pathname is "/" must clear aria-current on #nav-sessions-btn.
+  ctx.spa.renderAccessDenied();
+  assert.equal(navSessionsLink.getAttribute("aria-current"), null, 'renderAccessDenied() must clear aria-current even on "/"');
 })().catch((err) => {
   console.error(err);
   process.exit(1);
@@ -2430,5 +2454,312 @@ func TestSkipLinkNavLandmarkAndRouteFocus(t *testing.T) {
 	runNodeScript(t, harness)
 }
 
+func TestSignInWithGoogleGuardsMissingFirebase(t *testing.T) {
+	appScript := extractInlineScript(t)
+	escapedScript := strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(appScript, `\`, `\\`), "`", "\\`"), "${", `\${`)
 
+	script := `
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
 
+function makeMockElement(id = "") {
+  return {
+    id,
+    innerHTML: "",
+    textContent: "",
+    value: "",
+    style: {},
+    open: false,
+    listeners: new Map(),
+    attributes: new Map(),
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    },
+    setAttribute(k, v) { this.attributes.set(k, v); },
+    getAttribute(k) { return this.attributes.get(k) ?? null; },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    focus() {},
+  };
+}
+
+const elements = new Map();
+for (const id of [
+  "app-view",
+  "app-live-region",
+  "dup-live-region",
+  "dup-compare-dialog",
+  "header-actions",
+  "theme-switcher",
+  "brand-home-btn",
+]) {
+  elements.set(id, makeMockElement(id));
+}
+
+const storage = new Map();
+const docElAttrs = new Map();
+
+const sandbox = {
+  console: { log() {}, warn() {}, error() {} },
+  Date,
+  Math,
+  Number,
+  Array,
+  Object,
+  String,
+  Boolean,
+  Set,
+  Map,
+  Promise,
+  Error,
+  JSON,
+  URL,
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  requestAnimationFrame: (cb) => cb(),
+  fetch: async () => ({ ok: true, status: 200, json: async () => [] }),
+  document: {
+    title: "",
+    activeElement: null,
+    documentElement: {
+      setAttribute(k, v) { docElAttrs.set(k, v); },
+      getAttribute(k) { return docElAttrs.get(k) ?? null; },
+    },
+    getElementById(id) { return elements.get(id) || null; },
+  },
+  window: {
+    __OMI_CONFIG__: {
+      authDisabled: false,
+      firebaseConfig: { apiKey: "test-api-key" },
+    },
+    localStorage: {
+      getItem(k) { return storage.has(k) ? storage.get(k) : null; },
+      setItem(k, v) { storage.set(k, String(v)); },
+    },
+    location: { pathname: "/" },
+    history: { pushState() {} },
+    addEventListener() {},
+  },
+  navigator: { clipboard: { writeText: async () => {} } },
+};
+
+vm.createContext(sandbox);
+vm.runInContext(` + "`" + escapedScript + "`" + ` + ` + "`" + `
+  globalThis.__test = { signInWithGoogle };
+` + "`" + `, sandbox);
+
+(async () => {
+  const initialHtml = elements.get("app-view").innerHTML;
+  assert.ok(
+    initialHtml.includes("Firebase SDK failed to load. Check your network connection and reload."),
+    "boot with authDisabled=false and undefined firebase must show network error banner"
+  );
+
+  // Clear app-view to verify signInWithGoogle() re-renders the guarded error banner without throwing.
+  elements.get("app-view").innerHTML = "";
+  await sandbox.__test.signInWithGoogle();
+
+  const afterClickHtml = elements.get("app-view").innerHTML;
+  assert.ok(
+    afterClickHtml.includes("Firebase SDK failed to load. Check your network connection and reload."),
+    "signInWithGoogle() must guard missing firebase and render network error banner"
+  );
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+	runNodeScript(t, script)
+}
+
+func TestTurnCardSiblingControlsAndAccessibility(t *testing.T) {
+	inlineScript := extractInlineScript(t)
+	harness := buildDomHarnessPrefix(inlineScript) + `
+(async () => {
+  const detail = {
+    Session: {
+      id: "turn-a11y-1",
+      title: "Product Roadmap Sync",
+      status: "completed",
+      has_audio: false,
+      user_speaker_id: 0,
+      speaker_labels: { "0": 'Alice "Lead" <PM>' },
+    },
+    segments: [
+      {
+        speaker_id: 0,
+        speaker: 'Alice "Lead" <PM>',
+        is_user: true,
+        start: 0.0,
+        end: 14.2,
+        text: "Let us review the Q1 priorities.",
+      },
+      {
+        speaker_id: 1,
+        speaker: "Speaker 2",
+        is_user: false,
+        start: 14.5,
+        end: 29.8,
+        text: "Sounds good.",
+      },
+    ],
+  };
+
+  const ctx = createDomSpaContext({
+    sessions: [{ id: "turn-a11y-1", title: "Product Roadmap Sync", status: "completed" }],
+    details: { "turn-a11y-1": detail },
+  });
+
+  await ctx.spa.renderSessionDetail("turn-a11y-1", false, { moveFocus: true });
+
+  const main = ctx.document.getElementById("app-view");
+  assert.ok(!main.innerHTML.includes('<lustrous-pressable class="turn-card"'), "turn-card must not use lustrous-pressable");
+  assert.ok(main.innerHTML.includes('<lustrous-box class="turn-card"'), "turn-card must use lustrous-box");
+
+  const cards = main.querySelectorAll(".turn-card");
+  assert.equal(cards.length, 2, "expected 2 turn cards");
+  for (const card of cards) {
+    assert.equal(card.tagName, "LUSTROUS-BOX");
+  }
+
+  // First turn: escaped quotes & angle brackets in aria-label, plus sibling play button
+  const speakerBtn0 = cards[0].querySelector(".turn-speaker-btn");
+  const playBtn0 = cards[0].querySelector(".turn-play-btn");
+  assert.ok(speakerBtn0, "expected .turn-speaker-btn in turn 0");
+  assert.ok(playBtn0, "expected .turn-play-btn in turn 0");
+  assert.equal(speakerBtn0.tagName, "BUTTON");
+  assert.equal(playBtn0.tagName, "BUTTON");
+  assert.equal(speakerBtn0.parentElement, playBtn0.parentElement, "speaker and play buttons must be siblings");
+  assert.equal(
+    speakerBtn0.getAttribute("aria-label"),
+    "Alice &quot;Lead&quot; &lt;PM&gt; (Me), rename speaker",
+    "speaker button aria-label must HTML-escape quotes and angle brackets"
+  );
+  assert.equal(playBtn0.getAttribute("aria-label"), "Play 0.0s to 14.2s");
+  assert.equal(playBtn0.getAttribute("data-start"), "0");
+
+  // Second turn
+  const speakerBtn1 = cards[1].querySelector(".turn-speaker-btn");
+  const playBtn1 = cards[1].querySelector(".turn-play-btn");
+  assert.equal(speakerBtn1.getAttribute("aria-label"), "Speaker 2, rename speaker");
+  assert.equal(playBtn1.getAttribute("aria-label"), "Play 14.5s to 29.8s");
+
+  // Clicking play button when session has no audio is a safe no-op
+  playBtn0.dispatchEvent("click", {});
+
+  // Dynamic speaker rename + (Me) swap updates both badge text and aria-label
+  ctx.spa.applyUpdatedSpeakerDetail({
+    Session: {
+      ...detail.Session,
+      user_speaker_id: 1,
+      speaker_labels: { "0": "Alice", "1": "Bob" },
+    },
+    segments: [
+      { ...detail.segments[0], speaker: "Alice", is_user: false },
+      { ...detail.segments[1], speaker: "Bob", is_user: true },
+    ],
+  });
+
+  assert.equal(cards[0].querySelector(".turn-speaker-badge").textContent, "Alice");
+  assert.equal(speakerBtn0.getAttribute("aria-label"), "Alice, rename speaker");
+  assert.equal(cards[1].querySelector(".turn-speaker-badge").textContent, "Bob (Me)");
+  assert.equal(speakerBtn1.getAttribute("aria-label"), "Bob (Me), rename speaker");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+	runNodeScript(t, harness)
+}
+
+func TestCodeSnippetReflowConstraints(t *testing.T) {
+	cssBytes, err := fs.ReadFile(AssetsFS(""), "app.css")
+	if err != nil {
+		t.Fatalf("fs.ReadFile(AssetsFS(\"\"), \"app.css\") error = %v", err)
+	}
+	css := string(cssBytes)
+
+	start := strings.Index(css, ".code-snippet {")
+	if start == -1 {
+		t.Fatalf("app.css missing .code-snippet rule")
+	}
+	end := strings.Index(css[start:], "}")
+	if end == -1 {
+		t.Fatalf("app.css .code-snippet rule missing closing brace")
+	}
+	rule := css[start : start+end+1]
+
+	for _, decl := range []string{
+		"width: 100%;",
+		"max-width: 100%;",
+		"min-width: 0;",
+		"overflow-x: auto;",
+	} {
+		if !strings.Contains(rule, decl) {
+			t.Errorf(".code-snippet rule missing %q:\n%s", decl, rule)
+		}
+	}
+}
+
+func TestSessionCardHeaderAndBadgeRowsWrap(t *testing.T) {
+	inlineScript := extractInlineScript(t)
+	harness := buildDomHarnessPrefix(inlineScript) + `
+(async () => {
+  const sessions = [
+    {
+      id: "dup-smart-1",
+      title: "Architecture Design Review",
+      status: "completed",
+      transcription_mode: "smart",
+      has_smart_transcript: true,
+      started_at: "2026-06-01T09:00:00Z",
+      duration_seconds: 180,
+      audio_sha256: "same-audio-hash",
+    },
+    {
+      id: "dup-smart-2",
+      title: "Architecture Design Review Copy",
+      status: "completed",
+      transcription_mode: "smart",
+      has_smart_transcript: true,
+      started_at: "2026-06-01T09:00:05Z",
+      duration_seconds: 180,
+      audio_sha256: "same-audio-hash",
+    },
+  ];
+
+  const ctx = createDomSpaContext({ sessions });
+  await ctx.spa.renderSessionList(false);
+
+  const cardsEl = ctx.document.getElementById("sessions-cards");
+  const card = cardsEl.querySelector('.session-card[data-session-id="dup-smart-1"]');
+  assert.ok(card, "expected duplicate Smart session card");
+
+  const cardBody = card.children[0];
+  assert.ok(cardBody && cardBody.tagName === "LUSTROUS-FLEX", "expected outer column lustrous-flex");
+
+  const headerRow = cardBody.children[0];
+  assert.ok(headerRow && headerRow.tagName === "LUSTROUS-FLEX", "expected header lustrous-flex");
+  assert.equal(headerRow.getAttribute("wrap"), "wrap", "session card header row must set wrap=\"wrap\"");
+
+  const badgeRow = headerRow.children[1];
+  assert.ok(badgeRow && badgeRow.tagName === "LUSTROUS-FLEX", "expected nested badge lustrous-flex");
+  assert.equal(badgeRow.getAttribute("wrap"), "wrap", "session card badge row must set wrap=\"wrap\"");
+
+  const badges = badgeRow.querySelectorAll("lustrous-badge");
+  assert.equal(badges.length, 3, "duplicate Smart session card must render 3 badges");
+  assert.equal(badges[0].getAttribute("tone"), "warning", "first badge should be DUPLICATE warning badge");
+  assert.equal(badges[1].getAttribute("tone"), "cobalt", "second badge should be SMART cobalt badge");
+  assert.equal(badges[2].getAttribute("tone"), "positive", "third badge should be COMPLETED positive badge");
+
+  assert.ok(cardsEl.innerHTML.includes(">DUPLICATE</lustrous-badge>"), "expected DUPLICATE badge text");
+  assert.ok(cardsEl.innerHTML.includes(">SMART</lustrous-badge>"), "expected SMART badge text");
+  assert.ok(cardsEl.innerHTML.includes(">COMPLETED</lustrous-badge>"), "expected COMPLETED badge text");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+	runNodeScript(t, harness)
+}
