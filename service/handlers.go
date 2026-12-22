@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -76,6 +77,7 @@ type Server struct {
 	auth                   *Authenticator
 	spaTmpl                *template.Template
 	webConfig              web.WebConfig
+	webDevDir              string
 	allowedOrigins         []string
 	bgWg                   sync.WaitGroup
 	asyncSem               chan struct{}
@@ -86,6 +88,13 @@ type Server struct {
 // Empty or wildcard entries are ignored; when unset, cross-origin CORS headers are omitted.
 func (s *Server) SetAllowedOrigins(origins []string) {
 	s.allowedOrigins = sanitizeAllowedOrigins(origins)
+}
+
+// SetWebDevDir configures an optional local directory for serving SPA assets
+// (index.html, app.css, app.js) directly from disk with Cache-Control: no-store.
+// Must be called before Routes().
+func (s *Server) SetWebDevDir(dir string) {
+	s.webDevDir = strings.TrimSpace(dir)
 }
 
 // WaitForBackgroundJobs blocks until any in-flight async diarization jobs finish.
@@ -168,7 +177,7 @@ func (s *Server) Routes() http.Handler {
 	// 1. Public Endpoints (SPA Shell, Embedded Static Assets, Client Config & Liveness)
 	mux.HandleFunc("GET /{$}", s.handleWebSPA)
 	mux.HandleFunc("GET /sessions/{id}", s.handleWebSPA)
-	mux.Handle("GET /static/", http.StripPrefix("/static/", web.StaticHandler()))
+	mux.Handle("GET /static/", http.StripPrefix("/static/", web.StaticHandlerWithDevDir(s.webDevDir)))
 	mux.HandleFunc("GET /api/health", s.handleHealth)
 	mux.HandleFunc("GET /api/client-config", s.handleClientConfig)
 
@@ -1789,6 +1798,23 @@ func buildSPACSP(nonce, authDomain string) string {
 }
 
 func (s *Server) handleWebSPA(w http.ResponseWriter, _ *http.Request) {
+	tmpl := s.spaTmpl
+	if s.webDevDir != "" {
+		var err error
+		tmpl, err = web.ParseTemplatesFromFS(web.AssetsFS(s.webDevDir))
+		if err != nil {
+			log.Printf("Failed to parse SPA template from WEB_DEV_DIR %q: %v", s.webDevDir, err)
+			http.Error(w, "failed to load web template", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+	}
+	if tmpl == nil {
+		log.Printf("SPA template is not configured")
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+
 	nonce, err := generateCSPNonce()
 	if err != nil {
 		log.Printf("Failed to generate CSP nonce: %v", err)
@@ -1796,14 +1822,19 @@ func (s *Server) handleWebSPA(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Content-Security-Policy", buildSPACSP(nonce, s.webConfig.AuthDomain))
-
 	cfg := s.webConfig
 	cfg.CSPNonce = nonce
-	if err := s.spaTmpl.Execute(w, cfg); err != nil {
+
+	var buf bytes.Buffer
+	if err := tmpl.Execute(&buf, cfg); err != nil {
 		log.Printf("Template render error: %v", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
 	}
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Content-Security-Policy", buildSPACSP(nonce, s.webConfig.AuthDomain))
+	_, _ = w.Write(buf.Bytes())
 }
 
 func respondJSON(w http.ResponseWriter, status int, data any) {
