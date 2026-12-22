@@ -17,7 +17,9 @@ import 'login_screen.dart';
 import 'session_detail_screen.dart';
 import 'settings_screen.dart';
 import 'setup_wizard_screen.dart';
+import 'widgets/lustrous_action_button.dart';
 import 'widgets/selectable_option_card.dart';
+import 'widgets/semantic_section_heading.dart';
 
 class HomeScreen extends StatefulWidget {
   @visibleForTesting
@@ -136,9 +138,12 @@ class _HomeScreenState extends State<HomeScreen> {
           children: [
             const Text('🎙️', style: TextStyle(fontSize: 22)),
             const SizedBox(width: 8),
-            Text(
-              'Omi Pixel',
-              style: theme.textTheme.titleLarge?.copyWith(fontWeight: FontWeight.bold),
+            Flexible(
+              child: Text(
+                'Omi Pixel',
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.titleLarge?.copyWith(fontWeight: FontWeight.bold),
+              ),
             ),
           ],
         ),
@@ -178,11 +183,10 @@ class _HomeScreenState extends State<HomeScreen> {
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                Expanded(
-                  child: Text(
+                const Expanded(
+                  child: SemanticSectionHeading.titleMedium(
                     'Recent Conversations',
                     overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.bold),
                   ),
                 ),
                 IconButton(
@@ -785,10 +789,7 @@ class _HomeScreenState extends State<HomeScreen> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
-                  'Live Transcription Mode',
-                  style: theme.textTheme.titleLarge?.copyWith(fontWeight: FontWeight.bold),
-                ),
+                const SemanticSectionHeading.titleLarge('Live Transcription Mode'),
                 const SizedBox(height: 6),
                 Text(
                   'Choose how Gemini Transcribe Live 1 formats real-time speech.',
@@ -886,26 +887,31 @@ class _HomeScreenState extends State<HomeScreen> {
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      Row(
-                        children: [
-                          Container(
-                            width: 10,
-                            height: 10,
-                            decoration: BoxDecoration(
-                              shape: BoxShape.circle,
-                              color: lustrous.danger,
+                      Expanded(
+                        child: Row(
+                          children: [
+                            Container(
+                              width: 10,
+                              height: 10,
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                color: lustrous.danger,
+                              ),
                             ),
-                          ),
-                          const SizedBox(width: 8),
-                          Text(
-                            'Recording in Progress',
-                            style: theme.textTheme.titleMedium?.copyWith(
-                              fontWeight: FontWeight.bold,
-                              color: lustrous.onDangerContainer,
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                'Recording in Progress',
+                                style: theme.textTheme.titleMedium?.copyWith(
+                                  fontWeight: FontWeight.bold,
+                                  color: lustrous.onDangerContainer,
+                                ),
+                              ),
                             ),
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
+                      const SizedBox(width: 8),
                       StreamBuilder<int>(
                         stream: SessionManager.instance.durationStream,
                         initialData: SessionManager.instance.elapsedSeconds,
@@ -922,23 +928,14 @@ class _HomeScreenState extends State<HomeScreen> {
                     ],
                   ),
                   const SizedBox(height: 12),
-                  SizedBox(
-                    width: double.infinity,
-                    height: 48,
-                    child: FilledButton.icon(
-                      style: LustrousTheme.destructiveButtonStyle(
-                        context,
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                      ),
-                      onPressed: _openActiveLiveScreen,
-                      icon: const Icon(Icons.graphic_eq),
-                      label: const Text(
-                        'Return to Live Recording',
-                        style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
-                      ),
-                    ),
+                  LustrousActionButton(
+                    minHeight: 48,
+                    destructive: true,
+                    borderRadius: 12,
+                    onPressed: _openActiveLiveScreen,
+                    icon: const Icon(Icons.graphic_eq),
+                    label: 'Return to Live Recording',
+                    labelStyle: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
                   ),
                 ],
               ),
@@ -952,23 +949,14 @@ class _HomeScreenState extends State<HomeScreen> {
             final modeLabel = liveMode == 'smart' ? 'Smart' : 'Verbatim';
             return Column(
               children: [
-                SizedBox(
-                  width: double.infinity,
-                  height: 56,
-                  child: FilledButton.icon(
-                    style: FilledButton.styleFrom(
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(16),
-                      ),
-                    ),
-                    onPressed: _handleStartRecording,
-                    onLongPress: _showLiveModePicker,
-                    icon: const Icon(Icons.mic, size: 22),
-                    label: const Text(
-                      'Start Conversation',
-                      style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-                    ),
-                  ),
+                LustrousActionButton(
+                  minHeight: 56,
+                  borderRadius: 16,
+                  onPressed: _handleStartRecording,
+                  onLongPress: _showLiveModePicker,
+                  icon: const Icon(Icons.mic, size: 22),
+                  label: 'Start Conversation',
+                  labelStyle: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
                 ),
                 const SizedBox(height: 6),
                 Padding(
@@ -1300,9 +1288,11 @@ class _ScanBottomSheetContentState extends State<_ScanBottomSheetContent> {
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  const Text(
-                    'Discover Omi Devices',
-                    style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                  const Expanded(
+                    child: SemanticSectionHeading.titleLarge(
+                      'Discover Omi Devices',
+                      overflow: TextOverflow.ellipsis,
+                    ),
                   ),
                   if (isScanning || _connecting)
                     const SizedBox(

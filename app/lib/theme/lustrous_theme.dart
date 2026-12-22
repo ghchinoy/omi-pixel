@@ -173,11 +173,20 @@ class LustrousColors extends ThemeExtension<LustrousColors> {
 /// Builds Light (Mineral Slate) and Dark (Obsidian Slate) Material 3 themes
 /// aligned with `@ghchinoy/lustrous-lit`.
 class LustrousTheme {
+  static final FilledButtonThemeData _filledButtonTheme = FilledButtonThemeData(
+    style: FilledButton.styleFrom(
+      minimumSize: const Size(64, 48),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+    ),
+  );
+
   /// Accessible button style for destructive and stop actions using the active
   /// theme's `colorScheme.error` / `colorScheme.onError` pair (WCAG 2.2 SC 1.4.3).
   static ButtonStyle destructiveButtonStyle(
     BuildContext context, {
     OutlinedBorder? shape,
+    Size? minimumSize,
+    EdgeInsetsGeometry? padding,
   }) {
     final colorScheme = Theme.of(context).colorScheme;
     return FilledButton.styleFrom(
@@ -186,6 +195,8 @@ class LustrousTheme {
       disabledBackgroundColor: colorScheme.error,
       disabledForegroundColor: colorScheme.onError,
       shape: shape,
+      minimumSize: minimumSize,
+      padding: padding,
     );
   }
 
@@ -245,6 +256,7 @@ class LustrousTheme {
         scrolledUnderElevation: 0,
       ),
       dividerTheme: DividerThemeData(color: scheme.outlineVariant),
+      filledButtonTheme: _filledButtonTheme,
       extensions: const [LustrousColors.light],
     );
   }
@@ -305,6 +317,7 @@ class LustrousTheme {
         scrolledUnderElevation: 0,
       ),
       dividerTheme: DividerThemeData(color: scheme.outlineVariant),
+      filledButtonTheme: _filledButtonTheme,
       extensions: const [LustrousColors.dark],
     );
   }
