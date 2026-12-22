@@ -260,12 +260,17 @@ func main() {
 	maxAsyncJobs := parsePositiveIntEnv("MAX_ASYNC_JOBS", defaultMaxAsyncJobs)
 	maxLiveSessions := parsePositiveIntEnv("MAX_LIVE_SESSIONS", defaultMaxLiveSessions)
 	maxResolveDuplicateIDs := parsePositiveIntEnv("MAX_RESOLVE_DUPLICATE_IDS", defaultMaxResolveDuplicateIDs)
+	allowedOrigins := parseAllowedOrigins(os.Getenv("ALLOWED_ORIGINS"))
+	if len(allowedOrigins) > 0 {
+		log.Printf("Configured allowed CORS/WebSocket origins: %v", allowedOrigins)
+	}
 
 	geminiClient := NewGeminiClient(vertexAuth, projectID, location, geminiModel, titleModel, summaryModel)
 	geminiClient.SetTranscribeLocation(transcribeLocation)
 	liveProxy := NewLiveProxy(vertexAuth, projectID, transcribeLocation, liveModel)
 	liveProxy.SetPersistence(store, audioStore)
 	liveProxy.SetMaxLiveSessions(maxLiveSessions)
+	liveProxy.SetAllowedOrigins(allowedOrigins)
 
 	log.Printf("Gemini Transcribe configured: Batch=%s, Live=%s (TranscribeLoc=%s), Title=%s, Summary=%s (VertexLoc=%s)",
 		geminiModel, liveModel, transcribeLocation, titleModel, summaryModel, location)
@@ -280,6 +285,7 @@ func main() {
 	server := NewServer(store, audioStore, geminiClient, liveProxy, authenticator, spaTmpl, webConfig)
 	server.SetMaxAsyncJobs(maxAsyncJobs)
 	server.SetMaxResolveDuplicateIDs(maxResolveDuplicateIDs)
+	server.SetAllowedOrigins(allowedOrigins)
 	httpServer := &http.Server{
 		Addr:         ":" + port,
 		Handler:      server.Routes(),
