@@ -2,37 +2,20 @@ package web
 
 import (
 	"bytes"
+	"os"
 	"os/exec"
-	"regexp"
 	"strings"
 	"testing"
-)
-
-var (
-	moduleScriptRe = regexp.MustCompile(`(?s)<script type="module"(?:\s+nonce="[^"]*")?>(.*?)</script>`)
-	esmImportRe    = regexp.MustCompile(`(?s)import\s*\{.*?\}\s*from\s*"[^"]+";`)
 )
 
 func extractInlineScript(t *testing.T) string {
 	t.Helper()
 
-	tmpl, err := ParseTemplates()
+	data, err := os.ReadFile("assets/app.js")
 	if err != nil {
-		t.Fatalf("ParseTemplates() error = %v", err)
+		t.Fatalf("os.ReadFile(assets/app.js) error = %v", err)
 	}
-
-	var buf bytes.Buffer
-	if err := tmpl.Execute(&buf, WebConfig{AuthDisabled: false}); err != nil {
-		t.Fatalf("tmpl.Execute() error = %v", err)
-	}
-
-	matches := moduleScriptRe.FindStringSubmatch(buf.String())
-	if len(matches) < 2 {
-		t.Fatalf("could not find <script type=\"module\"> block in rendered SPA HTML")
-	}
-
-	script := esmImportRe.ReplaceAllString(matches[1], "")
-	return strings.TrimSpace(script)
+	return strings.TrimSpace(string(data))
 }
 
 func runNodeScript(t *testing.T, script string) {
@@ -496,12 +479,19 @@ func TestLustrousUpgradeAndHeadingSemantics(t *testing.T) {
 	for _, want := range []string{
 		`https://cdn.jsdelivr.net/npm/@ghchinoy/lustrous-lit@0.3.1/fonts/lustrous-fonts.css`,
 		`https://cdn.jsdelivr.net/npm/@ghchinoy/lustrous-lit@0.3.1/dist/lustrous-theme.css`,
-		`from "/static/lustrous-lit-0.3.1.bundle.js"`,
+		`href="/static/app.css"`,
+		`src="/static/app.js"`,
+		`window.__OMI_CONFIG__`,
 		`<h1 class="brand-heading">`,
 	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("rendered SPA HTML missing %q", want)
 		}
+	}
+
+	inlineScript := extractInlineScript(t)
+	if !strings.Contains(inlineScript, `"/static/lustrous-lit-0.3.1.bundle.js"`) {
+		t.Errorf("assets/app.js missing vendored lustrous bundle reference")
 	}
 
 	// Ensure #brand-home-btn does not nest heading="1" inside the button (which hides the h1 from assistive tech).
@@ -519,7 +509,6 @@ func TestLustrousUpgradeAndHeadingSemantics(t *testing.T) {
 	}
 
 	// Verify activateView focuses lustrous-text[heading="2"] when present, falling back to #app-view.
-	inlineScript := extractInlineScript(t)
 	harness := buildHarnessPrefix(inlineScript) + `
 const ctx = createSpaContext();
 const main = ctx.elements.get("app-view");
@@ -2129,6 +2118,187 @@ func TestDuplicateCompareModalLazySharedAudioAndAbortCleanup(t *testing.T) {
 });
 `
 	runNodeScript(t, harness)
+}
+
+func TestAuthDisabledOmitsFirebaseScripts(t *testing.T) {
+	tmpl, err := ParseTemplates()
+	if err != nil {
+		t.Fatalf("ParseTemplates() error = %v", err)
+	}
+
+	var disabledBuf bytes.Buffer
+	if err := tmpl.Execute(&disabledBuf, WebConfig{AuthDisabled: true, CSPNonce: "nonce-1"}); err != nil {
+		t.Fatalf("tmpl.Execute(AuthDisabled=true) error = %v", err)
+	}
+	disabledHTML := disabledBuf.String()
+	if strings.Contains(disabledHTML, "firebase-app-compat.js") || strings.Contains(disabledHTML, "firebase-auth-compat.js") {
+		t.Errorf("AuthDisabled=true HTML must omit Firebase CDN scripts")
+	}
+	if !strings.Contains(strings.Join(strings.Fields(disabledHTML), " "), "authDisabled: true") {
+		t.Errorf("AuthDisabled=true HTML missing authDisabled: true in window.__OMI_CONFIG__")
+	}
+
+	var enabledBuf bytes.Buffer
+	if err := tmpl.Execute(&enabledBuf, WebConfig{AuthDisabled: false, APIKey: "k", CSPNonce: "nonce-2"}); err != nil {
+		t.Fatalf("tmpl.Execute(AuthDisabled=false) error = %v", err)
+	}
+	enabledHTML := enabledBuf.String()
+	enabledNormalized := strings.Join(strings.Fields(enabledHTML), " ")
+	for _, want := range []string{
+		"firebase-app-compat.js",
+		"firebase-auth-compat.js",
+		"authDisabled: false",
+	} {
+		if !strings.Contains(enabledNormalized, want) {
+			t.Errorf("AuthDisabled=false HTML missing %q", want)
+		}
+	}
+}
+
+func TestAuthDisabledHidesSignOutAndOfflineLustrousFallbackBoots(t *testing.T) {
+	appScript := extractInlineScript(t)
+	escapedScript := strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(appScript, `\`, `\\`), "`", "\\`"), "${", `\${`)
+
+	script := `
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+
+function makeMockElement(id = "") {
+  return {
+    id,
+    innerHTML: "",
+    textContent: "",
+    value: "",
+    style: {},
+    open: false,
+    listeners: new Map(),
+    attributes: new Map(),
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    },
+    setAttribute(k, v) { this.attributes.set(k, v); },
+    getAttribute(k) { return this.attributes.get(k) ?? null; },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    focus() {},
+  };
+}
+
+function runBoot(authDisabled) {
+  const elements = new Map();
+  for (const id of [
+    "app-view",
+    "app-live-region",
+    "dup-live-region",
+    "dup-compare-dialog",
+    "header-actions",
+    "theme-switcher",
+    "brand-home-btn",
+  ]) {
+    elements.set(id, makeMockElement(id));
+  }
+  const storage = new Map();
+  const docElAttrs = new Map();
+  const fetchUrls = [];
+  const warnings = [];
+
+  const sandbox = {
+    console: {
+      log() {},
+      warn(...args) { warnings.push(args.join(" ")); },
+      error() {},
+    },
+    Date,
+    Math,
+    Number,
+    Array,
+    Object,
+    String,
+    Boolean,
+    Set,
+    Map,
+    Promise,
+    Error,
+    JSON,
+    URL,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    requestAnimationFrame: (cb) => cb(),
+    fetch: async (url) => {
+      fetchUrls.push(url);
+      return { ok: true, status: 200, json: async () => [] };
+    },
+    document: {
+      title: "",
+      activeElement: null,
+      documentElement: {
+        setAttribute(k, v) { docElAttrs.set(k, v); },
+        getAttribute(k) { return docElAttrs.get(k) ?? null; },
+      },
+      getElementById(id) { return elements.get(id) || null; },
+    },
+    window: {
+      __OMI_CONFIG__: {
+        authDisabled,
+        firebaseConfig: { apiKey: "" },
+      },
+      localStorage: {
+        getItem(k) { return storage.has(k) ? storage.get(k) : null; },
+        setItem(k, v) { storage.set(k, String(v)); },
+      },
+      location: { pathname: "/" },
+      history: { pushState() {} },
+      addEventListener() {},
+    },
+    navigator: { clipboard: { writeText: async () => {} } },
+  };
+
+  vm.createContext(sandbox);
+  vm.runInContext(` + "`" + escapedScript + "`" + ` + ` + "`" + `
+    globalThis.__test = {
+      initLustrousHelpers,
+      renderHeaderUser,
+      showSnack: (...args) => showSnack(...args),
+      setLustrousTheme: (...args) => setLustrousTheme(...args),
+      readLustrousThemePreference: (...args) => readLustrousThemePreference(...args),
+    };
+  ` + "`" + `, sandbox);
+
+  return { sandbox, elements, storage, docElAttrs, fetchUrls, warnings };
+}
+
+(async () => {
+  // 1. AuthDisabled=true: boots routeView, omits #sign-out-btn, survives failed Lustrous dynamic import.
+  const noAuth = runBoot(true);
+  await new Promise((r) => setTimeout(r, 0));
+
+  const headerHtml = noAuth.elements.get("header-actions").innerHTML;
+  assert.ok(headerHtml.includes("nav-sessions-btn"), "header should include Sessions button");
+  assert.ok(!headerHtml.includes("sign-out-btn"), "header must omit #sign-out-btn when authDisabled is true");
+  assert.ok(noAuth.fetchUrls.includes("/api/sessions"), "routeView must boot and fetch /api/sessions when authDisabled is true");
+
+  const loaded = await noAuth.sandbox.__test.initLustrousHelpers(() => Promise.reject(new Error("offline")));
+  assert.equal(loaded, false, "initLustrousHelpers must return false when bundle import fails");
+  noAuth.sandbox.__test.setLustrousTheme("dark", { storageKey: "omi-pixel-theme" });
+  assert.equal(noAuth.docElAttrs.get("data-theme"), "dark");
+  assert.equal(noAuth.sandbox.__test.readLustrousThemePreference("omi-pixel-theme", "system"), "dark");
+  noAuth.sandbox.__test.showSnack("Saved offline");
+  assert.equal(noAuth.elements.get("app-live-region").getAttribute("message"), "Saved offline");
+
+  // 2. AuthDisabled=false: renderHeaderUser includes #sign-out-btn.
+  const withAuth = runBoot(false);
+  withAuth.sandbox.__test.renderHeaderUser({ email: "user@example.com", displayName: "User" });
+  assert.ok(
+    withAuth.elements.get("header-actions").innerHTML.includes("sign-out-btn"),
+    "header must include #sign-out-btn when authDisabled is false"
+  );
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+	runNodeScript(t, script)
 }
 
 

@@ -139,7 +139,7 @@ jobs:
             printf "%s\n" "${CERT_INFO}" | grep -E "Owner:|Valid from:|SHA1:|SHA256:" || true
           fi
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            if ! printf "%s\n" "${CERT_INFO}" | grep -qiE "Signer #[0-9]+ certificate DN:|Owner:"; then
+            if ! printf "%s\n" "${CERT_INFO}" | grep -qiE "(Signer #[0-9]+|V[0-9]+ Signer:?) certificate DN:|Owner:"; then
               echo "::error::Unable to verify APK signing certificate for tagged release ${GITHUB_REF_NAME}."
               exit 1
             fi

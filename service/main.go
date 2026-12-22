@@ -282,10 +282,16 @@ func main() {
 
 	webConfig := buildWebConfig(projectID, authDisabled, os.Getenv)
 
+	webDevDir := strings.TrimSpace(os.Getenv("WEB_DEV_DIR"))
+	if webDevDir != "" {
+		log.Printf("Web SPA dev live-reload enabled from %q", webDevDir)
+	}
+
 	server := NewServer(store, audioStore, geminiClient, liveProxy, authenticator, spaTmpl, webConfig)
 	server.SetMaxAsyncJobs(maxAsyncJobs)
 	server.SetMaxResolveDuplicateIDs(maxResolveDuplicateIDs)
 	server.SetAllowedOrigins(allowedOrigins)
+	server.SetWebDevDir(webDevDir)
 	httpServer := &http.Server{
 		Addr:         ":" + port,
 		Handler:      server.Routes(),
