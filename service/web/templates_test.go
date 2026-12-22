@@ -784,7 +784,8 @@ function createDomSpaContext(options = {}) {
   };
 
   const rootNodes = [
-    makeNode("main", new Map([["id", "app-view"]])),
+    makeNode("a", new Map([["href", "#app-view"], ["class", "skip-link"]])),
+    makeNode("main", new Map([["id", "app-view"], ["tabindex", "-1"]])),
     makeNode("div", new Map([["id", "app-live-region"]])),
     makeNode("div", new Map([["id", "dup-live-region"]])),
     dupDialogNode,
@@ -915,6 +916,7 @@ function createDomSpaContext(options = {}) {
       reprocessSession,
       navigate,
       routeView,
+      renderHeaderUser,
       renderAuthGate,
       renderAccessDenied,
       signOut,
@@ -2300,5 +2302,133 @@ function runBoot(authDisabled) {
 `
 	runNodeScript(t, script)
 }
+
+func TestSkipLinkNavLandmarkAndRouteFocus(t *testing.T) {
+	tmpl, err := ParseTemplates()
+	if err != nil {
+		t.Fatalf("ParseTemplates() error = %v", err)
+	}
+
+	var buf bytes.Buffer
+	if err := tmpl.Execute(&buf, WebConfig{AuthDisabled: false}); err != nil {
+		t.Fatalf("tmpl.Execute() error = %v", err)
+	}
+	html := buf.String()
+
+	// 1. Skip link must be the first child inside <body> before <header class="app-header">,
+	//    targeting #app-view, and <main id="app-view" tabindex="-1"> must exist.
+	bodyIdx := strings.Index(html, "<body>")
+	skipIdx := strings.Index(html, `<a href="#app-view" class="skip-link">Skip to main content</a>`)
+	headerIdx := strings.Index(html, `<header class="app-header">`)
+	if bodyIdx == -1 || skipIdx == -1 || headerIdx == -1 {
+		t.Fatalf("missing expected shell markup: body=%d skip=%d header=%d", bodyIdx, skipIdx, headerIdx)
+	}
+	betweenBodyAndSkip := strings.TrimSpace(html[bodyIdx+len("<body>") : skipIdx])
+	if betweenBodyAndSkip != "" {
+		t.Errorf("skip link must be the first child inside <body>, found %q before it", betweenBodyAndSkip)
+	}
+	if skipIdx > headerIdx {
+		t.Errorf("skip link (idx %d) must precede <header class=\"app-header\"> (idx %d)", skipIdx, headerIdx)
+	}
+	if !strings.Contains(html, `<main id="app-view" tabindex="-1">`) {
+		t.Errorf("rendered HTML missing <main id=\"app-view\" tabindex=\"-1\">")
+	}
+
+	// 2. app.css must define focus-revealed .skip-link styles using Lustrous tokens and suppress non-keyboard focus rings on #app-view.
+	cssBytes, err := os.ReadFile("assets/app.css")
+	if err != nil {
+		t.Fatalf("os.ReadFile(assets/app.css) error = %v", err)
+	}
+	css := string(cssBytes)
+	for _, want := range []string{
+		".skip-link {",
+		".skip-link:focus,",
+		".skip-link:focus-visible {",
+		"--lustrous-color-primary",
+		"--lustrous-color-on-primary",
+		"--lustrous-radius-s",
+		"#app-view:focus:not(:focus-visible)",
+		"outline: none;",
+	} {
+		if !strings.Contains(css, want) {
+			t.Errorf("assets/app.css missing %q", want)
+		}
+	}
+
+	// 3. Runtime DOM tests: skip link click focus, <nav aria-label="Primary">, aria-current="page" sync,
+	//    route-change focus movement, and silent polling focus preservation.
+	inlineScript := extractInlineScript(t)
+	harness := buildDomHarnessPrefix(inlineScript) + `
+(async () => {
+  const sessions = [
+    {
+      id: "s1",
+      title: "Product Roadmap Sync",
+      summary: "Reviewed accessibility roadmap",
+      device_id: "pixel-9",
+      status: "completed",
+      started_at: "2026-06-01T09:00:00Z",
+      duration_seconds: 45,
+    },
+  ];
+  const details = {
+    s1: {
+      Session: sessions[0],
+      segments: [{ speaker: "Speaker 1", speaker_id: 0, start: 0, end: 4, text: "Hello team." }],
+    },
+  };
+
+  const ctx = createDomSpaContext({ sessions, details });
+  ctx.spa.setAuth();
+  ctx.spa.renderHeaderUser({ email: "user@example.com", displayName: "Test User" });
+
+  // Verify <nav aria-label="Primary"> wraps #nav-sessions-btn while #sign-out-btn stays outside <nav>.
+  const headerActions = ctx.document.getElementById("header-actions");
+  const nav = headerActions.querySelector('nav[aria-label="Primary"]');
+  assert.ok(nav, 'header must contain <nav aria-label="Primary">');
+  const navSessionsBtn = nav.querySelector("#nav-sessions-btn");
+  assert.ok(navSessionsBtn, '#nav-sessions-btn must be inside <nav aria-label="Primary">');
+  assert.equal(nav.querySelector("#sign-out-btn"), null, "#sign-out-btn must remain outside <nav>");
+  assert.ok(headerActions.querySelector("#sign-out-btn"), "#sign-out-btn must still render in #header-actions");
+  assert.equal(navSessionsBtn.getAttribute("aria-current"), "page", 'aria-current="page" must be set on "/"');
+
+  // Verify activating .skip-link moves document.activeElement to <main id="app-view">.
+  const skipLink = ctx.document.querySelector(".skip-link");
+  const main = ctx.document.getElementById("app-view");
+  assert.ok(skipLink, ".skip-link must exist in DOM");
+  let prevented = false;
+  skipLink.dispatchEvent("click", { preventDefault() { prevented = true; } });
+  assert.equal(prevented, true, "skip link click handler should prevent hash jump");
+  assert.equal(ctx.document.activeElement, main, "activating .skip-link must focus <main id=\"app-view\">");
+
+  // Initial list render (non-route boot) then navigate to /sessions/s1: focus moves inside #app-view and aria-current clears.
+  await ctx.spa.renderSessionList(false, { moveFocus: false });
+  ctx.spa.navigate("/sessions/s1");
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(navSessionsBtn.getAttribute("aria-current"), null, 'aria-current must be cleared on "/sessions/s1"');
+  assert.notEqual(ctx.document.activeElement, ctx.document.body, "navigating to detail must not leave focus on body");
+  assert.equal(main.contains(ctx.document.activeElement), true, "navigating to detail must move focus into #app-view");
+
+  // Silent background poll on detail must leave document.activeElement unchanged.
+  const copyBtn = ctx.document.getElementById("copy-transcript-btn");
+  assert.ok(copyBtn, "#copy-transcript-btn must exist on detail view");
+  copyBtn.focus();
+  await ctx.spa.renderSessionDetail("s1", true);
+  assert.equal(ctx.document.activeElement, copyBtn, "silent detail poll must not move activeElement");
+
+  // Navigate back to /: focus moves into #app-view and aria-current="page" is restored.
+  ctx.spa.navigate("/");
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(navSessionsBtn.getAttribute("aria-current"), "page", 'aria-current="page" must be restored on "/"');
+  assert.notEqual(ctx.document.activeElement, ctx.document.body, "navigating back to list must not leave focus on body");
+  assert.equal(main.contains(ctx.document.activeElement), true, "navigating back to list must move focus into #app-view");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+	runNodeScript(t, harness)
+}
+
 
 
