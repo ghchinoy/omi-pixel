@@ -64,6 +64,9 @@ audio {
   display: none !important;
 }
 .code-snippet {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   margin: 0;
   padding: var(--lustrous-space-m, 12px);
   border-radius: var(--lustrous-radius-m, 10px);
@@ -236,13 +239,41 @@ audio {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  min-height: 24px;
+  padding: 0 4px;
   background: transparent;
   border: 0;
-  padding: 0;
+  border-radius: 9999px;
   cursor: pointer;
 }
 .turn-speaker-btn:hover {
   opacity: 0.85;
+}
+.turn-play-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  padding: 4px 10px;
+  border: 1px solid var(--lustrous-color-outline-variant, #334155);
+  border-radius: 9999px;
+  background: var(--lustrous-color-surface-container, transparent);
+  color: var(--lustrous-color-on-surface, #e2e8f0);
+  font: inherit;
+  font-size: 0.82rem;
+  font-weight: 500;
+  line-height: 1.2;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+.turn-play-btn:hover {
+  background: var(--lustrous-color-surface-container-high, rgba(148, 163, 184, 0.12));
+  border-color: var(--lustrous-color-outline, #64748b);
+}
+.turn-speaker-btn:focus-visible,
+.turn-play-btn:focus-visible {
+  outline: 2px solid var(--lustrous-color-primary, #60a5fa);
+  outline-offset: 2px;
 }
 #app-view:focus-visible,
 #app-view lustrous-text[heading="2"][tabindex="-1"]:focus-visible {
