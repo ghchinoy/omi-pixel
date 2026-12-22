@@ -8,6 +8,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.6] - 2026-12-22
+
+### Performance
+- **Scoped Flutter Playback Updates & Virtualized Turns (`app/`)**: Replaced full-screen `setState` on 5 Hz `positionStream` ticks in `SessionDetailScreen` with `_positionSecNotifier` and `_activeSegmentIndicesNotifier` (`ValueNotifier`), switched transcript turns to `CustomScrollView` + `SliverList.builder`, and fixed stacked `_posSub` listeners (#48).
+- **O(1) In-Place WAV Header Reservation & Non-Blocking Startup (`app/`)**: Reserved the 44-byte RIFF header in `<sessionId>.wav.part` at recording start, patched it in place on stop/recovery without copying PCM bytes, retained backward-compatible v0.5.5 `.pcm` crash recovery, and moved orphan recovery to run non-blocking at startup (#49).
+- **Split Flutter Session Cache (`app/`)**: Replaced monolithic `SharedPreferences` full-history serialization with a lightweight `sessions_index.json` metadata index plus per-session `sessions/<sanitized_id>.json` detail files under `omi_session_cache/`, with one-time legacy migration serialized safely against `clearCachedSessions()` (#51).
+
+### Accessibility & UX
+- **Web Review SPA Embedded Static Split & Dev Live-Reload (`service/web/`)**: Extracted the inline SPA into `go:embed`-backed `service/web/assets/{index.html,app.css,app.js}` with opt-in `WEB_DEV_DIR` live-reload, `no-cache`/`no-store` caching on unversioned assets, offline Lustrous theme/snackbar fallbacks, and an offline missing-`firebase` guard in `signInWithGoogle()` (#50, #52).
+- **Web Review WCAG 2.2 Accessibility Sweep (`service/web/`)**:
+  - Added a focus-revealed skip link (`Skip to main content`) and `<nav aria-label="Primary">` wrapping `<lustrous-link id="nav-sessions-btn" href="/">` with Shadow DOM `aria-current="page"` sync (#61).
+  - Replaced nested `<lustrous-pressable>` turn cards with non-interactive `<lustrous-box>` containers and sibling `.turn-speaker-btn` / `.turn-play-btn` controls with live `aria-label` updates (#54).
+  - Upgraded speaker name input border/placeholder/label contrast (`>= 4.5:1` / `>= 3:1`) with explicit `<label for=...>` pairing (#56).
+  - Fixed dangling `#dup-compare-dialog` `aria-labelledby` across loading/error/loaded states and added descriptive `aria-label`s to audio players and duplicate compare buttons (#57).
+  - Constrained `.code-snippet` width and enabled flex wrapping on session card headers and badge rows for 320px viewport reflow (#53, #59).
+- **Flutter Companion WCAG 2.2 Accessibility Sweep (`app/`)**:
+  - Switched `LiveScreen` audio health pill states to paired opaque `LustrousColors` container tokens (`>= 5.2:1` Light & Dark) (#55).
+  - Introduced `SemanticSectionHeading` (`Semantics(header: true)`) across `HomeScreen`, `LoginScreen`, `SessionDetailScreen`, `SettingsScreen`, and `SetupWizardScreen` (#58).
+  - Introduced scalable `LustrousActionButton`, 48dp `FilledButtonThemeData` minimums, scrollable `LoginScreen`, and 200% text-scale reflow guards (#60).
+  - Introduced `AccessibleStatusBanner` with disciplined `Semantics(liveRegion: true)` and bound URL validation errors directly to `InputDecoration.errorText` (#62).
+
+### CI & Maintenance
+- **Release APK Signing Regex & CI Benchmark Stability (`.github/workflows/`, `app/test/`)**: Updated `apksigner` certificate DN regex to accept `V2 Signer: certificate DN:` on `v*` release tags and relaxed the O(1) WAV benchmark wall-clock ceiling from 50 ms to 500 ms while preserving strict 44-byte assertions.
+
 ## [0.5.5] - 2026-12-21
 
 ### Performance
@@ -223,7 +247,8 @@ _Initial release._
 - Audio playback cards with turn tap-to-seek synchronization on both mobile and web clients.
 - Infrastructure automation scripts (`infra/`) and top-level `Makefile`.
 
-[Unreleased]: https://github.com/ghchinoy/omi-pixel/compare/v0.5.5...HEAD
+[Unreleased]: https://github.com/ghchinoy/omi-pixel/compare/v0.5.6...HEAD
+[0.5.6]: https://github.com/ghchinoy/omi-pixel/compare/v0.5.5...v0.5.6
 [0.5.5]: https://github.com/ghchinoy/omi-pixel/compare/v0.5.4...v0.5.5
 [0.5.4]: https://github.com/ghchinoy/omi-pixel/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/ghchinoy/omi-pixel/compare/v0.5.2...v0.5.3

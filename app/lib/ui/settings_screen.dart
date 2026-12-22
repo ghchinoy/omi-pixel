@@ -21,7 +21,7 @@ import 'widgets/accessible_status_banner.dart';
 import 'widgets/semantic_section_heading.dart';
 
 class SettingsScreen extends StatefulWidget {
-  static const String appVersion = String.fromEnvironment('APP_VERSION', defaultValue: '0.5.5+18');
+  static const String appVersion = String.fromEnvironment('APP_VERSION', defaultValue: '0.5.6+19');
   final Future<http.Response> Function(Uri uri)? httpGet;
   final Future<void> Function(FirebaseOptions options)? initializeFirebase;
 

@@ -2,7 +2,7 @@ name: omi_pixel
 description: "Minimal Omi companion app for Android Pixel 11 with Gemini Transcribe Live 1 and diarization."
 publish_to: 'none'
 
-version: 0.5.5+18
+version: 0.5.6+19
 
 environment:
   sdk: '>=3.3.0 <4.0.0'
