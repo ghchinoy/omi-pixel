@@ -64,6 +64,9 @@ audio {
   display: none !important;
 }
 .code-snippet {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   margin: 0;
   padding: var(--lustrous-space-m, 12px);
   border-radius: var(--lustrous-radius-m, 10px);

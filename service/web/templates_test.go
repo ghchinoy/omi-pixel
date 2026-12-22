@@ -2,6 +2,7 @@ package web
 
 import (
 	"bytes"
+	"io/fs"
 	"os"
 	"os/exec"
 	"strings"
@@ -2418,6 +2419,35 @@ vm.runInContext(` + "`" + escapedScript + "`" + ` + ` + "`" + `
 });
 `
 	runNodeScript(t, script)
+}
+
+func TestCodeSnippetReflowConstraints(t *testing.T) {
+	cssBytes, err := fs.ReadFile(AssetsFS(""), "app.css")
+	if err != nil {
+		t.Fatalf("fs.ReadFile(AssetsFS(\"\"), \"app.css\") error = %v", err)
+	}
+	css := string(cssBytes)
+
+	start := strings.Index(css, ".code-snippet {")
+	if start == -1 {
+		t.Fatalf("app.css missing .code-snippet rule")
+	}
+	end := strings.Index(css[start:], "}")
+	if end == -1 {
+		t.Fatalf("app.css .code-snippet rule missing closing brace")
+	}
+	rule := css[start : start+end+1]
+
+	for _, decl := range []string{
+		"width: 100%;",
+		"max-width: 100%;",
+		"min-width: 0;",
+		"overflow-x: auto;",
+	} {
+		if !strings.Contains(rule, decl) {
+			t.Errorf(".code-snippet rule missing %q:\n%s", decl, rule)
+		}
+	}
 }
 
 
