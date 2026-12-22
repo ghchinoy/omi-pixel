@@ -566,6 +566,10 @@ function renderHeaderGuest() {
 }
 
 async function signInWithGoogle() {
+  if (typeof firebase === "undefined" || !firebase.auth || !auth) {
+    renderAuthGate("Firebase SDK failed to load. Check your network connection and reload.");
+    return;
+  }
   const provider = new firebase.auth.GoogleAuthProvider();
   try {
     await auth.signInWithPopup(provider);
