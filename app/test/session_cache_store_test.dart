@@ -264,6 +264,49 @@ void main() {
       expect(await racingStore.loadDetail('sess_race_1'), isNull);
       expect(await racingStore.loadDetail('sess_race_2'), isNull);
       expect(await racingStore.loadIndex(), isEmpty);
+
+      // Returned empty list must be mutable so callers mutating in place do not throw.
+      final probe = _buildRichSession('sess_after_race', segmentCount: 1);
+      expect(() => loaded.add(probe), returnsNormally);
+      expect(loaded, hasLength(1));
+    });
+
+    test('SessionManager remains mutable when clearCachedSessions() races with _loadLocalSessions()', () async {
+      final s1 = _buildRichSession('sess_sm_race_1', segmentCount: 1);
+      SharedPreferences.setMockInitialValues({
+        SessionCacheStore.legacyPrefsKey: jsonEncode([s1.toJson()]),
+      });
+
+      final firstWriteStarted = Completer<void>();
+      final allowFirstWriteToFinish = Completer<void>();
+
+      final racingStore = SessionCacheStore(
+        baseDirProvider: () async => tempDir,
+        atomicWriterForTesting: (File target, String content) async {
+          if (!firstWriteStarted.isCompleted) {
+            firstWriteStarted.complete();
+            await allowFirstWriteToFinish.future;
+          }
+          await target.writeAsString(content, flush: true);
+        },
+      );
+
+      final sm = SessionManager.instance;
+      sm.setCacheStoreForTesting(racingStore);
+
+      final loadFuture = sm.loadLocalSessionsForTesting();
+      await firstWriteStarted.future;
+
+      final clearFuture = sm.clearCachedSessions();
+      allowFirstWriteToFinish.complete();
+
+      await loadFuture;
+      await clearFuture;
+
+      final nextSession = _buildRichSession('sess_after_clear', segmentCount: 1);
+      expect(() => sm.updateCachedSession(nextSession), returnsNormally);
+      await sm.flushCacheWritesForTesting();
+      expect(sm.cachedSessions.map((s) => s.id), ['sess_after_clear']);
     });
   });
 

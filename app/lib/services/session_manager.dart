@@ -1509,7 +1509,7 @@ class SessionManager with WidgetsBindingObserver {
   }
 
   Future<void> _loadLocalSessions() async {
-    _cachedSessions = await _cacheStore.loadIndex();
+    _cachedSessions = List<Session>.from(await _cacheStore.loadIndex());
     _sessionsController.add(_cachedSessions);
   }
 }

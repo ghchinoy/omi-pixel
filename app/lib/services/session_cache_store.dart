@@ -181,7 +181,7 @@ class SessionCacheStore {
     // 1. Check for legacy SharedPreferences cache and migrate if present.
     try {
       final prefs = await SharedPreferences.getInstance();
-      if (_clearGeneration != clearGen) return const <Session>[];
+      if (_clearGeneration != clearGen) return <Session>[];
       final legacyRaw = prefs.getString(legacyPrefsKey);
       if (legacyRaw != null) {
         final migrated = await _migrateLegacyCache(prefs, legacyRaw, clearGen);
@@ -193,15 +193,15 @@ class SessionCacheStore {
       debugPrint('[SessionCacheStore] Legacy migration check failed: $e');
     }
 
-    if (_clearGeneration != clearGen) return const <Session>[];
+    if (_clearGeneration != clearGen) return <Session>[];
 
     // 2. Load lightweight metadata index from disk.
     try {
       final file = await _indexFile(create: false);
-      if (_clearGeneration != clearGen) return const <Session>[];
+      if (_clearGeneration != clearGen) return <Session>[];
       if (file == null || !await file.exists()) return [];
       final raw = await file.readAsString();
-      if (_clearGeneration != clearGen) return const <Session>[];
+      if (_clearGeneration != clearGen) return <Session>[];
       final decoded = jsonDecode(raw);
       if (decoded is! List<dynamic>) return [];
       return decoded
@@ -289,7 +289,7 @@ class SessionCacheStore {
     });
 
     if (aborted || _clearGeneration != clearGen) {
-      return const <Session>[];
+      return <Session>[];
     }
 
     // Return lightweight index-shaped sessions matching sessions_index.json.
