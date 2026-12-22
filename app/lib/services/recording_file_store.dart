@@ -63,27 +63,36 @@ class RecordingFileStore {
     int flushThresholdBytes = defaultFlushThresholdBytes,
     Duration flushInterval = defaultFlushInterval,
     @visibleForTesting Future<RandomAccessFile> Function(File file)? fileOpener,
+    @visibleForTesting Future<RandomAccessFile> Function(File file)? appendFileOpener,
   })  : _baseDirProvider = baseDirProvider ?? getApplicationDocumentsDirectory,
         _flushThresholdBytes = flushThresholdBytes,
         _flushInterval = flushInterval,
-        _fileOpener = fileOpener ?? _defaultFileOpener;
+        _fileOpener = fileOpener ?? _defaultFileOpener,
+        _appendFileOpener = appendFileOpener ?? _defaultAppendFileOpener;
 
   static const String _recordingsSubdir = 'omi_recordings';
   static const String _queueFileName = 'pending_uploads.json';
+  static const String _partExtension = '.wav.part';
+  static const String _legacyPcmExtension = '.pcm';
+  static const int _wavHeaderLength = 44;
 
   /// Default batch size threshold: 16 KB (~0.5 seconds of 16 kHz 16-bit mono PCM).
   static const int defaultFlushThresholdBytes = 16 * 1024;
 
-  /// Default durability flush cadence: 2 seconds so orphaned `.pcm` files survive crashes.
+  /// Default durability flush cadence: 2 seconds so orphaned `.wav.part` files survive crashes.
   static const Duration defaultFlushInterval = Duration(seconds: 2);
 
   static Future<RandomAccessFile> _defaultFileOpener(File file) =>
       file.open(mode: FileMode.write);
 
+  static Future<RandomAccessFile> _defaultAppendFileOpener(File file) =>
+      file.open(mode: FileMode.append);
+
   final Future<Directory> Function() _baseDirProvider;
   final int _flushThresholdBytes;
   final Duration _flushInterval;
   final Future<RandomAccessFile> Function(File file) _fileOpener;
+  final Future<RandomAccessFile> Function(File file) _appendFileOpener;
 
   RandomAccessFile? _activePcmFile;
   File? _activePcmPath;
@@ -112,13 +121,22 @@ class RecordingFileStore {
     return File('${dir.path}/$_queueFileName');
   }
 
-  /// Opens a new on-device PCM file for streaming chunks during an active recording.
+  /// Opens a new on-device `.wav.part` file with a reserved 44-byte RIFF placeholder header
+  /// for streaming PCM chunks during an active recording.
   Future<File> startPcmStream(String sessionId) async {
     await closeActivePcmStream();
     final dir = await _recordingsDir();
-    final pcmFile = File('${dir.path}/$sessionId.pcm');
-    final raf = await _fileOpener(pcmFile);
-    _activePcmPath = pcmFile;
+    final partFile = File('${dir.path}/$sessionId$_partExtension');
+    final raf = await _fileOpener(partFile);
+    try {
+      await raf.writeFrom(AudioDecoder.createWavHeader(0));
+    } catch (e) {
+      try {
+        await raf.close();
+      } catch (_) {}
+      rethrow;
+    }
+    _activePcmPath = partFile;
     _activeSessionId = sessionId;
     _pendingBuffer.clear();
     _flushRequested = false;
@@ -127,7 +145,7 @@ class RecordingFileStore {
     _lastDiskFlushAt = DateTime.now();
     _activePcmFile = raf;
     _flushTimer = Timer.periodic(_flushInterval, (_) => _onFlushTimerTick());
-    return pcmFile;
+    return partFile;
   }
 
   /// Buffers a decoded 16kHz PCM chunk in memory and triggers asynchronous batched disk writes.
@@ -187,7 +205,8 @@ class RecordingFileStore {
     }
   }
 
-  /// Closes the active PCM file without deleting it.
+  /// Closes the active `.wav.part` file without renaming or deleting it so interrupted
+  /// recordings remain recoverable on restart.
   Future<void> closeActivePcmStream() {
     if (_closeFuture != null) return _closeFuture!;
     final future = _performCloseActivePcmStream();
@@ -197,6 +216,22 @@ class RecordingFileStore {
         _closeFuture = null;
       }
     });
+  }
+
+  Future<void> _drainPendingWritesOnHandle(RandomAccessFile raf) async {
+    if (_drainFuture != null) {
+      await _drainFuture;
+    }
+
+    if (_pendingBuffer.isNotEmpty) {
+      final remaining = _pendingBuffer.takeBytes();
+      try {
+        await raf.writeFrom(remaining);
+        _hasUnflushedWrites = true;
+      } catch (e) {
+        debugPrint('[RecordingFileStore] Failed writing final PCM chunk for $_activeSessionId: $e');
+      }
+    }
   }
 
   Future<void> _performCloseActivePcmStream() async {
@@ -214,19 +249,7 @@ class RecordingFileStore {
 
     _closing = true;
     try {
-      if (_drainFuture != null) {
-        await _drainFuture;
-      }
-
-      if (_pendingBuffer.isNotEmpty) {
-        final remaining = _pendingBuffer.takeBytes();
-        try {
-          await raf.writeFrom(remaining);
-          _hasUnflushedWrites = true;
-        } catch (e) {
-          debugPrint('[RecordingFileStore] Failed writing final PCM chunk for $_activeSessionId: $e');
-        }
-      }
+      await _drainPendingWritesOnHandle(raf);
 
       try {
         await raf.flush();
@@ -248,23 +271,131 @@ class RecordingFileStore {
     }
   }
 
-  /// Finalizes the active PCM file into a RIFF WAV file on disk and deletes the temp `.pcm`.
+  /// Finalizes the active `.wav.part` file in place by patching its 44-byte RIFF WAV header
+  /// and renaming it to `<sessionId>.wav` in O(1) disk I/O.
   ///
-  /// Returns `null` if no PCM bytes were written (0-byte recording).
+  /// Returns `null` if no PCM bytes were written (0-byte recording) and deletes the empty file.
   Future<File?> finalizeActiveToWav(String sessionId) async {
-    final pcmFile = _activePcmPath;
-    await closeActivePcmStream();
-    _activePcmPath = null;
-    _activeSessionId = null;
+    if (_closeFuture != null) {
+      await _closeFuture;
+    }
 
-    if (pcmFile == null || !await pcmFile.exists()) {
+    final partFile = _activePcmPath;
+    final raf = _activePcmFile;
+
+    if (raf == null) {
+      _activePcmPath = null;
+      _activeSessionId = null;
+      if (partFile == null || !await partFile.exists()) {
+        return null;
+      }
+      return _patchWavPartInPlace(sessionId, partFile);
+    }
+
+    final completer = Completer<void>();
+    final closeToken = completer.future;
+    _closeFuture = closeToken;
+
+    bool shouldRename = false;
+    bool shouldDelete = false;
+
+    _flushTimer?.cancel();
+    _flushTimer = null;
+    _closing = true;
+
+    try {
+      await _drainPendingWritesOnHandle(raf);
+
+      final totalLength = await raf.length();
+      if (totalLength > _wavHeaderLength) {
+        final pcmLength = totalLength - _wavHeaderLength;
+        await raf.setPosition(0);
+        await raf.writeFrom(AudioDecoder.createWavHeader(pcmLength));
+        await raf.flush();
+        shouldRename = true;
+      } else {
+        shouldDelete = true;
+      }
+    } catch (e) {
+      debugPrint('[RecordingFileStore] Failed finalizing WAV header for $sessionId: $e');
+    } finally {
+      try {
+        await raf.close();
+      } catch (e) {
+        debugPrint('[RecordingFileStore] Failed closing PCM stream for $_activeSessionId: $e');
+      }
+      _activePcmFile = null;
+      _activePcmPath = null;
+      _activeSessionId = null;
+      _pendingBuffer.clear();
+      _flushRequested = false;
+      _hasUnflushedWrites = false;
+      _lastDiskFlushAt = null;
+      _closing = false;
+      if (identical(_closeFuture, closeToken)) {
+        _closeFuture = null;
+      }
+      completer.complete();
+    }
+
+    if (partFile == null || !await partFile.exists()) {
       return null;
     }
 
-    return convertPcmFileToWav(sessionId, pcmFile);
+    if (shouldDelete) {
+      try {
+        await partFile.delete();
+      } catch (_) {}
+      return null;
+    }
+
+    if (!shouldRename) {
+      return null;
+    }
+
+    final wavPath = '${partFile.parent.path}/$sessionId.wav';
+    return partFile.rename(wavPath);
   }
 
-  /// Streams a `.pcm` file into `<sessionId>.wav` with a 44-byte RIFF header, then removes `.pcm`.
+  /// Patches an orphaned `.wav.part` file's 44-byte RIFF header in place using `FileMode.append`
+  /// (non-truncating) and renames it to `<sessionId>.wav`, or deletes it if empty (<= 44 bytes).
+  Future<File?> _patchWavPartInPlace(String sessionId, File partFile) async {
+    if (!await partFile.exists()) return null;
+
+    final raf = await _appendFileOpener(partFile);
+    bool shouldRename = false;
+    bool shouldDelete = false;
+    try {
+      final totalLength = await raf.length();
+      if (totalLength > _wavHeaderLength) {
+        final pcmLength = totalLength - _wavHeaderLength;
+        await raf.setPosition(0);
+        await raf.writeFrom(AudioDecoder.createWavHeader(pcmLength));
+        await raf.flush();
+        shouldRename = true;
+      } else {
+        shouldDelete = true;
+      }
+    } finally {
+      await raf.close();
+    }
+
+    if (shouldDelete) {
+      try {
+        await partFile.delete();
+      } catch (_) {}
+      return null;
+    }
+
+    if (!shouldRename) {
+      return null;
+    }
+
+    final wavPath = '${partFile.parent.path}/$sessionId.wav';
+    return partFile.rename(wavPath);
+  }
+
+  /// Streams a legacy `.pcm` file into `<sessionId>.wav` with a 44-byte RIFF header, then removes `.pcm`.
   Future<File?> convertPcmFileToWav(String sessionId, File pcmFile) async {
     if (!await pcmFile.exists()) return null;
     final pcmLength = await pcmFile.length();
@@ -293,24 +424,36 @@ class RecordingFileStore {
     return wavFile;
   }
 
-  /// Recovers any orphaned `.pcm` files left behind by a crash/process kill and queues them as WAVs.
-  Future<List<PendingAudioUpload>> recoverOrphanedPcmFiles({String? activeSessionId}) async {
+  /// Recovers any orphaned `.wav.part` (in place) or legacy `.pcm` files left behind by a
+  /// crash/process kill and queues them as WAVs.
+  Future<List<PendingAudioUpload>> recoverOrphanedPcmFiles({
+    String? activeSessionId,
+    String? Function()? activeSessionIdProvider,
+  }) async {
     final dir = await _recordingsDir();
-    final queue = await loadPendingUploads();
-    final existingIds = queue.map((e) => e.sessionId).toSet();
-    bool changed = false;
+    final recoveredItems = <PendingAudioUpload>[];
 
     await for (final entity in dir.list()) {
-      if (entity is! File || !entity.path.endsWith('.pcm')) continue;
+      if (entity is! File) continue;
       final fileName = entity.uri.pathSegments.last;
-      final sessionId = fileName.substring(0, fileName.length - 4);
-      if (sessionId.isEmpty || sessionId == activeSessionId) continue;
 
-      final wavFile = await convertPcmFileToWav(sessionId, entity);
-      if (wavFile != null && !existingIds.contains(sessionId)) {
+      final bool isWavPart = fileName.endsWith(_partExtension);
+      final bool isLegacyPcm = !isWavPart && fileName.endsWith(_legacyPcmExtension);
+      if (!isWavPart && !isLegacyPcm) continue;
+
+      final extLen = isWavPart ? _partExtension.length : _legacyPcmExtension.length;
+      final sessionId = fileName.substring(0, fileName.length - extLen);
+      final openSessionId = _activePcmFile != null ? _activeSessionId : null;
+      final currentActiveId =
+          activeSessionIdProvider?.call() ?? activeSessionId ?? openSessionId;
+      if (sessionId.isEmpty || sessionId == currentActiveId) continue;
+
+      final wavFile = isWavPart
+          ? await _patchWavPartInPlace(sessionId, entity)
+          : await convertPcmFileToWav(sessionId, entity);
+      if (wavFile != null) {
         debugPrint('[RecordingFileStore] Recovered interrupted recording $sessionId -> ${wavFile.path}');
-        queue.insert(
-          0,
+        recoveredItems.add(
           PendingAudioUpload(
             sessionId: sessionId,
             wavPath: wavFile.path,
@@ -318,7 +461,17 @@ class RecordingFileStore {
             lastError: 'Interrupted before upload completed',
           ),
         );
-        existingIds.add(sessionId);
+      }
+    }
+
+    final queue = await loadPendingUploads();
+    final existingIds = queue.map((e) => e.sessionId).toSet();
+    bool changed = false;
+
+    for (final item in recoveredItems) {
+      if (!existingIds.contains(item.sessionId)) {
+        queue.insert(0, item);
+        existingIds.add(item.sessionId);
         changed = true;
       }
     }

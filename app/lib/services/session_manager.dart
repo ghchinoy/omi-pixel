@@ -361,7 +361,7 @@ class SessionManager with WidgetsBindingObserver {
     _hardwareButtonSub = BleService.instance.buttonEventStream.listen((event) {
       unawaited(handleHardwareButtonEvent(event));
     });
-    await _recoverAndRetryPendingUploadsOnStartup();
+    unawaited(_recoverAndRetryPendingUploadsOnStartup());
   }
 
   @override
@@ -496,6 +496,7 @@ class SessionManager with WidgetsBindingObserver {
     try {
       _pendingUploads = await _fileStore.recoverOrphanedPcmFiles(
         activeSessionId: _activeSession?.id,
+        activeSessionIdProvider: () => _activeSession?.id,
       );
       _pendingUploadsController.add(_pendingUploads);
       if (_pendingUploads.isNotEmpty && ApiClient.instance.isConfigured) {
