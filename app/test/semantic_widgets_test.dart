@@ -13,10 +13,13 @@ import 'package:omi_pixel/services/session_manager.dart';
 import 'package:omi_pixel/services/settings_service.dart';
 import 'package:omi_pixel/theme/lustrous_theme.dart';
 import 'package:omi_pixel/ui/home_screen.dart';
+import 'package:omi_pixel/ui/login_screen.dart';
 import 'package:omi_pixel/ui/session_detail_screen.dart';
+import 'package:omi_pixel/ui/settings_screen.dart';
 import 'package:omi_pixel/ui/setup_wizard_screen.dart';
 import 'package:omi_pixel/ui/widgets/accessible_audio_scrubber.dart';
 import 'package:omi_pixel/ui/widgets/selectable_option_card.dart';
+import 'package:omi_pixel/ui/widgets/semantic_section_heading.dart';
 import 'package:omi_pixel/ui/widgets/step_progress_pill.dart';
 import 'package:omi_pixel/ui/widgets/transcript_segment_tile.dart';
 
@@ -625,6 +628,346 @@ void main() {
           isSelected: true,
         ),
       );
+
+      handle.dispose();
+    });
+  });
+
+  group('SemanticSectionHeading semantics', () {
+    testWidgets('exposes isHeader and applies LustrousTheme typography presets in Light and Dark themes', (
+      WidgetTester tester,
+    ) async {
+      final SemanticsHandle handle = tester.ensureSemantics();
+
+      for (final theme in [LustrousTheme.light(), LustrousTheme.dark()]) {
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: theme,
+            home: Scaffold(
+              body: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const SemanticSectionHeading.headlineSmall(
+                    'Step Heading',
+                    textAlign: TextAlign.center,
+                  ),
+                  const SemanticSectionHeading.titleLarge(
+                    'Sheet Heading',
+                    overflow: TextOverflow.ellipsis,
+                    maxLines: 1,
+                  ),
+                  SemanticSectionHeading.titleMedium(
+                    'Section Heading',
+                    color: theme.colorScheme.primary,
+                  ),
+                  SemanticSectionHeading.titleSmall(
+                    'Card Heading',
+                    color: theme.colorScheme.primary,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final headings = find.byType(SemanticSectionHeading);
+        expect(headings, findsNWidgets(4));
+
+        expect(
+          tester.getSemantics(headings.at(0)),
+          matchesSemantics(isHeader: true, label: 'Step Heading'),
+        );
+        expect(
+          tester.getSemantics(headings.at(1)),
+          matchesSemantics(isHeader: true, label: 'Sheet Heading'),
+        );
+        expect(
+          tester.getSemantics(headings.at(2)),
+          matchesSemantics(isHeader: true, label: 'Section Heading'),
+        );
+        expect(
+          tester.getSemantics(headings.at(3)),
+          matchesSemantics(isHeader: true, label: 'Card Heading'),
+        );
+
+        final resolvedTheme = Theme.of(tester.element(find.byType(Scaffold)));
+
+        final headlineText = tester.widget<Text>(find.text('Step Heading'));
+        expect(headlineText.style?.fontSize, resolvedTheme.textTheme.headlineSmall?.fontSize);
+        expect(headlineText.style?.fontWeight, FontWeight.bold);
+        expect(headlineText.textAlign, TextAlign.center);
+
+        final sheetText = tester.widget<Text>(find.text('Sheet Heading'));
+        expect(sheetText.style?.fontSize, resolvedTheme.textTheme.titleLarge?.fontSize);
+        expect(sheetText.overflow, TextOverflow.ellipsis);
+        expect(sheetText.maxLines, 1);
+
+        final sectionText = tester.widget<Text>(find.text('Section Heading'));
+        expect(sectionText.style?.fontSize, resolvedTheme.textTheme.titleMedium?.fontSize);
+        expect(sectionText.style?.color, resolvedTheme.colorScheme.primary);
+
+        final cardText = tester.widget<Text>(find.text('Card Heading'));
+        expect(cardText.style?.fontSize, resolvedTheme.textTheme.titleSmall?.fontSize);
+        expect(cardText.style?.color, resolvedTheme.colorScheme.primary);
+      }
+
+      handle.dispose();
+    });
+
+    testWidgets('LoginScreen exposes isHeader on authentication heading in both auth modes', (
+      WidgetTester tester,
+    ) async {
+      final SemanticsHandle handle = tester.ensureSemantics();
+
+      AuthService.instance.resetForTesting();
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: LustrousTheme.light(),
+          home: const LoginScreen(),
+        ),
+      );
+      await tester.pump();
+
+      expect(
+        tester.getSemantics(find.byType(SemanticSectionHeading)),
+        matchesSemantics(isHeader: true, label: 'Omi Pixel Authentication'),
+      );
+
+      AuthService.instance.authModeNotifier.value = BackendAuthMode.localNoAuth;
+      await tester.pump();
+
+      expect(
+        tester.getSemantics(find.byType(SemanticSectionHeading)),
+        matchesSemantics(isHeader: true, label: 'Local No-Auth Mode'),
+      );
+
+      AuthService.instance.resetForTesting();
+      handle.dispose();
+    });
+
+    testWidgets('SetupWizardScreen exposes isHeader on step 1 and step 2 headings', (
+      WidgetTester tester,
+    ) async {
+      final SemanticsHandle handle = tester.ensureSemantics();
+
+      SharedPreferences.setMockInitialValues({});
+      await SettingsService.instance.init();
+      AuthService.instance.resetForTesting();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: LustrousTheme.light(),
+          home: SetupWizardScreen(
+            httpGet: (Uri uri) async {
+              if (uri.path.endsWith('/api/health')) {
+                return http.Response(
+                  jsonEncode({'status': 'ok', 'service': 'omi-pixel', 'version': '0.5.5'}),
+                  200,
+                );
+              }
+              if (uri.path.endsWith('/api/client-config')) {
+                return http.Response(
+                  jsonEncode({
+                    'project_id': 'proj-test',
+                    'api_key': 'key-test',
+                    'app_id': '1:123:web:proj-test',
+                    'messaging_sender_id': '123',
+                    'auth_domain': 'proj-test.firebaseapp.com',
+                    'storage_bucket': 'proj-test.firebasestorage.app',
+                    'auth_disabled': false,
+                  }),
+                  200,
+                );
+              }
+              return http.Response('not found', 404);
+            },
+            initializeFirebase: (FirebaseOptions _) async {},
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(
+        tester.getSemantics(find.byType(SemanticSectionHeading)),
+        matchesSemantics(isHeader: true, label: 'Connect Your Backend'),
+      );
+
+      await tester.enterText(find.byType(TextField), 'https://example.run.app');
+      await tester.tap(find.text('Connect & Continue'));
+      await tester.pumpAndSettle();
+
+      expect(
+        tester.getSemantics(find.byType(SemanticSectionHeading)),
+        matchesSemantics(isHeader: true, label: 'Sign In with Google'),
+      );
+
+      handle.dispose();
+    });
+
+    testWidgets('HomeScreen exposes isHeader on Recent Conversations and Live Transcription Mode without merging refresh button', (
+      WidgetTester tester,
+    ) async {
+      final SemanticsHandle handle = tester.ensureSemantics();
+
+      SharedPreferences.setMockInitialValues({});
+      await SettingsService.instance.init();
+      SessionManager.instance.setRecordingStateForTesting(false);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: LustrousTheme.light(),
+          home: const HomeScreen(autoRefreshOnInit: false),
+        ),
+      );
+      await tester.pump();
+
+      final recentHeading = find.byWidgetPredicate(
+        (w) => w is SemanticSectionHeading && w.text == 'Recent Conversations',
+      );
+      expect(recentHeading, findsOneWidget);
+      expect(
+        tester.getSemantics(recentHeading),
+        matchesSemantics(isHeader: true, label: 'Recent Conversations'),
+      );
+
+      // Adjacent refresh IconButton must remain outside the header semantic node.
+      expect(
+        find.descendant(of: recentHeading, matching: find.byType(IconButton)),
+        findsNothing,
+      );
+
+      await tester.longPress(find.text('Start Conversation'));
+      await tester.pumpAndSettle();
+
+      final sheetHeading = find.byWidgetPredicate(
+        (w) => w is SemanticSectionHeading && w.text == 'Live Transcription Mode',
+      );
+      expect(sheetHeading, findsOneWidget);
+      expect(
+        tester.getSemantics(sheetHeading),
+        matchesSemantics(isHeader: true, label: 'Live Transcription Mode'),
+      );
+
+      handle.dispose();
+    });
+
+    testWidgets('SessionDetailScreen exposes isHeader on session title, AI Summary, and Diarized Turns', (
+      WidgetTester tester,
+    ) async {
+      final SemanticsHandle handle = tester.ensureSemantics();
+
+      SharedPreferences.setMockInitialValues({});
+      await SettingsService.instance.init();
+
+      final session = Session(
+        id: 'sess_headings',
+        deviceId: 'omi_dev',
+        title: 'Architecture Sync',
+        summary: 'Agreed to standardize heading semantics across Flutter screens.',
+        status: SessionStatus.completed,
+        durationSeconds: 30.0,
+        startedAt: DateTime.now(),
+        createdAt: DateTime.now(),
+        segments: [
+          Segment(
+            speaker: 'Speaker 1',
+            speakerId: 0,
+            text: 'Let us add SemanticSectionHeading.',
+            start: 0.0,
+            end: 4.0,
+          ),
+        ],
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: LustrousTheme.light(),
+          home: SessionDetailScreen(session: session),
+        ),
+      );
+      await tester.pump();
+
+      final titleHeading = find.byWidgetPredicate(
+        (w) => w is SemanticSectionHeading && w.text == 'Architecture Sync',
+      );
+      final summaryHeading = find.byWidgetPredicate(
+        (w) => w is SemanticSectionHeading && w.text == 'AI Summary',
+      );
+      final turnsHeading = find.byWidgetPredicate(
+        (w) => w is SemanticSectionHeading && w.text == 'Diarized Turns (1)',
+      );
+
+      expect(titleHeading, findsOneWidget);
+      expect(summaryHeading, findsOneWidget);
+      expect(turnsHeading, findsOneWidget);
+
+      expect(
+        tester.getSemantics(titleHeading),
+        matchesSemantics(isHeader: true, label: 'Architecture Sync'),
+      );
+      expect(
+        tester.getSemantics(summaryHeading),
+        matchesSemantics(isHeader: true, label: 'AI Summary'),
+      );
+      expect(
+        tester.getSemantics(turnsHeading),
+        matchesSemantics(isHeader: true, label: 'Diarized Turns (1)'),
+      );
+
+      // Decorative sparkle icon next to AI Summary must be excluded from semantics.
+      expect(
+        find.ancestor(
+          of: find.byIcon(Icons.auto_awesome),
+          matching: find.byType(ExcludeSemantics),
+        ),
+        findsOneWidget,
+      );
+
+      handle.dispose();
+    });
+
+    testWidgets('SettingsScreen exposes isHeader on all rendered section headings', (
+      WidgetTester tester,
+    ) async {
+      final SemanticsHandle handle = tester.ensureSemantics();
+
+      SharedPreferences.setMockInitialValues({});
+      await SettingsService.instance.init();
+      AuthService.instance.resetForTesting();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: LustrousTheme.light(),
+          home: const SettingsScreen(),
+        ),
+      );
+      await tester.pump();
+
+      const expectedHeadings = [
+        'Cloud Run Backend Service',
+        'Google Account & Authentication',
+        'Google Gemini Models (Vertex AI)',
+        'Appearance & Preferences',
+        'Omi Hardware Button Control',
+        'Diagnostics & Logs',
+      ];
+
+      for (final title in expectedHeadings) {
+        final headingFinder = find.byWidgetPredicate(
+          (w) => w is SemanticSectionHeading && w.text == title,
+        );
+        await tester.scrollUntilVisible(
+          headingFinder,
+          300.0,
+          scrollable: find.byType(Scrollable).first,
+        );
+        expect(headingFinder, findsOneWidget);
+        expect(
+          tester.getSemantics(headingFinder),
+          matchesSemantics(isHeader: true, label: title),
+        );
+      }
 
       handle.dispose();
     });

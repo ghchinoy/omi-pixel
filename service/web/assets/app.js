@@ -282,6 +282,12 @@ function captureFocusDescriptor(root) {
         return { type: "turn-speaker-btn", turnKey };
       }
     }
+    if (hasClassName(el, "turn-play-btn")) {
+      const turnKey = el.getAttribute("data-turn-key");
+      if (turnKey !== null) {
+        return { type: "turn-play-btn", turnKey };
+      }
+    }
     if (hasClassName(el, "turn-card")) {
       const turnKey = el.getAttribute("data-turn-key");
       if (turnKey !== null) {
@@ -353,6 +359,9 @@ function restoreFocusDescriptor(root, descriptor, fallbackSelector = null) {
     }
   } else if (descriptor.type === "turn-speaker-btn") {
     target = queryFocusTarget(root, '.turn-speaker-btn[data-turn-key="' + escapeAttrValue(descriptor.turnKey) + '"]');
+    if (focusElementSafe(target, focusOpts)) return true;
+  } else if (descriptor.type === "turn-play-btn") {
+    target = queryFocusTarget(root, '.turn-play-btn[data-turn-key="' + escapeAttrValue(descriptor.turnKey) + '"]');
     if (focusElementSafe(target, focusOpts)) return true;
   } else if (descriptor.type === "turn-card") {
     target = queryFocusTarget(root, '.turn-card[data-turn-key="' + escapeAttrValue(descriptor.turnKey) + '"]');
@@ -566,6 +575,10 @@ function renderHeaderGuest() {
 }
 
 async function signInWithGoogle() {
+  if (typeof firebase === "undefined" || !firebase.auth || !auth) {
+    renderAuthGate("Firebase SDK failed to load. Check your network connection and reload.");
+    return;
+  }
   const provider = new firebase.auth.GoogleAuthProvider();
   try {
     await auth.signInWithPopup(provider);
@@ -913,9 +926,9 @@ function updateSessionCards(options = {}) {
       cardsHtml +=
         '<lustrous-pressable class="session-card" data-session-id="' + escapeHtml(s.id) + '" background="surface-bright" border border-radius="l" padding="l" shadow="1">' +
         '<lustrous-flex direction="column" gap="s">' +
-        '<lustrous-flex align="center" justify="space-between" gap="m">' +
+        '<lustrous-flex align="center" justify="space-between" gap="m" wrap="wrap">' +
         '<lustrous-text variant="title-medium" max-lines="1">' + escapeHtml(s.title || "Untitled Conversation") + '</lustrous-text>' +
-        '<lustrous-flex align="center" gap="xs">' +
+        '<lustrous-flex align="center" gap="xs" wrap="wrap">' +
         (cachedDuplicateSessionIds.has(s.id) ? '<lustrous-badge size="compact" tone="warning">DUPLICATE</lustrous-badge>' : "") +
         (isSmart ? '<lustrous-badge size="compact" tone="cobalt">SMART</lustrous-badge>' : "") +
         '<lustrous-badge size="compact" tone="' + tone + '">' + escapeHtml((s.status || "unknown").toUpperCase()) + '</lustrous-badge>' +
@@ -1083,6 +1096,7 @@ function renderSpeakerRosterPanel(session, segs, preserveOpenState = false) {
     const talkLabel = sp.turns + " turn" + (sp.turns === 1 ? "" : "s") +
       (sp.talkSeconds > 0 ? " · " + formatDurationShort(sp.talkSeconds) : "");
     const defaultName = "Speaker " + (sp.speakerId + 1);
+    const inputId = "speaker-name-input-" + sp.speakerId;
     rowsHtml +=
       '<div class="speaker-row" data-roster-speaker-id="' + sp.speakerId + '">' +
       '<div class="speaker-row-left">' +
@@ -1090,7 +1104,8 @@ function renderSpeakerRosterPanel(session, segs, preserveOpenState = false) {
       '<lustrous-text variant="body-small" muted>' + escapeHtml(talkLabel) + '</lustrous-text>' +
       '</div>' +
       '<div class="speaker-row-controls">' +
-      '<input type="text" class="speaker-name-input" data-speaker-input="' + sp.speakerId + '" ' +
+      '<label class="speaker-name-label" for="' + inputId + '">Name</label>' +
+      '<input type="text" id="' + inputId + '" class="speaker-name-input" data-speaker-input="' + sp.speakerId + '" ' +
       'value="' + escapeHtml(sp.customLabel) + '" placeholder="' + escapeHtml(defaultName) + '" ' +
       'aria-label="Name for ' + escapeHtml(defaultName) + '" maxlength="80" />' +
       '<lustrous-button class="speaker-save-btn" data-speaker-id="' + sp.speakerId + '" variant="outline" size="s" aria-label="Save name for ' + escapeHtml(sp.displayName) + '">Save</lustrous-button>' +
@@ -1176,9 +1191,15 @@ function applyUpdatedSpeakerDetail(detail, focusSelector = null) {
       const seg = activeDetailSegments[idx];
       if (!seg) return;
       card.setAttribute("background", seg.is_user ? "user-bubble" : "surface-bright");
+      const speakerName = seg.speaker || ("Speaker " + ((seg.speaker_id || 0) + 1));
+      const speakerLabel = speakerName + (seg.is_user ? " (Me)" : "");
       const badge = card.querySelector(".turn-speaker-badge");
       if (badge) {
-        badge.textContent = seg.speaker + (seg.is_user ? " (Me)" : "");
+        badge.textContent = speakerLabel;
+      }
+      const speakerBtn = card.querySelector(".turn-speaker-btn");
+      if (speakerBtn) {
+        speakerBtn.setAttribute("aria-label", speakerLabel + ", rename speaker");
       }
     });
   }
@@ -1361,18 +1382,27 @@ async function renderSessionDetail(sessionId, silent = false, options = {}) {
         const turnKey = turnKeyForSegment(seg, idx);
         const tone = SPEAKER_TONES[Math.abs(seg.speaker_id || 0) % SPEAKER_TONES.length];
         const turnBg = seg.is_user ? "user-bubble" : "surface-bright";
+        const speakerName = seg.speaker || ("Speaker " + ((seg.speaker_id || 0) + 1));
+        const speakerLabel = speakerName + (seg.is_user ? " (Me)" : "");
+        const startSec = Number(seg.start || 0);
+        const endSec = Number(seg.end || 0);
+        const startLabel = startSec.toFixed(1) + "s";
+        const endLabel = endSec.toFixed(1) + "s";
         turnsHtml +=
-          '<lustrous-pressable class="turn-card" data-turn-key="' + escapeHtml(turnKey) + '" data-start="' + seg.start + '" background="' + turnBg + '" border border-radius="l" padding="l">' +
+          '<lustrous-box class="turn-card" data-turn-key="' + escapeHtml(turnKey) + '" data-start="' + seg.start + '" background="' + turnBg + '" border border-radius="l" padding="l">' +
           '<lustrous-flex direction="column" gap="s">' +
           '<lustrous-flex align="center" justify="space-between" gap="m">' +
-          '<button type="button" class="turn-speaker-btn" data-turn-key="' + escapeHtml(turnKey) + '" data-speaker-id="' + (seg.speaker_id || 0) + '" title="Click to rename speaker">' +
-          '<lustrous-badge class="turn-speaker-badge" tone="' + tone + '">' + escapeHtml(seg.speaker) + (seg.is_user ? ' (Me)' : '') + '</lustrous-badge>' +
+          '<button type="button" class="turn-speaker-btn" data-turn-key="' + escapeHtml(turnKey) + '" data-speaker-id="' + (seg.speaker_id || 0) + '" aria-label="' + escapeHtml(speakerLabel + ", rename speaker") + '" title="Click to rename speaker">' +
+          '<lustrous-badge class="turn-speaker-badge" tone="' + tone + '">' + escapeHtml(speakerLabel) + '</lustrous-badge>' +
           '</button>' +
-          '<span class="meta-item"><lustrous-icon name="playArrow" size="xs"></lustrous-icon>' + seg.start.toFixed(1) + 's – ' + seg.end.toFixed(1) + 's</span>' +
+          '<button type="button" class="turn-play-btn" data-turn-key="' + escapeHtml(turnKey) + '" data-start="' + seg.start + '" aria-label="Play ' + startLabel + ' to ' + endLabel + '">' +
+          '<lustrous-icon name="playArrow" size="xs" aria-hidden="true"></lustrous-icon>' +
+          '<span>' + startLabel + ' – ' + endLabel + '</span>' +
+          '</button>' +
           '</lustrous-flex>' +
           '<lustrous-text variant="body-large">' + escapeHtml(seg.text) + '</lustrous-text>' +
           '</lustrous-flex>' +
-          '</lustrous-pressable>';
+          '</lustrous-box>';
       }
     }
 
@@ -1403,7 +1433,7 @@ async function renderSessionDetail(sessionId, silent = false, options = {}) {
         '<lustrous-text variant="title-small">Session Recording (16kHz WAV)</lustrous-text>' +
         '</lustrous-flex>' +
         '<lustrous-text id="audio-status-text" variant="body-small" muted>' +
-        (isLoadingSessionAudio ? "Loading audio…" : "Click Load audio or select any turn to listen") +
+        (isLoadingSessionAudio ? "Loading audio…" : "Click Load audio or any turn play button to listen") +
         '</lustrous-text>' +
         '</lustrous-flex>' +
         '<lustrous-flex id="session-audio-load-row" align="center" justify="space-between" gap="m" wrap="wrap"' +
@@ -1414,7 +1444,8 @@ async function renderSessionDetail(sessionId, silent = false, options = {}) {
         '>' + escapeHtml(formatLoadAudioLabel(s)) + '</lustrous-button>' +
         '<lustrous-text variant="body-small" muted>Audio is loaded on demand to save bandwidth</lustrous-text>' +
         '</lustrous-flex>' +
-        '<audio id="session-audio-player" controls preload="metadata"' +
+        '<audio id="session-audio-player" controls preload="metadata" aria-label="Session recording audio: ' +
+        escapeHtml(sessionTitle) + '"' +
         (hasLoadedSessionAudio ? "" : " hidden") +
         '></audio>' +
         '</lustrous-flex>' +
@@ -1509,15 +1540,14 @@ async function renderSessionDetail(sessionId, silent = false, options = {}) {
       }
     });
     main.querySelectorAll(".turn-speaker-btn").forEach((btn) => {
-      btn.addEventListener("click", (e) => {
-        e.stopPropagation();
+      btn.addEventListener("click", () => {
         const sid = Number(btn.getAttribute("data-speaker-id") || "0");
         focusSpeakerEditor(sid);
       });
     });
-    main.querySelectorAll(".turn-card").forEach((card) => {
-      card.addEventListener("click", () => {
-        const start = parseFloat(card.getAttribute("data-start") || "0");
+    main.querySelectorAll(".turn-play-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const start = parseFloat(btn.getAttribute("data-start") || "0");
         seekAudio(start);
       });
     });
@@ -1859,6 +1889,9 @@ function renderDuplicatesBanner(pairs, options = {}) {
     const diffSec = Math.round(Math.abs((p.a.duration_seconds || 0) - (p.b.duration_seconds || 0)));
     const diffLabel = diffSec > 0 ? " · " + formatDurationShort(diffSec) + " length difference" : "";
     const pairKey = duplicatePairKey(p.a.id, p.b.id);
+    const titleA = (p.a.title || "").trim() || p.a.id || "Untitled Conversation";
+    const titleB = (p.b.title || "").trim() || p.b.id || "Untitled Conversation";
+    const compareLabel = "Compare & Resolve: " + titleA + " and " + titleB;
     rowsHtml +=
       '<div class="dup-pair-row">' +
       '<lustrous-flex direction="column" gap="xs">' +
@@ -1872,7 +1905,7 @@ function renderDuplicatesBanner(pairs, options = {}) {
       escapeHtml(p.a.title || p.a.id) + '  ↔  ' + escapeHtml(p.b.title || p.b.id) +
       '</lustrous-text>' +
       '</lustrous-flex>' +
-      '<lustrous-button class="compare-dup-btn" data-pair-idx="' + idx + '" data-pair-key="' + escapeHtml(pairKey) + '" variant="outline" size="s">Compare &amp; Resolve</lustrous-button>' +
+      '<lustrous-button class="compare-dup-btn" data-pair-idx="' + idx + '" data-pair-key="' + escapeHtml(pairKey) + '" aria-label="' + escapeHtml(compareLabel) + '" variant="outline" size="s">Compare &amp; Resolve</lustrous-button>' +
       '</div>';
   });
 
@@ -2008,6 +2041,18 @@ function transcriptPreviewText(detail) {
   return first + "\n…\n" + last;
 }
 
+function renderDuplicateDialogHeader(badgesHtml = "") {
+  return (
+    '<lustrous-flex align="center" justify="space-between" gap="s" wrap="wrap">' +
+    '<lustrous-flex direction="column" gap="xs">' +
+    '<lustrous-text id="dup-dialog-title" variant="title-large" heading="2">Compare Duplicate Recordings</lustrous-text>' +
+    badgesHtml +
+    '</lustrous-flex>' +
+    '<lustrous-button id="dup-close-btn" variant="ghost" size="s">Close</lustrous-button>' +
+    '</lustrous-flex>'
+  );
+}
+
 async function openDuplicateCompareModal(idA, idB, reason) {
   const dialog = document.getElementById("dup-compare-dialog");
   const content = document.getElementById("dup-dialog-content");
@@ -2023,8 +2068,10 @@ async function openDuplicateCompareModal(idA, idB, reason) {
 
   content.innerHTML =
     '<div class="dup-dialog-inner">' +
+    renderDuplicateDialogHeader() +
     renderLoadingState("Loading recording details for comparison…") +
     '</div>';
+  document.getElementById("dup-close-btn")?.addEventListener("click", () => dialog.close());
 
   try {
     const [a, b] = await Promise.all([
@@ -2035,12 +2082,12 @@ async function openDuplicateCompareModal(idA, idB, reason) {
   } catch (e) {
     content.innerHTML =
       '<div class="dup-dialog-inner">' +
+      renderDuplicateDialogHeader() +
       renderStatusBanner({
         variant: "error",
         icon: "warning",
         message: "Failed to load comparison: " + e.message,
       }) +
-      '<div class="dup-actions"><lustrous-button id="dup-close-btn" variant="outline" size="s">Close</lustrous-button></div>' +
       '</div>';
     document.getElementById("dup-close-btn")?.addEventListener("click", () => dialog.close());
   }
@@ -2058,6 +2105,8 @@ function renderDuplicateCompareContent(dialog, a, b, reason) {
     const ts = item.started_at || item.created_at;
     const timeStr = ts ? new Date(ts).toLocaleString("en-US", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "—";
     const idleAudioHint = sameHash ? "Identical audio — loads both players" : "Click Load audio to listen";
+    const itemTitle = (item.title || "").trim() || "Untitled Conversation";
+    const audioAriaLabel = label + " audio: " + itemTitle;
     return (
       '<div class="dup-col">' +
       '<lustrous-flex align="center" justify="space-between" gap="xs" wrap="wrap">' +
@@ -2067,7 +2116,7 @@ function renderDuplicateCompareContent(dialog, a, b, reason) {
       '<lustrous-badge tone="' + statusBadgeTone(item.status) + '">' + escapeHtml((item.status || "unknown").toUpperCase()) + '</lustrous-badge>' +
       '</lustrous-flex>' +
       '</lustrous-flex>' +
-      '<lustrous-text variant="title-medium">' + escapeHtml(item.title || "Untitled Conversation") + '</lustrous-text>' +
+      '<lustrous-text variant="title-medium">' + escapeHtml(itemTitle) + '</lustrous-text>' +
       '<div class="meta-row">' +
       '<span class="meta-item">Duration: <strong>' + escapeHtml(formatDurationShort(item.duration_seconds)) + '</strong></span>' +
       '<span class="meta-item">Size: <strong>' + escapeHtml(formatBytesMb(item.audio_bytes)) + '</strong></span>' +
@@ -2076,7 +2125,7 @@ function renderDuplicateCompareContent(dialog, a, b, reason) {
       '<lustrous-text variant="body-small" muted>Started: ' + escapeHtml(timeStr) + ' · Mode: ' + escapeHtml(item.transcription_mode || "verbatim") + '</lustrous-text>' +
       (item.has_audio
         ? '<lustrous-button id="' + loadBtnId + '" class="dup-load-audio-btn" variant="outline" size="s" icon="download">' + escapeHtml(formatLoadAudioLabel(item)) + '</lustrous-button>' +
-          '<audio id="' + playerId + '" controls preload="metadata" hidden></audio>' +
+          '<audio id="' + playerId + '" controls preload="metadata" aria-label="' + escapeHtml(audioAriaLabel) + '" hidden></audio>' +
           '<lustrous-text id="' + statusId + '" variant="body-small" muted>' + escapeHtml(idleAudioHint) + '</lustrous-text>'
         : '<lustrous-text variant="body-small" muted>No audio file</lustrous-text>') +
       '<pre class="dup-snippet">' + escapeHtml(transcriptPreviewText(item)) + '</pre>' +
@@ -2086,20 +2135,16 @@ function renderDuplicateCompareContent(dialog, a, b, reason) {
 
   const content = document.getElementById("dup-dialog-content");
   if (!content) return;
-  content.innerHTML =
-    '<div class="dup-dialog-inner">' +
-    '<lustrous-flex align="center" justify="space-between" gap="s" wrap="wrap">' +
-    '<lustrous-flex direction="column" gap="xs">' +
-    '<lustrous-text id="dup-dialog-title" variant="title-large" heading="2">Compare Duplicate Recordings</lustrous-text>' +
+  const badgesHtml =
     '<lustrous-flex align="center" gap="xs" wrap="wrap">' +
     '<lustrous-badge tone="warning">' + escapeHtml(reason) + '</lustrous-badge>' +
     (sameHash
       ? '<lustrous-badge tone="cobalt">Identical audio (SHA-256 match)</lustrous-badge>'
       : '<lustrous-badge tone="neutral">Different audio payloads</lustrous-badge>') +
-    '</lustrous-flex>' +
-    '</lustrous-flex>' +
-    '<lustrous-button id="dup-close-btn" variant="ghost" size="s">Close</lustrous-button>' +
-    '</lustrous-flex>' +
+    '</lustrous-flex>';
+  content.innerHTML =
+    '<div class="dup-dialog-inner">' +
+    renderDuplicateDialogHeader(badgesHtml) +
     '<div class="dup-grid">' +
     renderCol(a, durB, "Recording A", "dup-audio-a", "dup-audio-status-a", "dup-load-audio-a") +
     renderCol(b, durA, "Recording B", "dup-audio-b", "dup-audio-status-b", "dup-load-audio-b") +

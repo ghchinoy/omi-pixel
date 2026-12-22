@@ -15,6 +15,7 @@ import '../services/session_manager.dart';
 import '../services/settings_service.dart';
 import '../theme/lustrous_theme.dart';
 import 'widgets/accessible_audio_scrubber.dart';
+import 'widgets/semantic_section_heading.dart';
 import 'widgets/transcript_segment_tile.dart';
 
 class SessionDetailScreen extends StatefulWidget {
@@ -483,12 +484,7 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(
-                    session.title,
-                    style: theme.textTheme.headlineSmall?.copyWith(
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
+                  SemanticSectionHeading.headlineSmall(session.title),
                   const SizedBox(height: 8),
                   Wrap(
                     spacing: 14,
@@ -849,14 +845,13 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
                 children: [
                   Row(
                     children: [
-                      Icon(Icons.auto_awesome, size: 18, color: theme.colorScheme.primary),
+                      ExcludeSemantics(
+                        child: Icon(Icons.auto_awesome, size: 18, color: theme.colorScheme.primary),
+                      ),
                       const SizedBox(width: 8),
-                      Text(
+                      SemanticSectionHeading.titleSmall(
                         'AI Summary',
-                        style: theme.textTheme.titleSmall?.copyWith(
-                          color: theme.colorScheme.primary,
-                          fontWeight: FontWeight.bold,
-                        ),
+                        color: theme.colorScheme.primary,
                       ),
                     ],
                   ),
@@ -901,11 +896,8 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
               children: [
                 Row(
                   children: [
-                    Text(
+                    SemanticSectionHeading.titleMedium(
                       'Diarized Turns (${session.segments.length})',
-                      style: theme.textTheme.titleMedium?.copyWith(
-                        fontWeight: FontWeight.bold,
-                      ),
                     ),
                     if (_detailLoading) ...[
                       const SizedBox(width: 8),
