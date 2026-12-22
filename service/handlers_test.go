@@ -171,6 +171,39 @@ func TestServerHealthAndSessions(t *testing.T) {
 	if !bytes.Contains(rec.Body.Bytes(), []byte(`"/static/lustrous-lit-0.3.1.bundle.js"`)) {
 		t.Errorf("GET /static/app.js missing vendored Lustrous bundle reference")
 	}
+	appJS := rec.Body.String()
+	for _, marker := range []string{
+		`<lustrous-box class="turn-card"`,
+		`class="turn-speaker-btn"`,
+		`class="turn-play-btn"`,
+		`, rename speaker`,
+		`aria-label="Play `,
+	} {
+		if !strings.Contains(appJS, marker) {
+			t.Errorf("GET /static/app.js missing sibling turn control marker %q", marker)
+		}
+	}
+	if strings.Contains(appJS, `<lustrous-pressable class="turn-card"`) {
+		t.Errorf("GET /static/app.js must not nest interactive turn controls inside <lustrous-pressable class=\"turn-card\">")
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/static/app.css", nil)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("GET /static/app.css status = %d, want %d", rec.Code, http.StatusOK)
+	}
+	appCSS := rec.Body.String()
+	for _, marker := range []string{
+		`.turn-play-btn`,
+		`.turn-speaker-btn:focus-visible`,
+		`.turn-play-btn:focus-visible`,
+		`min-height: 24px;`,
+	} {
+		if !strings.Contains(appCSS, marker) {
+			t.Errorf("GET /static/app.css missing turn button accessibility style %q", marker)
+		}
+	}
 
 	// 6. Test Web Session Detail Render
 	req = httptest.NewRequest(http.MethodGet, "/sessions/test-session-123", nil)
