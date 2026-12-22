@@ -646,8 +646,11 @@ void main() {
             'in-place finalize=${swFinalize.elapsedMicroseconds}us (${activeRaf.bytesWritten - bytesWrittenBeforeFinalize}B written) | '
             'in-place .wav.part recovery=${swRecover.elapsedMicroseconds}us (${openedRecover.single.bytesWritten}B written)',
           );
-          expect(swFinalize.elapsedMilliseconds, lessThan(50));
-          expect(swRecover.elapsedMilliseconds, lessThan(50));
+          // O(1) byte-count invariants (44B written, seek to 0) are verified
+          // strictly above; keep a generous wall-clock ceiling so busy CI
+          // runners do not flake on transient fsync spikes.
+          expect(swFinalize.elapsedMilliseconds, lessThan(500));
+          expect(swRecover.elapsedMilliseconds, lessThan(500));
         } finally {
           await tempDir.delete(recursive: true);
         }

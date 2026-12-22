@@ -282,6 +282,12 @@ function captureFocusDescriptor(root) {
         return { type: "turn-speaker-btn", turnKey };
       }
     }
+    if (hasClassName(el, "turn-play-btn")) {
+      const turnKey = el.getAttribute("data-turn-key");
+      if (turnKey !== null) {
+        return { type: "turn-play-btn", turnKey };
+      }
+    }
     if (hasClassName(el, "turn-card")) {
       const turnKey = el.getAttribute("data-turn-key");
       if (turnKey !== null) {
@@ -353,6 +359,9 @@ function restoreFocusDescriptor(root, descriptor, fallbackSelector = null) {
     }
   } else if (descriptor.type === "turn-speaker-btn") {
     target = queryFocusTarget(root, '.turn-speaker-btn[data-turn-key="' + escapeAttrValue(descriptor.turnKey) + '"]');
+    if (focusElementSafe(target, focusOpts)) return true;
+  } else if (descriptor.type === "turn-play-btn") {
+    target = queryFocusTarget(root, '.turn-play-btn[data-turn-key="' + escapeAttrValue(descriptor.turnKey) + '"]');
     if (focusElementSafe(target, focusOpts)) return true;
   } else if (descriptor.type === "turn-card") {
     target = queryFocusTarget(root, '.turn-card[data-turn-key="' + escapeAttrValue(descriptor.turnKey) + '"]');
@@ -566,6 +575,10 @@ function renderHeaderGuest() {
 }
 
 async function signInWithGoogle() {
+  if (typeof firebase === "undefined" || !firebase.auth || !auth) {
+    renderAuthGate("Firebase SDK failed to load. Check your network connection and reload.");
+    return;
+  }
   const provider = new firebase.auth.GoogleAuthProvider();
   try {
     await auth.signInWithPopup(provider);
@@ -1178,9 +1191,15 @@ function applyUpdatedSpeakerDetail(detail, focusSelector = null) {
       const seg = activeDetailSegments[idx];
       if (!seg) return;
       card.setAttribute("background", seg.is_user ? "user-bubble" : "surface-bright");
+      const speakerName = seg.speaker || ("Speaker " + ((seg.speaker_id || 0) + 1));
+      const speakerLabel = speakerName + (seg.is_user ? " (Me)" : "");
       const badge = card.querySelector(".turn-speaker-badge");
       if (badge) {
-        badge.textContent = seg.speaker + (seg.is_user ? " (Me)" : "");
+        badge.textContent = speakerLabel;
+      }
+      const speakerBtn = card.querySelector(".turn-speaker-btn");
+      if (speakerBtn) {
+        speakerBtn.setAttribute("aria-label", speakerLabel + ", rename speaker");
       }
     });
   }
@@ -1363,18 +1382,27 @@ async function renderSessionDetail(sessionId, silent = false, options = {}) {
         const turnKey = turnKeyForSegment(seg, idx);
         const tone = SPEAKER_TONES[Math.abs(seg.speaker_id || 0) % SPEAKER_TONES.length];
         const turnBg = seg.is_user ? "user-bubble" : "surface-bright";
+        const speakerName = seg.speaker || ("Speaker " + ((seg.speaker_id || 0) + 1));
+        const speakerLabel = speakerName + (seg.is_user ? " (Me)" : "");
+        const startSec = Number(seg.start || 0);
+        const endSec = Number(seg.end || 0);
+        const startLabel = startSec.toFixed(1) + "s";
+        const endLabel = endSec.toFixed(1) + "s";
         turnsHtml +=
-          '<lustrous-pressable class="turn-card" data-turn-key="' + escapeHtml(turnKey) + '" data-start="' + seg.start + '" background="' + turnBg + '" border border-radius="l" padding="l">' +
+          '<lustrous-box class="turn-card" data-turn-key="' + escapeHtml(turnKey) + '" data-start="' + seg.start + '" background="' + turnBg + '" border border-radius="l" padding="l">' +
           '<lustrous-flex direction="column" gap="s">' +
           '<lustrous-flex align="center" justify="space-between" gap="m">' +
-          '<button type="button" class="turn-speaker-btn" data-turn-key="' + escapeHtml(turnKey) + '" data-speaker-id="' + (seg.speaker_id || 0) + '" title="Click to rename speaker">' +
-          '<lustrous-badge class="turn-speaker-badge" tone="' + tone + '">' + escapeHtml(seg.speaker) + (seg.is_user ? ' (Me)' : '') + '</lustrous-badge>' +
+          '<button type="button" class="turn-speaker-btn" data-turn-key="' + escapeHtml(turnKey) + '" data-speaker-id="' + (seg.speaker_id || 0) + '" aria-label="' + escapeHtml(speakerLabel + ", rename speaker") + '" title="Click to rename speaker">' +
+          '<lustrous-badge class="turn-speaker-badge" tone="' + tone + '">' + escapeHtml(speakerLabel) + '</lustrous-badge>' +
           '</button>' +
-          '<span class="meta-item"><lustrous-icon name="playArrow" size="xs"></lustrous-icon>' + seg.start.toFixed(1) + 's – ' + seg.end.toFixed(1) + 's</span>' +
+          '<button type="button" class="turn-play-btn" data-turn-key="' + escapeHtml(turnKey) + '" data-start="' + seg.start + '" aria-label="Play ' + startLabel + ' to ' + endLabel + '">' +
+          '<lustrous-icon name="playArrow" size="xs" aria-hidden="true"></lustrous-icon>' +
+          '<span>' + startLabel + ' – ' + endLabel + '</span>' +
+          '</button>' +
           '</lustrous-flex>' +
           '<lustrous-text variant="body-large">' + escapeHtml(seg.text) + '</lustrous-text>' +
           '</lustrous-flex>' +
-          '</lustrous-pressable>';
+          '</lustrous-box>';
       }
     }
 
@@ -1405,7 +1433,7 @@ async function renderSessionDetail(sessionId, silent = false, options = {}) {
         '<lustrous-text variant="title-small">Session Recording (16kHz WAV)</lustrous-text>' +
         '</lustrous-flex>' +
         '<lustrous-text id="audio-status-text" variant="body-small" muted>' +
-        (isLoadingSessionAudio ? "Loading audio…" : "Click Load audio or select any turn to listen") +
+        (isLoadingSessionAudio ? "Loading audio…" : "Click Load audio or any turn play button to listen") +
         '</lustrous-text>' +
         '</lustrous-flex>' +
         '<lustrous-flex id="session-audio-load-row" align="center" justify="space-between" gap="m" wrap="wrap"' +
@@ -1511,15 +1539,14 @@ async function renderSessionDetail(sessionId, silent = false, options = {}) {
       }
     });
     main.querySelectorAll(".turn-speaker-btn").forEach((btn) => {
-      btn.addEventListener("click", (e) => {
-        e.stopPropagation();
+      btn.addEventListener("click", () => {
         const sid = Number(btn.getAttribute("data-speaker-id") || "0");
         focusSpeakerEditor(sid);
       });
     });
-    main.querySelectorAll(".turn-card").forEach((card) => {
-      card.addEventListener("click", () => {
-        const start = parseFloat(card.getAttribute("data-start") || "0");
+    main.querySelectorAll(".turn-play-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const start = parseFloat(btn.getAttribute("data-start") || "0");
         seekAudio(start);
       });
     });
