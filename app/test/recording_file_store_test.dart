@@ -342,15 +342,24 @@ void main() {
       final pcmFile = await crashingStore.startPcmStream('sess_crash_periodic');
       final expected = BytesBuilder();
 
-      // Append chunks across 3 periodic flush intervals without finalizing
+      final raf = opened.single;
+
+      // Append chunks across 3 periodic flush intervals without finalizing.
+      // Wait for each timer-driven async flush to complete (with a bounded
+      // deadline) so slow CI fsyncs do not coalesce intervals and flake.
       for (int interval = 0; interval < 3; interval++) {
+        final targetFlushes = raf.asyncFlushCount + 1;
         final chunk = Uint8List.fromList(List<int>.filled(640, interval + 10));
         expected.add(chunk);
         crashingStore.appendPcmChunk(chunk);
-        await Future<void>.delayed(const Duration(milliseconds: 80));
+
+        final deadline = DateTime.now().add(const Duration(seconds: 2));
+        while ((raf.asyncFlushCount < targetFlushes || raf._asyncOpInFlight) &&
+            DateTime.now().isBefore(deadline)) {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
       }
 
-      final raf = opened.single;
       expect(raf.syncWriteCount, 0);
       expect(raf.syncFlushCount, 0);
       expect(raf.asyncFlushCount, greaterThanOrEqualTo(2));

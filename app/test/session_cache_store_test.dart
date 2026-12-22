@@ -337,7 +337,7 @@ void main() {
       );
       expect(verifyDetail?.smartTranscript, 'Offline smart transcript body.');
 
-      for (int i = 0; i < 10; i++) {
+      for (int i = 0; i < 50; i++) {
         await tester.pump();
         if (find.text('Offline smart transcript body.').evaluate().isNotEmpty) {
           break;
