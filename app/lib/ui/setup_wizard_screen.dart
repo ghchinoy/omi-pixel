@@ -13,6 +13,8 @@ import '../services/settings_service.dart';
 import '../theme/lustrous_theme.dart';
 import 'home_screen.dart';
 import 'widgets/accessible_status_banner.dart';
+import 'widgets/lustrous_action_button.dart';
+import 'widgets/semantic_section_heading.dart';
 import 'widgets/step_progress_pill.dart';
 
 /// Guided two-step first-launch setup wizard.
@@ -354,7 +356,11 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
   }
 
   Widget _buildStepHeader(ThemeData theme, LustrousColors lustrous) {
-    return Row(
+    return Wrap(
+      alignment: WrapAlignment.center,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      spacing: 10,
+      runSpacing: 8,
       children: [
         StepProgressPill(
           stepNumber: 1,
@@ -363,15 +369,13 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
           active: _currentStep == 0,
           completed: _currentStep > 0,
         ),
-        Expanded(
-          child: ExcludeSemantics(
-            child: Container(
-              height: 2,
-              margin: const EdgeInsets.symmetric(horizontal: 10),
-              color: _currentStep > 0
-                  ? lustrous.positive
-                  : theme.colorScheme.outlineVariant,
-            ),
+        ExcludeSemantics(
+          child: Container(
+            width: 24,
+            height: 2,
+            color: _currentStep > 0
+                ? lustrous.positive
+                : theme.colorScheme.outlineVariant,
           ),
         ),
         StepProgressPill(
@@ -395,9 +399,8 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
           color: theme.colorScheme.primary,
         ),
         const SizedBox(height: 16),
-        Text(
+        const SemanticSectionHeading.headlineSmall(
           'Connect Your Backend',
-          style: theme.textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.bold),
           textAlign: TextAlign.center,
         ),
         const SizedBox(height: 8),
@@ -444,19 +447,12 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
           ),
         ],
         const SizedBox(height: 20),
-        SizedBox(
-          height: 50,
-          child: FilledButton.icon(
-            onPressed: _connecting ? null : _handleConnectBackend,
-            icon: _connecting
-                ? const SizedBox(
-                    width: 18,
-                    height: 18,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  )
-                : const Icon(Icons.arrow_forward),
-            label: Text(_connecting ? 'Connecting...' : 'Connect & Continue'),
-          ),
+        LustrousActionButton(
+          minHeight: 50,
+          loading: _connecting,
+          onPressed: _connecting ? null : _handleConnectBackend,
+          icon: const Icon(Icons.arrow_forward),
+          label: _connecting ? 'Connecting...' : 'Connect & Continue',
         ),
         const SizedBox(height: 12),
         TextButton(
@@ -486,9 +482,8 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
           color: lustrous.positive,
         ),
         const SizedBox(height: 16),
-        Text(
+        const SemanticSectionHeading.headlineSmall(
           'Sign In with Google',
-          style: theme.textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.bold),
           textAlign: TextAlign.center,
         ),
         const SizedBox(height: 8),
@@ -529,27 +524,21 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
           ),
         ],
         const SizedBox(height: 20),
-        SizedBox(
-          height: 50,
-          child: FilledButton.icon(
-            onPressed: (busy || !isReady) ? null : _handleGoogleSignIn,
-            icon: busy
-                ? const SizedBox(
-                    width: 18,
-                    height: 18,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  )
-                : const Icon(Icons.login),
-            label: Text(
-              _verifyingAccess
-                  ? 'Verifying access...'
-                  : (_signingIn ? 'Signing in...' : 'Sign in with Google'),
-            ),
-          ),
+        LustrousActionButton(
+          minHeight: 50,
+          loading: busy,
+          onPressed: (busy || !isReady) ? null : _handleGoogleSignIn,
+          icon: const Icon(Icons.login),
+          label: _verifyingAccess
+              ? 'Verifying access...'
+              : (_signingIn ? 'Signing in...' : 'Sign in with Google'),
         ),
         const SizedBox(height: 12),
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        Wrap(
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 8,
+          runSpacing: 4,
           children: [
             TextButton.icon(
               onPressed: busy
@@ -642,28 +631,20 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
               : null,
           actionsVertical: true,
           actions: [
-            SizedBox(
-              height: 46,
-              child: FilledButton.icon(
-                onPressed: busy
-                    ? null
-                    : () async {
-                        final ok = await _verifyBackendAccess();
-                        if (ok && mounted) {
-                          _finishToHome();
-                        }
-                      },
-                icon: _verifyingAccess
-                    ? const SizedBox(
-                        width: 16,
-                        height: 16,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : const Icon(Icons.refresh),
-                label: Text(
-                  _verifyingAccess ? 'Verifying...' : 'Retry Verification',
-                ),
-              ),
+            LustrousActionButton(
+              minHeight: 48,
+              loading: _verifyingAccess,
+              spinnerSize: 16,
+              onPressed: busy
+                  ? null
+                  : () async {
+                      final ok = await _verifyBackendAccess();
+                      if (ok && mounted) {
+                        _finishToHome();
+                      }
+                    },
+              icon: const Icon(Icons.refresh),
+              label: _verifyingAccess ? 'Verifying...' : 'Retry Verification',
             ),
             OutlinedButton.icon(
               onPressed: busy ? null : _handleSignOutFromStep2,
@@ -673,8 +654,11 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
           ],
         ),
         const SizedBox(height: 12),
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        Wrap(
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 8,
+          runSpacing: 4,
           children: [
             TextButton.icon(
               onPressed: busy
