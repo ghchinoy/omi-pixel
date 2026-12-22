@@ -2310,6 +2310,125 @@ function runBoot(authDisabled) {
 	runNodeScript(t, script)
 }
 
+func TestSignInWithGoogleGuardsMissingFirebase(t *testing.T) {
+	appScript := extractInlineScript(t)
+	escapedScript := strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(appScript, `\`, `\\`), "`", "\\`"), "${", `\${`)
+
+	script := `
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+
+function makeMockElement(id = "") {
+  return {
+    id,
+    innerHTML: "",
+    textContent: "",
+    value: "",
+    style: {},
+    open: false,
+    listeners: new Map(),
+    attributes: new Map(),
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    },
+    setAttribute(k, v) { this.attributes.set(k, v); },
+    getAttribute(k) { return this.attributes.get(k) ?? null; },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    focus() {},
+  };
+}
+
+const elements = new Map();
+for (const id of [
+  "app-view",
+  "app-live-region",
+  "dup-live-region",
+  "dup-compare-dialog",
+  "header-actions",
+  "theme-switcher",
+  "brand-home-btn",
+]) {
+  elements.set(id, makeMockElement(id));
+}
+
+const storage = new Map();
+const docElAttrs = new Map();
+
+const sandbox = {
+  console: { log() {}, warn() {}, error() {} },
+  Date,
+  Math,
+  Number,
+  Array,
+  Object,
+  String,
+  Boolean,
+  Set,
+  Map,
+  Promise,
+  Error,
+  JSON,
+  URL,
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  requestAnimationFrame: (cb) => cb(),
+  fetch: async () => ({ ok: true, status: 200, json: async () => [] }),
+  document: {
+    title: "",
+    activeElement: null,
+    documentElement: {
+      setAttribute(k, v) { docElAttrs.set(k, v); },
+      getAttribute(k) { return docElAttrs.get(k) ?? null; },
+    },
+    getElementById(id) { return elements.get(id) || null; },
+  },
+  window: {
+    __OMI_CONFIG__: {
+      authDisabled: false,
+      firebaseConfig: { apiKey: "test-api-key" },
+    },
+    localStorage: {
+      getItem(k) { return storage.has(k) ? storage.get(k) : null; },
+      setItem(k, v) { storage.set(k, String(v)); },
+    },
+    location: { pathname: "/" },
+    history: { pushState() {} },
+    addEventListener() {},
+  },
+  navigator: { clipboard: { writeText: async () => {} } },
+};
+
+vm.createContext(sandbox);
+vm.runInContext(` + "`" + escapedScript + "`" + ` + ` + "`" + `
+  globalThis.__test = { signInWithGoogle };
+` + "`" + `, sandbox);
+
+(async () => {
+  const initialHtml = elements.get("app-view").innerHTML;
+  assert.ok(
+    initialHtml.includes("Firebase SDK failed to load. Check your network connection and reload."),
+    "boot with authDisabled=false and undefined firebase must show network error banner"
+  );
+
+  // Clear app-view to verify signInWithGoogle() re-renders the guarded error banner without throwing.
+  elements.get("app-view").innerHTML = "";
+  await sandbox.__test.signInWithGoogle();
+
+  const afterClickHtml = elements.get("app-view").innerHTML;
+  assert.ok(
+    afterClickHtml.includes("Firebase SDK failed to load. Check your network connection and reload."),
+    "signInWithGoogle() must guard missing firebase and render network error banner"
+  );
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+	runNodeScript(t, script)
+}
+
 func TestTurnCardSiblingControlsAndAccessibility(t *testing.T) {
 	inlineScript := extractInlineScript(t)
 	harness := buildDomHarnessPrefix(inlineScript) + `
@@ -2409,8 +2528,6 @@ func TestTurnCardSiblingControlsAndAccessibility(t *testing.T) {
 `
 	runNodeScript(t, harness)
 }
-
-
 func TestCodeSnippetReflowConstraints(t *testing.T) {
 	cssBytes, err := fs.ReadFile(AssetsFS(""), "app.css")
 	if err != nil {
