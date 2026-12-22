@@ -15,7 +15,6 @@ import (
 	"net/http"
 	"net/mail"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,6 +27,8 @@ const (
 	maxJSONBodyBytes               = 5 << 20  // 5 MB
 	maxAudioBodyBytes              = 50 << 20 // 50 MB
 	resolveDuplicateMaxConcurrency = 8
+	defaultMaxResolveDuplicateIDs  = 50
+	defaultMaxAsyncJobs            = 4
 )
 
 var (
@@ -68,15 +69,17 @@ func isValidSessionID(id string) bool {
 }
 
 type Server struct {
-	store          Store
-	audioStore     AudioStore
-	gemini         *GeminiClient
-	liveProxy      *LiveProxy
-	auth           *Authenticator
-	spaTmpl        *template.Template
-	webConfig      web.WebConfig
-	allowedOrigins []string
-	bgWg           sync.WaitGroup
+	store                  Store
+	audioStore             AudioStore
+	gemini                 *GeminiClient
+	liveProxy              *LiveProxy
+	auth                   *Authenticator
+	spaTmpl                *template.Template
+	webConfig              web.WebConfig
+	allowedOrigins         []string
+	bgWg                   sync.WaitGroup
+	asyncSem               chan struct{}
+	maxResolveDuplicateIDs int
 }
 
 // SetAllowedOrigins configures explicit cross-origin browser origins permitted by CORS.
@@ -90,18 +93,55 @@ func (s *Server) WaitForBackgroundJobs() {
 	s.bgWg.Wait()
 }
 
+// SetMaxAsyncJobs configures the maximum number of concurrent async diarization jobs.
+// Must be called before serving requests. Values <= 0 are ignored.
+func (s *Server) SetMaxAsyncJobs(limit int) {
+	if limit > 0 {
+		s.asyncSem = make(chan struct{}, limit)
+	}
+}
+
+// SetMaxResolveDuplicateIDs configures the maximum number of IDs allowed in keep_ids or delete_ids.
+// Values <= 0 are ignored.
+func (s *Server) SetMaxResolveDuplicateIDs(limit int) {
+	if limit > 0 {
+		s.maxResolveDuplicateIDs = limit
+	}
+}
+
+func (s *Server) tryAcquireAsyncSlot() bool {
+	if s.asyncSem == nil {
+		return true
+	}
+	select {
+	case s.asyncSem <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Server) releaseAsyncSlot() {
+	if s.asyncSem == nil {
+		return
+	}
+	<-s.asyncSem
+}
+
 func NewServer(store Store, audioStore AudioStore, gemini *GeminiClient, liveProxy *LiveProxy, auth *Authenticator, spaTmpl *template.Template, webConfig web.WebConfig) *Server {
 	if audioStore == nil {
 		audioStore = &NoopAudioStore{}
 	}
 	return &Server{
-		store:      store,
-		audioStore: audioStore,
-		gemini:     gemini,
-		liveProxy:  liveProxy,
-		auth:       auth,
-		spaTmpl:    spaTmpl,
-		webConfig:  webConfig,
+		store:                  store,
+		audioStore:             audioStore,
+		gemini:                 gemini,
+		liveProxy:              liveProxy,
+		auth:                   auth,
+		spaTmpl:                spaTmpl,
+		webConfig:              webConfig,
+		asyncSem:               make(chan struct{}, defaultMaxAsyncJobs),
+		maxResolveDuplicateIDs: defaultMaxResolveDuplicateIDs,
 	}
 }
 
@@ -527,6 +567,22 @@ func (s *Server) handleUploadAudio(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	asyncMode := r.URL.Query().Get("async") == "true" || r.URL.Query().Get("async") == "1"
+	releaseAsyncSlot := false
+	if asyncMode {
+		if !s.tryAcquireAsyncSlot() {
+			w.Header().Set("Retry-After", "5")
+			http.Error(w, "too many concurrent async audio jobs; please retry shortly", http.StatusTooManyRequests)
+			return
+		}
+		releaseAsyncSlot = true
+		defer func() {
+			if releaseAsyncSlot {
+				s.releaseAsyncSlot()
+			}
+		}()
+	}
+
 	r.Body = http.MaxBytesReader(w, r.Body, maxAudioBodyBytes)
 
 	// 1. Extract WAV audio bytes from request body before mutating session state
@@ -682,12 +738,13 @@ func (s *Server) handleUploadAudio(w http.ResponseWriter, r *http.Request) {
 		s.liveProxy.CancelPendingOrphanRecovery(id)
 	}
 
-	asyncMode := r.URL.Query().Get("async") == "true" || r.URL.Query().Get("async") == "1"
 	if asyncMode {
 		sessionCopy := *session
 		s.bgWg.Add(1)
+		releaseAsyncSlot = false
 		go func() {
 			defer s.bgWg.Done()
+			defer s.releaseAsyncSlot()
 			bgCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Minute)
 			defer cancel()
 			if _, err := s.runDiarizationAndPersist(bgCtx, &sessionCopy, audioBytes, gcsURI, generateSummary, summaryModelOverride); err != nil {
@@ -806,6 +863,22 @@ func (s *Server) handleReprocessSession(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	asyncMode := r.URL.Query().Get("async") == "true" || r.URL.Query().Get("async") == "1"
+	releaseAsyncSlot := false
+	if asyncMode {
+		if !s.tryAcquireAsyncSlot() {
+			w.Header().Set("Retry-After", "5")
+			http.Error(w, "too many concurrent async audio jobs; please retry shortly", http.StatusTooManyRequests)
+			return
+		}
+		releaseAsyncSlot = true
+		defer func() {
+			if releaseAsyncSlot {
+				s.releaseAsyncSlot()
+			}
+		}()
+	}
+
 	var gcsURI string
 	if strings.HasPrefix(session.AudioURL, "gs://") {
 		gcsURI = session.AudioURL
@@ -858,12 +931,13 @@ func (s *Server) handleReprocessSession(w http.ResponseWriter, r *http.Request) 
 	session.Status = StatusProcessing
 	_ = s.store.SaveSession(ctx, session)
 
-	asyncMode := r.URL.Query().Get("async") == "true" || r.URL.Query().Get("async") == "1"
 	if asyncMode {
 		sessionCopy := *session
 		s.bgWg.Add(1)
+		releaseAsyncSlot = false
 		go func() {
 			defer s.bgWg.Done()
+			defer s.releaseAsyncSlot()
 			bgCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Minute)
 			defer cancel()
 			if _, err := s.runDiarizationAndPersist(bgCtx, &sessionCopy, audioBytes, gcsURI, generateSummary, summaryModelOverride); err != nil {
@@ -1460,6 +1534,14 @@ func (s *Server) handleResolveDuplicate(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "keep_ids or delete_ids is required", http.StatusBadRequest)
 		return
 	}
+	maxIDs := s.maxResolveDuplicateIDs
+	if maxIDs <= 0 {
+		maxIDs = defaultMaxResolveDuplicateIDs
+	}
+	if len(req.KeepIDs) > maxIDs || len(req.DeleteIDs) > maxIDs {
+		http.Error(w, fmt.Sprintf("keep_ids and delete_ids may each contain at most %d ids", maxIDs), http.StatusBadRequest)
+		return
+	}
 
 	deleteSet := make(map[string]bool, len(req.DeleteIDs))
 	deleteIDs := make([]string, 0, len(req.DeleteIDs))
@@ -1597,11 +1679,16 @@ func (s *Server) handleResolveDuplicate(w http.ResponseWriter, r *http.Request) 
 			changed = true
 		}
 		if len(keepIDs) > 1 {
+			dismissed := make(map[string]struct{}, len(session.DuplicateDismissedIDs)+len(keepIDs))
+			for _, existingID := range session.DuplicateDismissedIDs {
+				dismissed[existingID] = struct{}{}
+			}
 			for _, otherID := range keepIDs {
 				if otherID == id {
 					continue
 				}
-				if !slices.Contains(session.DuplicateDismissedIDs, otherID) {
+				if _, exists := dismissed[otherID]; !exists {
+					dismissed[otherID] = struct{}{}
 					session.DuplicateDismissedIDs = append(session.DuplicateDismissedIDs, otherID)
 					changed = true
 				}
