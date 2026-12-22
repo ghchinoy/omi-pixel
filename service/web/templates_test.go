@@ -2528,6 +2528,7 @@ func TestTurnCardSiblingControlsAndAccessibility(t *testing.T) {
 `
 	runNodeScript(t, harness)
 }
+
 func TestCodeSnippetReflowConstraints(t *testing.T) {
 	cssBytes, err := fs.ReadFile(AssetsFS(""), "app.css")
 	if err != nil {
@@ -2557,4 +2558,64 @@ func TestCodeSnippetReflowConstraints(t *testing.T) {
 	}
 }
 
+func TestSessionCardHeaderAndBadgeRowsWrap(t *testing.T) {
+	inlineScript := extractInlineScript(t)
+	harness := buildDomHarnessPrefix(inlineScript) + `
+(async () => {
+  const sessions = [
+    {
+      id: "dup-smart-1",
+      title: "Architecture Design Review",
+      status: "completed",
+      transcription_mode: "smart",
+      has_smart_transcript: true,
+      started_at: "2026-06-01T09:00:00Z",
+      duration_seconds: 180,
+      audio_sha256: "same-audio-hash",
+    },
+    {
+      id: "dup-smart-2",
+      title: "Architecture Design Review Copy",
+      status: "completed",
+      transcription_mode: "smart",
+      has_smart_transcript: true,
+      started_at: "2026-06-01T09:00:05Z",
+      duration_seconds: 180,
+      audio_sha256: "same-audio-hash",
+    },
+  ];
 
+  const ctx = createDomSpaContext({ sessions });
+  await ctx.spa.renderSessionList(false);
+
+  const cardsEl = ctx.document.getElementById("sessions-cards");
+  const card = cardsEl.querySelector('.session-card[data-session-id="dup-smart-1"]');
+  assert.ok(card, "expected duplicate Smart session card");
+
+  const cardBody = card.children[0];
+  assert.ok(cardBody && cardBody.tagName === "LUSTROUS-FLEX", "expected outer column lustrous-flex");
+
+  const headerRow = cardBody.children[0];
+  assert.ok(headerRow && headerRow.tagName === "LUSTROUS-FLEX", "expected header lustrous-flex");
+  assert.equal(headerRow.getAttribute("wrap"), "wrap", "session card header row must set wrap=\"wrap\"");
+
+  const badgeRow = headerRow.children[1];
+  assert.ok(badgeRow && badgeRow.tagName === "LUSTROUS-FLEX", "expected nested badge lustrous-flex");
+  assert.equal(badgeRow.getAttribute("wrap"), "wrap", "session card badge row must set wrap=\"wrap\"");
+
+  const badges = badgeRow.querySelectorAll("lustrous-badge");
+  assert.equal(badges.length, 3, "duplicate Smart session card must render 3 badges");
+  assert.equal(badges[0].getAttribute("tone"), "warning", "first badge should be DUPLICATE warning badge");
+  assert.equal(badges[1].getAttribute("tone"), "cobalt", "second badge should be SMART cobalt badge");
+  assert.equal(badges[2].getAttribute("tone"), "positive", "third badge should be COMPLETED positive badge");
+
+  assert.ok(cardsEl.innerHTML.includes(">DUPLICATE</lustrous-badge>"), "expected DUPLICATE badge text");
+  assert.ok(cardsEl.innerHTML.includes(">SMART</lustrous-badge>"), "expected SMART badge text");
+  assert.ok(cardsEl.innerHTML.includes(">COMPLETED</lustrous-badge>"), "expected COMPLETED badge text");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+	runNodeScript(t, harness)
+}

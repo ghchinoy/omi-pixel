@@ -926,9 +926,9 @@ function updateSessionCards(options = {}) {
       cardsHtml +=
         '<lustrous-pressable class="session-card" data-session-id="' + escapeHtml(s.id) + '" background="surface-bright" border border-radius="l" padding="l" shadow="1">' +
         '<lustrous-flex direction="column" gap="s">' +
-        '<lustrous-flex align="center" justify="space-between" gap="m">' +
+        '<lustrous-flex align="center" justify="space-between" gap="m" wrap="wrap">' +
         '<lustrous-text variant="title-medium" max-lines="1">' + escapeHtml(s.title || "Untitled Conversation") + '</lustrous-text>' +
-        '<lustrous-flex align="center" gap="xs">' +
+        '<lustrous-flex align="center" gap="xs" wrap="wrap">' +
         (cachedDuplicateSessionIds.has(s.id) ? '<lustrous-badge size="compact" tone="warning">DUPLICATE</lustrous-badge>' : "") +
         (isSmart ? '<lustrous-badge size="compact" tone="cobalt">SMART</lustrous-badge>' : "") +
         '<lustrous-badge size="compact" tone="' + tone + '">' + escapeHtml((s.status || "unknown").toUpperCase()) + '</lustrous-badge>' +
