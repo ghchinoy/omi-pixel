@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 
@@ -19,6 +20,47 @@ class OmiUuids {
 
   static const String batteryService = '0000180f-0000-1000-8000-00805f9b34fb';
   static const String batteryLevel = '00002a19-0000-1000-8000-00805f9b34fb';
+
+  static const String deviceInfoService = '0000180a-0000-1000-8000-00805f9b34fb';
+  static const String modelNumber = '00002a24-0000-1000-8000-00805f9b34fb';
+  static const String firmwareRevision = '00002a26-0000-1000-8000-00805f9b34fb';
+  static const String hardwareRevision = '00002a27-0000-1000-8000-00805f9b34fb';
+  static const String manufacturerName = '00002a29-0000-1000-8000-00805f9b34fb';
+}
+
+/// Decodes a BLE GATT UTF-8 string characteristic (e.g. Device Information
+/// Service 0x180A), stripping trailing NUL padding and whitespace.
+/// Returns `null` when empty.
+String? decodeBleUtf8String(List<int> bytes) {
+  if (bytes.isEmpty) return null;
+  var end = bytes.length;
+  while (end > 0 && bytes[end - 1] == 0) {
+    end--;
+  }
+  if (end == 0) return null;
+  final decoded = utf8.decode(bytes.sublist(0, end), allowMalformed: true).trim();
+  return decoded.isEmpty ? null : decoded;
+}
+
+/// Standard BLE Device Information Service (0x180A) metadata read on connect.
+class BleDeviceInformation {
+  const BleDeviceInformation({
+    this.modelNumber,
+    this.firmwareRevision,
+    this.hardwareRevision,
+    this.manufacturerName,
+  });
+
+  final String? modelNumber;
+  final String? firmwareRevision;
+  final String? hardwareRevision;
+  final String? manufacturerName;
+
+  bool get isEmpty =>
+      modelNumber == null &&
+      firmwareRevision == null &&
+      hardwareRevision == null &&
+      manufacturerName == null;
 }
 
 const int omiPacketHeaderBytes = 3;
@@ -362,5 +404,31 @@ class OmiBleTransport {
     final data = await char.read();
     if (data.isEmpty) return -1;
     return data[0];
+  }
+
+  Future<String?> _readDisString(String charUuid) async {
+    final char = _findChar(OmiUuids.deviceInfoService, charUuid);
+    if (char == null) return null;
+    try {
+      final data = await char.read();
+      return decodeBleUtf8String(data);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Reads standard BLE Device Information Service (0x180A) characteristics
+  /// best-effort. Missing or unreadable characteristics return `null` fields.
+  Future<BleDeviceInformation> readDeviceInformation() async {
+    final model = await _readDisString(OmiUuids.modelNumber);
+    final firmware = await _readDisString(OmiUuids.firmwareRevision);
+    final hardware = await _readDisString(OmiUuids.hardwareRevision);
+    final manufacturer = await _readDisString(OmiUuids.manufacturerName);
+    return BleDeviceInformation(
+      modelNumber: model,
+      firmwareRevision: firmware,
+      hardwareRevision: hardware,
+      manufacturerName: manufacturer,
+    );
   }
 }

@@ -140,7 +140,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
         'Platform': '${Platform.operatingSystem} (${Platform.operatingSystemVersion})',
         'Battery Optimization': batteryOpt,
         'BLE Device': dev != null
-            ? '${dev.name} (${dev.id}) connected=${dev.isConnected} codec=${dev.codec.name} battery=${dev.batteryLevel}% mtu=${BleService.instance.negotiatedMtu}'
+            ? '${dev.name} (${dev.id}) connected=${dev.isConnected} codec=${dev.codec.name} '
+              'battery=${dev.batteryLevel}% mtu=${BleService.instance.negotiatedMtu} '
+              'model=${dev.modelNumber ?? '-'} fw=${dev.firmwareRevision ?? '-'} '
+              'hw=${dev.hardwareRevision ?? '-'}'
             : 'none',
         'Opus Loaded': '${AudioDecoder.instance.isOpusLoaded} (errs=${AudioDecoder.instance.decodeErrors})',
         'Recording Active': '${SessionManager.instance.isRecording} (elapsed=${SessionManager.instance.elapsedSeconds}s)',
@@ -783,12 +786,26 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
                           Expanded(
-                            child: Text(
-                              'Connected: Button ${BleService.instance.hasButtonCharacteristic ? "Ready" : "Unavailable"}'
-                              ' • Haptic ${BleService.instance.hasHapticCharacteristic ? "Ready" : "Unavailable"}',
-                              style: theme.textTheme.bodySmall?.copyWith(
-                                color: theme.colorScheme.onSurfaceVariant,
-                              ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  'Connected: Button ${BleService.instance.hasButtonCharacteristic ? "Ready" : "Unavailable"}'
+                                  ' • Haptic ${BleService.instance.hasHapticCharacteristic ? "Ready" : "Unavailable"}',
+                                  style: theme.textTheme.bodySmall?.copyWith(
+                                    color: theme.colorScheme.onSurfaceVariant,
+                                  ),
+                                ),
+                                if (BleService.instance.currentDevice?.hardwareSummary != null) ...[
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    BleService.instance.currentDevice!.hardwareSummary!,
+                                    style: theme.textTheme.bodySmall?.copyWith(
+                                      color: theme.colorScheme.onSurfaceVariant,
+                                    ),
+                                  ),
+                                ],
+                              ],
                             ),
                           ),
                           if (BleService.instance.hasHapticCharacteristic)

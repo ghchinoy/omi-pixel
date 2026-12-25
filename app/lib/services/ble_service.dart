@@ -82,6 +82,12 @@ class BleService {
   OmiDeviceInfo? _currentDevice;
   OmiDeviceInfo? get currentDevice => _currentDevice;
 
+  @visibleForTesting
+  void setCurrentDeviceForTesting(OmiDeviceInfo? device) {
+    _currentDevice = device;
+    _deviceController.add(_currentDevice);
+  }
+
   final _deviceController = StreamController<OmiDeviceInfo?>.broadcast();
   Stream<OmiDeviceInfo?> get deviceStream => _deviceController.stream;
 
@@ -194,16 +200,28 @@ class BleService {
         battery = await _bleClient.readBatteryLevel();
       } catch (_) {}
 
+      BleDeviceInformation dis = const BleDeviceInformation();
+      try {
+        dis = await _bleClient.readDeviceInformation();
+      } catch (_) {}
+
       final codec = DeviceCodec.fromId(rawCodec);
       _currentDevice = device.copyWith(
         isConnected: true,
         codec: codec,
         batteryLevel: battery,
+        modelNumber: dis.modelNumber,
+        firmwareRevision: dis.firmwareRevision,
+        hardwareRevision: dis.hardwareRevision,
+        manufacturerName: dis.manufacturerName,
       );
       _deviceController.add(_currentDevice);
       DiagnosticLogService.instance.info(
         'BleService',
-        'Connected to ${device.name} (${device.id}) codec=${codec.name} (raw=$rawCodec) battery=$battery% mtu=${_bleClient.negotiatedMtu}',
+        'Connected to ${device.name} (${device.id}) codec=${codec.name} (raw=$rawCodec) '
+        'battery=$battery% mtu=${_bleClient.negotiatedMtu} '
+        'model=${dis.modelNumber ?? '-'} fw=${dis.firmwareRevision ?? '-'} '
+        'hw=${dis.hardwareRevision ?? '-'} mfr=${dis.manufacturerName ?? '-'}',
       );
 
       // Monitor BLE connection drops so active recordings detect disconnects immediately

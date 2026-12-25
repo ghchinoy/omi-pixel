@@ -631,6 +631,13 @@ class _HomeScreenState extends State<HomeScreen> {
                         'Codec: ${device.codec.label}',
                         style: TextStyle(color: theme.colorScheme.onSurfaceVariant, fontSize: 13),
                       ),
+                      if (device.hardwareSummary != null) ...[
+                        const SizedBox(height: 4),
+                        Text(
+                          device.hardwareSummary!,
+                          style: TextStyle(color: theme.colorScheme.onSurfaceVariant, fontSize: 13),
+                        ),
+                      ],
                       const SizedBox(height: 12),
                       OutlinedButton.icon(
                         onPressed: () => BleService.instance.disconnect(),

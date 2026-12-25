@@ -27,6 +27,10 @@ class OmiDeviceInfo {
   final int batteryLevel;
   final DeviceCodec codec;
   final bool isConnected;
+  final String? modelNumber;
+  final String? firmwareRevision;
+  final String? hardwareRevision;
+  final String? manufacturerName;
 
   OmiDeviceInfo({
     required this.id,
@@ -35,13 +39,37 @@ class OmiDeviceInfo {
     this.batteryLevel = -1,
     this.codec = DeviceCodec.opusDevKit,
     this.isConnected = false,
+    this.modelNumber,
+    this.firmwareRevision,
+    this.hardwareRevision,
+    this.manufacturerName,
   });
+
+  /// Compact hardware & firmware readout from BLE Device Information Service
+  /// (e.g. `Omi CV 1 • FW 3.0.18 • HW 5.0`), or `null` if unavailable.
+  String? get hardwareSummary {
+    final parts = <String>[];
+    if (modelNumber != null && modelNumber!.trim().isNotEmpty) {
+      parts.add(modelNumber!.trim());
+    }
+    if (firmwareRevision != null && firmwareRevision!.trim().isNotEmpty) {
+      parts.add('FW ${firmwareRevision!.trim()}');
+    }
+    if (hardwareRevision != null && hardwareRevision!.trim().isNotEmpty) {
+      parts.add('HW ${hardwareRevision!.trim()}');
+    }
+    return parts.isEmpty ? null : parts.join(' • ');
+  }
 
   OmiDeviceInfo copyWith({
     int? rssi,
     int? batteryLevel,
     DeviceCodec? codec,
     bool? isConnected,
+    String? modelNumber,
+    String? firmwareRevision,
+    String? hardwareRevision,
+    String? manufacturerName,
   }) {
     return OmiDeviceInfo(
       id: id,
@@ -50,6 +78,10 @@ class OmiDeviceInfo {
       batteryLevel: batteryLevel ?? this.batteryLevel,
       codec: codec ?? this.codec,
       isConnected: isConnected ?? this.isConnected,
+      modelNumber: modelNumber ?? this.modelNumber,
+      firmwareRevision: firmwareRevision ?? this.firmwareRevision,
+      hardwareRevision: hardwareRevision ?? this.hardwareRevision,
+      manufacturerName: manufacturerName ?? this.manufacturerName,
     );
   }
 }
