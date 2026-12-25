@@ -219,7 +219,7 @@ To keep the Pixel companion featherweight and dependency-minimal, `app/` avoids 
 - **Auth**: Public
 - **Response**: `200 OK`
   ```json
-  { "service": "omi-pixel", "status": "ok", "version": "0.5.6" }
+  { "service": "omi-pixel", "status": "ok", "version": "0.5.7" }
   ```
 
 ### Public Client Config (Universal APK Runtime Bootstrap)

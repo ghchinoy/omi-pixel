@@ -8,6 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.7] - 2026-12-25
+
+### Performance & Models
+- **Gemini Helium (`MINIMAL` Thinking) Default for Summaries & Titles (`service/`, `app/`, `infra/`)**: Promoted `gemini-helium` (`thinkingLevel: "MINIMAL"`) to `DefaultSummaryModel` and `DefaultTitleModel` (~3× faster than `gemini-4-hydrogen` at `1.32 s` mean latency with `0` thinking tokens and `0%` markdown violations), preserving `gemini-4-hydrogen` (`LOW`) and `gemini-3.8-flash` (`LOW`) in `Helium → Hydrogen → 3.x` preference order across backend allowlists and Flutter Settings `[omi-pixel-kcm]`.
+- **Model Evaluation Playbook (`docs/model-evaluation.md`)**: Documented the capability-to-model matrix, per-capability hard quality gates, canonical 4-transcript evaluation protocol, and recorded Vertex AI benchmark baselines `[omi-pixel-kcm]`.
+
+### Added
+- **BLE Device Information Service (`0x180A`) Readout (`app/`)**: Added standard GATT DIS reads (`0x2A24` model, `0x2A26` firmware revision, `0x2A27` hardware revision, `0x2A29` manufacturer) on Omi connect, surfacing compact hardware/firmware summaries (e.g. `Omi CV 1 • FW 3.0.26 • HW 5.0`) on the Home device card, Settings screen, and diagnostic log exports `[omi-pixel-2hh]`.
+- **Standalone Omi BLE Firmware CLI (`tools/`, `Makefile`, `docs/`)**: Added `tools/omi-firmware.py` (PEP 723 `uv run` + `bleak`), offline unit tests (`tools/test_omi_firmware.py`), `make check-omi-firmware`, `make fetch-omi-firmware`, and `tools/README.md` / `docs/user-guide.md` documenting upstream `KEY_VALUE_START` `minimum_firmware_required` step-up chains and Nordic **nRF Connect Device Manager** Android OTA flashing `[omi-pixel-lt0]`.
+
 ## [0.5.6] - 2026-12-22
 
 ### Performance
@@ -247,7 +257,8 @@ _Initial release._
 - Audio playback cards with turn tap-to-seek synchronization on both mobile and web clients.
 - Infrastructure automation scripts (`infra/`) and top-level `Makefile`.
 
-[Unreleased]: https://github.com/ghchinoy/omi-pixel/compare/v0.5.6...HEAD
+[Unreleased]: https://github.com/ghchinoy/omi-pixel/compare/v0.5.7...HEAD
+[0.5.7]: https://github.com/ghchinoy/omi-pixel/compare/v0.5.6...v0.5.7
 [0.5.6]: https://github.com/ghchinoy/omi-pixel/compare/v0.5.5...v0.5.6
 [0.5.5]: https://github.com/ghchinoy/omi-pixel/compare/v0.5.4...v0.5.5
 [0.5.4]: https://github.com/ghchinoy/omi-pixel/compare/v0.5.3...v0.5.4
