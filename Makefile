@@ -33,7 +33,7 @@ DART_DEFINES := --dart-define=FIREBASE_PROJECT_ID=$(GOOGLE_CLOUD_PROJECT) \
 	--dart-define=FIREBASE_APP_ID=$(FIREBASE_ANDROID_APP_ID) \
 	--dart-define=FIREBASE_MESSAGING_SENDER_ID=$(FIREBASE_MESSAGING_SENDER_ID)
 
-.PHONY: help run-local run-local-noauth run-app adb-reverse configure-firebase sync-firebase-env doctor-app authorize deauthorize setup preflight deploy postflight release teardown test analyze build-apk install-apk icons vendor-lustrous clean
+.PHONY: help run-local run-local-noauth run-app adb-reverse configure-firebase sync-firebase-env doctor-app check-omi-firmware fetch-omi-firmware authorize deauthorize setup preflight deploy postflight release teardown test analyze build-apk install-apk icons vendor-lustrous clean
 
 ## help: Display this help message
 help:
@@ -64,8 +64,10 @@ help:
 	@echo "Quality & Testing:"
 	@echo "  make test              Run unit tests for Go backend and Flutter app"
 	@echo "  make analyze           Run linter and static analysis on Go and Flutter"
-	@echo "  make doctor-app        Check local Flutter/ADB/Firebase mobile build readiness"
-	@echo "  make build-apk         Build release Android APK (app-release.apk)"
+	@echo "  make doctor-app          Check local Flutter/ADB/Firebase mobile build readiness"
+	@echo "  make check-omi-firmware  Scan nearby Omi over BLE and check upstream firmware updates"
+	@echo "  make fetch-omi-firmware  Download required Omi OTA ZIP(s) and push to Pixel Downloads"
+	@echo "  make build-apk           Build release Android APK (app-release.apk)"
 	@echo "  make install-apk         Build and install release APK onto connected Pixel"
 	@echo "  make icons               Regenerate all Android/iOS app launcher icons"
 	@echo "  make vendor-lustrous     Rebuild vendored @ghchinoy/lustrous-lit ES module bundle"
@@ -198,6 +200,16 @@ doctor-app:
 	else \
 		echo "ℹ Using debug signing for release APK sideloading (optional: add app/android/key.properties for custom release signing)"; \
 	fi
+
+## check-omi-firmware: Scan nearby Omi wearable over BLE and check upstream BasedHardware/omi releases (optional: FROM=3.0.18 MODEL=cv1)
+check-omi-firmware:
+	@command -v uv >/dev/null 2>&1 || { echo "Error: 'uv' is required for BLE firmware tooling (https://docs.astral.sh/uv/)"; exit 1; }
+	@uv run tools/omi-firmware.py check $(if $(FROM),--from $(FROM),) $(if $(MODEL),--model $(MODEL),) $(if $(TARGET),--target $(TARGET),) $(if $(JSON),--json,)
+
+## fetch-omi-firmware: Download required Omi OTA ZIP(s) and push to connected Pixel Downloads for nRF Connect Device Manager
+fetch-omi-firmware:
+	@command -v uv >/dev/null 2>&1 || { echo "Error: 'uv' is required for BLE firmware tooling (https://docs.astral.sh/uv/)"; exit 1; }
+	@uv run tools/omi-firmware.py fetch $(if $(FROM),--from $(FROM),) $(if $(MODEL),--model $(MODEL),) $(if $(TARGET),--target $(TARGET),) $(if $(NO_PUSH),--no-push,)
 
 ## build-apk: Build standalone release APK for Google Pixel sideloading
 build-apk:

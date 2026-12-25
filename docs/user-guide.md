@@ -94,6 +94,8 @@ Run `make help` at any time for a summary. All targets automatically load variab
 | `make test` | — | Runs Go backend unit tests (`go test -v ./...`) and Flutter unit/widget tests (`flutter test`) |
 | `make analyze` | — | Runs Go static analysis (`go vet ./...`) and Flutter analyzer (`flutter analyze`) |
 | `make doctor-app` | — | Verifies Flutter, ADB, connected Pixel devices, Firebase Android config, and signing readiness |
+| `make check-omi-firmware` | `[FROM=3.0.18]`, `[MODEL=cv1\|dk2]`, `[JSON=1]` | Scans nearby Omi wearable over Mac BLE (`uv run tools/omi-firmware.py`), reads DIS `0x180A` firmware/model, and checks upstream `BasedHardware/omi` releases + step-up chains |
+| `make fetch-omi-firmware` | `[FROM=3.0.18]`, `[MODEL=cv1\|dk2]`, `[NO_PUSH=1]` | Downloads required Omi OTA ZIP(s) into `.cache/omi-firmware/` and runs `adb push` to `/sdcard/Download/` on a connected Pixel for Nordic **nRF Connect Device Manager** flashing |
 | `make build-apk` | `FIREBASE_ANDROID_*` (optional) | Builds standalone release Android APK (`app/build/app/outputs/flutter-apk/app-release.apk`) |
 | `make install-apk` | `FIREBASE_ANDROID_*` (optional) | Runs `build-apk` and installs the release APK onto a connected Pixel via `adb install -r` |
 | `make icons` | — | Regenerates Android/iOS/Web/macOS app launcher icons from `app/assets/icon/icon.png` |
@@ -235,6 +237,30 @@ make install-apk
    - Sessions recorded in Smart mode display a **`SMART`** badge and a switcher between **Smart Transcript** (self-corrected prose) and **Diarized Turns** (tap any turn to seek the 16kHz WAV player).
    - In the Web Review Dashboard, use the collapsible **Speakers** roster to rename speakers or toggle **Me**, open **Compare & Resolve** when duplicate recordings are detected (with inline audio playback and **Keep A / Keep B / Keep Both**), and use **Share** to grant read-only transcript access to other allowlisted users.
    - Use **Copy** to export the summary + transcript(s) or **Delete** (with confirmation dialog) to permanently remove a session and its GCS WAV.
+
+### Updating Omi Wearable Firmware (Standalone via Makefile + nRF Connect Device Manager)
+
+Omi-Pixel displays your connected wearable's BLE Device Information Service (`0x180A`) readout (model, firmware revision, and hardware revision — e.g. `Omi CV 1 • FW 3.0.26 • HW 5.0`) on the Home device card and in Settings.
+
+To check for and apply upstream `BasedHardware/omi` firmware updates **without** needing the official Omi cloud app or account:
+
+1. **Install Nordic's updater app on your Pixel (one-time):**
+   - Install **nRF Connect Device Manager** from Google Play (by **Nordic Semiconductor ASA**, package `no.nordicsemi.android.nrfconnectdevicemanager`). It natively handles Zephyr MCUmgr/SMP multi-image `manifest.json` OTA bundles (including dual-core nRF5340 app + `ipc_radio.bin` BLE radio updates).
+2. **Disconnect Omi-Pixel briefly and check from your Mac:**
+   ```bash
+   # Scans your nearby Omi over Mac BLE and checks upstream releases + required step-ups
+   make check-omi-firmware
+
+   # Downloads the exact required OTA ZIP(s) and pushes them to /sdcard/Download/ on a USB-connected Pixel
+   make fetch-omi-firmware
+   ```
+   *(Offline/explicit mode also works: `make check-omi-firmware FROM=3.0.18 MODEL=cv1` / `make fetch-omi-firmware FROM=3.0.18 MODEL=cv1`.)*
+3. **Flash in order on your Pixel:**
+   - Open **nRF Connect Device Manager** → select your Omi pendant → **Image** tab → select the pushed `.zip` from **Downloads** → **Start** (**Test and Confirm**).
+   - If `fetch-omi-firmware` outputs a multi-step chain (for example `3.0.18 → 3.0.21 → 3.0.26` where `v3.0.21` is a **dual-core** app + BLE radio update), flash each ZIP in order and wait **~20–30 s after 100%** for the dual-core reboot before flashing the next step.
+4. **Reconnect in Omi-Pixel:**
+   - **Stale BLE pairing note:** Omi CV1 firmware `>= v3.0.19` removed BLE bond-key persistence. If macOS (`CBErrorDomain Code=14`) or Android rejects reconnection after upgrading across `v3.0.19`/`v3.0.21`, forget the old **`Omi`** entry in system Bluetooth settings and scan again (on `v3.0.26+`, the pendant advertises as **`Omi <4-hex>`**).
+   - Note that CV1's MCUboot enforces downgrade prevention (`CONFIG_MCUBOOT_DOWNGRADE_PREVENTION=y`), so once upgraded over BLE you cannot downgrade to a lower `X.Y.Z` without SWD/J-Link.
 
 ---
 

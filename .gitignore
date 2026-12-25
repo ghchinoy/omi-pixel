@@ -9,6 +9,7 @@
 # ---- Logs & temp ----
 *.log
 *.tmp
+.cache/
 
 # ---- Flutter / Dart build artifacts ----
 app/.dart_tool/

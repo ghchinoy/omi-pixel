@@ -140,11 +140,15 @@ make run-app
 
 ## 🧪 Development & Testing
 
-Run `make help` to view all 23 workflow targets (full target reference with parameters in [docs/user-guide.md](docs/user-guide.md#makefile-target-reference)).
+Run `make help` to view all 25 workflow targets (full target reference with parameters in [docs/user-guide.md](docs/user-guide.md#makefile-target-reference)).
 
 ```bash
 # Check local Flutter, ADB, and Firebase mobile readiness
 make doctor-app
+
+# Check nearby Omi wearable firmware & fetch step-up OTA ZIPs for nRF Connect Device Manager
+make check-omi-firmware
+make fetch-omi-firmware
 
 # Run Go backend + Flutter unit/widget tests
 make test
@@ -173,6 +177,7 @@ omi-pixel/
 │   ├── storage.go              # Google Cloud Storage WAV store with in-memory fallback
 │   └── web/                    # Server-rendered Web Review SPA, CSP/SRI assets & vendored lustrous-lit bundle
 ├── infra/                      # Cloud automation (setup, preflight, deploy, postflight, teardown, backfill-owner, authorize-user)
+├── tools/                      # Standalone wearable & developer utilities (BLE Omi firmware check/fetch CLI)
 └── docs/                       # User/Developer guides, Graphviz diagrams, & screenshots
 ```
 
