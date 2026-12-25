@@ -15,13 +15,34 @@ import (
 )
 
 const (
+	// DefaultTitleModel is the default Vertex AI model used for concise session titles.
+	DefaultTitleModel = "gemini-helium"
 	// DefaultSummaryModel is the default Vertex AI model used for post-diarization summaries.
-	DefaultSummaryModel = "gemini-4-hydrogen"
+	DefaultSummaryModel = "gemini-helium"
 )
 
 var allowedSummaryModels = map[string]bool{
+	"gemini-helium":     true,
 	"gemini-4-hydrogen": true,
 	"gemini-3.8-flash":  true,
+}
+
+// TitleThinkingLevel returns the Vertex AI thinkingLevel for title synthesis.
+// gemini-helium uses MINIMAL (~830ms, 0 thinking tokens) while legacy models omit thinkingConfig.
+func TitleThinkingLevel(model string) string {
+	if strings.TrimSpace(model) == "gemini-helium" {
+		return "MINIMAL"
+	}
+	return ""
+}
+
+// SummaryThinkingLevel returns the Vertex AI thinkingLevel for post-diarization summaries.
+// gemini-helium uses MINIMAL (~1.3s, 0 thinking tokens) while Hydrogen and 3.x models use LOW.
+func SummaryThinkingLevel(model string) string {
+	if strings.TrimSpace(model) == "gemini-helium" {
+		return "MINIMAL"
+	}
+	return "LOW"
 }
 
 // ResolveSummaryModel returns requested if it is on the allowlist, otherwise fallback.
@@ -60,7 +81,7 @@ func NewGeminiClient(auth *VertexAuth, projectID, location, transcribeModel, tit
 		transcribeModel = "gemini-transcribe-1"
 	}
 	if titleModel == "" {
-		titleModel = "gemini-3.5-flash-lite"
+		titleModel = DefaultTitleModel
 	}
 	if summaryModel == "" {
 		summaryModel = DefaultSummaryModel
@@ -163,7 +184,7 @@ type vertexGenerateResponse struct {
 
 // DiarizeAudio performs Vertex AI Gemini 3.5 Transcribe audio transcription & speaker diarization,
 // accepting either a gcsURI (gs://bucket/path) or raw WAV bytes (inlineData fallback),
-// followed by AI title (gemini-3.5-flash-lite) and optional AI summary (default: gemini-4-hydrogen).
+// followed by AI title (default: gemini-helium) and optional AI summary (default: gemini-helium).
 // When transcriptionMode is "smart", a parallel standalone batch SMART pass runs alongside
 // diarization (since Vertex AI mode=SMART is incompatible with diarization/wordTimestamp).
 func (g *GeminiClient) DiarizeAudio(ctx context.Context, audioWavBytes []byte, gcsURI string, language string, generateSummary bool, summaryModelOverride string, transcriptionMode string) (*DiarizedResult, error) {
@@ -361,7 +382,7 @@ func (g *GeminiClient) DiarizeAudio(ctx context.Context, audioWavBytes []byte, g
 		synthesisSource = fmt.Sprintf("Cleaned Smart Transcript (final self-corrected wording):\n%s\n\nSpeaker-Labeled Transcript:\n%s", smartTranscript, transcriptBody)
 	}
 
-	// 1 & 2. Generate Title (gemini-3.5-flash-lite) and optional Summary (default: gemini-4-hydrogen) concurrently
+	// 1 & 2. Generate Title (default: gemini-helium) and optional Summary (default: gemini-helium) concurrently
 	title := ""
 	summary := ""
 	effectiveSummaryModel := ResolveSummaryModel(summaryModelOverride, g.summaryModel)
@@ -372,7 +393,7 @@ func (g *GeminiClient) DiarizeAudio(ctx context.Context, audioWavBytes []byte, g
 		go func() {
 			defer synthWg.Done()
 			titlePrompt := fmt.Sprintf("Read this conversation transcript and return ONLY a concise 3 to 6 word title summarizing the topic. No quotes, no intro.\n\n%s", synthesisSource)
-			t, err := g.generateText(ctx, g.titleModel, titlePrompt, "")
+			t, err := g.generateText(ctx, g.titleModel, titlePrompt, TitleThinkingLevel(g.titleModel))
 			if err != nil || t == "" {
 				log.Printf("[GeminiClient] Title generation with %s failed: %v", g.titleModel, err)
 				return
@@ -386,7 +407,7 @@ func (g *GeminiClient) DiarizeAudio(ctx context.Context, audioWavBytes []byte, g
 		go func() {
 			defer synthWg.Done()
 			summaryPrompt := fmt.Sprintf("Provide a clear, concise 2 to 4 sentence summary of the key discussion points and takeaways from this conversation transcript. Plain text only, no markdown formatting or backticks.\n\n%s", synthesisSource)
-			s, err := g.generateText(ctx, effectiveSummaryModel, summaryPrompt, "LOW")
+			s, err := g.generateText(ctx, effectiveSummaryModel, summaryPrompt, SummaryThinkingLevel(effectiveSummaryModel))
 			if err != nil || s == "" {
 				log.Printf("[GeminiClient] Summary generation with %s failed: %v", effectiveSummaryModel, err)
 				return

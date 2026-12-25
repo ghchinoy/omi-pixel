@@ -581,7 +581,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           const ListTile(
             leading: Icon(Icons.title),
             title: Text('Title Generation Model'),
-            subtitle: Text('gemini-3.5-flash-lite (Global)'),
+            subtitle: Text('gemini-helium (Global)'),
             dense: true,
           ),
           const SizedBox(height: 12),
@@ -596,12 +596,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
             items: const [
               DropdownMenuItem(
+                value: 'gemini-helium',
+                child: Text('Gemini Helium (Default)'),
+              ),
+              DropdownMenuItem(
                 value: 'gemini-4-hydrogen',
-                child: Text('Gemini 4 Hydrogen (Default)'),
+                child: Text('Gemini 4 Hydrogen'),
               ),
               DropdownMenuItem(
                 value: 'gemini-3.8-flash',
-                child: Text('Gemini 3.8 Flash (Faster)'),
+                child: Text('Gemini 3.8 Flash'),
               ),
             ],
             onChanged: (val) {

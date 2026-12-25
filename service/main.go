@@ -202,11 +202,11 @@ func main() {
 	}
 	titleModel := os.Getenv("TITLE_MODEL")
 	if titleModel == "" {
-		titleModel = "gemini-3.5-flash-lite"
+		titleModel = DefaultTitleModel
 	}
 	summaryModel := os.Getenv("SUMMARY_MODEL")
 	if summaryModel == "" {
-		summaryModel = "gemini-4-hydrogen"
+		summaryModel = DefaultSummaryModel
 	}
 
 	gcsBucket := os.Getenv("GCS_BUCKET")

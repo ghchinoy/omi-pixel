@@ -18,8 +18,9 @@ class SettingsService {
   static const String _keyHardwareButtonEnabled = 'hardware_button_enabled';
   static const String _keyOnboardingSkipped = 'onboarding_skipped';
 
-  static const String defaultSummaryModel = 'gemini-4-hydrogen';
+  static const String defaultSummaryModel = 'gemini-helium';
   static const List<String> supportedSummaryModels = [
+    'gemini-helium',
     'gemini-4-hydrogen',
     'gemini-3.8-flash',
   ];

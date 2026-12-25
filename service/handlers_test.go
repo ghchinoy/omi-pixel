@@ -409,10 +409,11 @@ func TestResolveSummaryModel(t *testing.T) {
 		fallback  string
 		want      string
 	}{
-		{name: "default_hydrogen", requested: "gemini-4-hydrogen", fallback: "gemini-3.8-flash", want: "gemini-4-hydrogen"},
-		{name: "alternate_flash", requested: "gemini-3.8-flash", fallback: "gemini-4-hydrogen", want: "gemini-3.8-flash"},
-		{name: "empty_uses_fallback", requested: "", fallback: "gemini-4-hydrogen", want: "gemini-4-hydrogen"},
-		{name: "disallowed_uses_fallback", requested: "gemini-untrusted-model", fallback: "gemini-4-hydrogen", want: "gemini-4-hydrogen"},
+		{name: "default_helium", requested: "gemini-helium", fallback: "gemini-4-hydrogen", want: "gemini-helium"},
+		{name: "alternate_hydrogen", requested: "gemini-4-hydrogen", fallback: "gemini-helium", want: "gemini-4-hydrogen"},
+		{name: "alternate_flash", requested: "gemini-3.8-flash", fallback: "gemini-helium", want: "gemini-3.8-flash"},
+		{name: "empty_uses_fallback", requested: "", fallback: "gemini-helium", want: "gemini-helium"},
+		{name: "disallowed_uses_fallback", requested: "gemini-untrusted-model", fallback: "gemini-helium", want: "gemini-helium"},
 	}
 
 	for _, tc := range tests {
@@ -422,6 +423,22 @@ func TestResolveSummaryModel(t *testing.T) {
 				t.Errorf("ResolveSummaryModel(%q, %q) = %q, want %q", tc.requested, tc.fallback, got, tc.want)
 			}
 		})
+	}
+
+	if got := TitleThinkingLevel("gemini-helium"); got != "MINIMAL" {
+		t.Errorf("TitleThinkingLevel(gemini-helium) = %q, want MINIMAL", got)
+	}
+	if got := TitleThinkingLevel("gemini-3.5-flash-lite"); got != "" {
+		t.Errorf("TitleThinkingLevel(gemini-3.5-flash-lite) = %q, want empty", got)
+	}
+	if got := SummaryThinkingLevel("gemini-helium"); got != "MINIMAL" {
+		t.Errorf("SummaryThinkingLevel(gemini-helium) = %q, want MINIMAL", got)
+	}
+	if got := SummaryThinkingLevel("gemini-4-hydrogen"); got != "LOW" {
+		t.Errorf("SummaryThinkingLevel(gemini-4-hydrogen) = %q, want LOW", got)
+	}
+	if got := SummaryThinkingLevel("gemini-3.8-flash"); got != "LOW" {
+		t.Errorf("SummaryThinkingLevel(gemini-3.8-flash) = %q, want LOW", got)
 	}
 }
 

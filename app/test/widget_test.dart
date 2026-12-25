@@ -110,12 +110,14 @@ void main() {
       SettingsService.instance.liveTranscriptionMode = 'smart';
       expect(SettingsService.instance.liveTranscriptionMode, 'smart');
 
+      expect(SettingsService.instance.summaryModel, 'gemini-helium');
+      SettingsService.instance.summaryModel = 'gemini-4-hydrogen';
       expect(SettingsService.instance.summaryModel, 'gemini-4-hydrogen');
       SettingsService.instance.summaryModel = 'gemini-3.8-flash';
       expect(SettingsService.instance.summaryModel, 'gemini-3.8-flash');
       // Unknown model falls back safely to default
       SettingsService.instance.summaryModel = 'unknown-model';
-      expect(SettingsService.instance.summaryModel, 'gemini-4-hydrogen');
+      expect(SettingsService.instance.summaryModel, 'gemini-helium');
 
       expect(SettingsService.instance.themeModePreference, 'system');
       expect(SettingsService.instance.themeModeNotifier.value, ThemeMode.system);
@@ -1037,7 +1039,7 @@ void main() {
         },
         sendRequest: (req) async {
           attemptCount++;
-          expect(req.url.queryParameters['summary_model'], 'gemini-4-hydrogen');
+          expect(req.url.queryParameters['summary_model'], 'gemini-helium');
           if (attemptCount == 1) {
             expect(req.headers['Authorization'], 'Bearer expired-jwt-token');
             return http.Response('{"error":"token expired"}', 401);

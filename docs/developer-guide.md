@@ -19,7 +19,7 @@ The architecture contains three core tiers:
 2. **AI Provider Tier (Google Cloud Vertex AI — `us` Enterprise REP & `global` / ADC)**:
    - **Pass 1 (Streaming)**: `gemini-transcribe-live-1` via Vertex AI Enterprise Live WebSocket proxy (`wss://aiplatform.us.rep.googleapis.com/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent`, `Verbatim` or `Smart` inline self-correction mode).
    - **Pass 2 (Batch Diarization & Parallel Smart Pass)**: `gemini-transcribe-1` via the Vertex AI Enterprise Interactions API (`https://aiplatform.us.rep.googleapis.com/v1beta1/projects/{project}/locations/us/interactions`, `store: false`, `VerbatimTranscriptionMode` with `diarization_mode: "speaker"` and `timestamp_granularities: ["word"]`). When `transcription_mode == "smart"`, a parallel standalone Interactions call with `SmartTranscriptionMode` runs concurrently because Smart mode is mutually exclusive with diarization and word timestamps. (Legacy `gemini-3.5-transcribe` `:generateContent` remains supported via `GEMINI_MODEL` override.)
-   - **Pass 3 (Title & Summary)**: `gemini-3.5-flash-lite` for concise 3–6 word titles and `gemini-4-hydrogen` (default, or `gemini-3.8-flash` via allowlisted `summary_model`; `thinkingLevel: "LOW"`) for plain-text summaries.
+   - **Pass 3 (Title & Summary)**: `gemini-helium` (`thinkingLevel: "MINIMAL"`) for concise 3–6 word titles and plain-text summaries (with `gemini-4-hydrogen` and `gemini-3.8-flash` allowlisted via `summary_model` using `thinkingLevel: "LOW"`; see [docs/model-evaluation.md](model-evaluation.md)).
 3. **Backend Tier (Go `1.26.12` / Alpine `3.24` on Cloud Run)**: Authenticates every protected endpoint via Firebase Admin SDK (`VerifyIDTokenAndCheckRevoked` with `email_verified` enforcement on `Authorization: Bearer` headers strictly) + Firestore `authorized_users` allowlist and per-session `owner_uid` / `shared_with` ACLs, relays `/api/live` WebSocket frames with strict PCM schema validation and event-driven single-buffer 32 MB fallback WAV orphan recovery, orchestrates diarization/Smart/summary passes, persists WAVs in GCS and documents/segments in Firestore (`omi-pixel`, via `BulkWriter` and bounded parallel indexed queries), and serves the Lustrous Web Review SPA (`@ghchinoy/lustrous-lit@0.3.1` vendored under `/static/` with per-request CSP nonces and SHA-384 SRI).
 
 ---
@@ -55,7 +55,7 @@ Pass 3 (Metadata & Synthesis):
   1. Persists WAV audio to `gs://<bucket>/sessions/{id}/audio.wav`.
   2. Supports optional `?async=true` returning `202 Accepted` with tracked `WaitGroup` graceful shutdown drain (default synchronous `200 OK` keeps Cloud Run request-based CPU 100% allocated with `--min-instances=0`).
   3. Runs `gemini-transcribe-1` diarization via the Interactions API (plus parallel standalone Smart pass if `transcription_mode == "smart"`).
-  4. Synthesizes title (`gemini-3.5-flash-lite`) and plain-text summary (`gemini-4-hydrogen` default or allowlisted `gemini-3.8-flash` with `thinkingLevel: "LOW"`), prioritizing the Smart-corrected wording when available.
+  4. Synthesizes title (`gemini-helium`, `thinkingLevel: "MINIMAL"`) and plain-text summary (`gemini-helium` default with `MINIMAL`, or allowlisted `gemini-4-hydrogen` / `gemini-3.8-flash` with `LOW`), prioritizing the Smart-corrected wording when available.
   5. Writes session metadata (`title`, `summary`, `smart_transcript`, `transcription_mode`, `status: "completed"`) and segments to Firestore via `BulkWriter`.
 
 ---
@@ -208,7 +208,7 @@ To keep the Pixel companion featherweight and dependency-minimal, `app/` avoids 
   - When `smartTranscript` is present, displays a Material 3 `SegmentedButton` toggling between **Smart Transcript** (`SelectableText`) and **Diarized (N)** turns.
 - **`SetupWizardScreen`, `SettingsScreen` & `LoginScreen` (`setup_wizard_screen.dart`, `settings_screen.dart`, `login_screen.dart`)**:
   - `SetupWizardScreen` guides first-launch configuration (Step 1: validate Cloud Run URL via `BackendUrlValidator` & auto-bootstrap `GET /api/client-config`; Step 2: Google Sign-In, auto-skipped in `Local No-Auth Mode`).
-  - `SettingsScreen` places **Cloud Run Backend Service** above **Google Account & Authentication**, surfaces reactive `BackendAuthMode` updates, **Summary Generation Model** dropdown (`gemini-4-hydrogen` default / `gemini-3.8-flash`), Lustrous **Light / Auto / Dark** `SegmentedButton`, Android battery-optimization exemption, **Omi Hardware Button Control** + **Test Haptic**, and on-device **Diagnostics & Logs**.
+  - `SettingsScreen` places **Cloud Run Backend Service** above **Google Account & Authentication**, surfaces reactive `BackendAuthMode` updates, **Summary Generation Model** dropdown (`gemini-helium` default / `gemini-4-hydrogen` / `gemini-3.8-flash`), Lustrous **Light / Auto / Dark** `SegmentedButton`, Android battery-optimization exemption, **Omi Hardware Button Control** + **Test Haptic**, and on-device **Diagnostics & Logs**.
 
 ---
 
@@ -249,7 +249,7 @@ To keep the Pixel companion featherweight and dependency-minimal, `app/` avoids 
 - **Response**: `201 Created` with the initialized `Session` object.
 
 ### Upload Session Audio and Run Diarization
-- **Endpoint**: `POST /api/sessions/{id}/audio?summary=true|false&summary_model=gemini-4-hydrogen|gemini-3.8-flash&mode=verbatim|smart[&async=true]`
+- **Endpoint**: `POST /api/sessions/{id}/audio?summary=true|false&summary_model=gemini-helium|gemini-4-hydrogen|gemini-3.8-flash&mode=verbatim|smart[&async=true]`
 - **Auth**: Required (`Authorization: Bearer <ID_TOKEN>`)
 - **Headers**: `Content-Type: multipart/form-data` (field `audio`) or `Content-Type: audio/wav` (50 MB max body).
 - **Response**:

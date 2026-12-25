@@ -15,7 +15,7 @@ A standalone, self-hosted **Flutter companion app for Google Pixel** and **Go Cl
 - **🔒 100% Private, Self-Hosted Cloud**: Your raw audio and transcripts live exclusively in *your* Google Cloud project (Firestore + Cloud Storage) behind your personal Google account allowlist—zero third-party SaaS telemetry.
 - **⚡ Two-Pass Gemini Transcribe 1 + 4 Hydrogen Pipeline**:
   - **Pass 1 (Real-Time UX)**: Streams 16kHz mono PCM over WebSocket (`Authorization: Bearer`) to `gemini-transcribe-live-1` (`us.rep` `v1beta1`) for instant verbatim or Smart (inline self-correction) transcription while you speak.
-  - **Pass 2 (Non-Blocking Diarization & Synthesis)**: Persists the 16kHz WAV locally on disk, uploads in the background to Cloud Storage, separates speakers (`Speaker 1`, `Speaker 2`, …) with word timestamps via `gemini-transcribe-1` (Vertex AI Enterprise Interactions API on `us.rep`, plus a parallel Smart-corrected transcript pass when recorded in Smart mode), and synthesizes titles (`gemini-3.5-flash-lite`) and takeaways (`gemini-4-hydrogen` default, or `gemini-3.8-flash` selectable in Settings).
+  - **Pass 2 (Non-Blocking Diarization & Synthesis)**: Persists the 16kHz WAV locally on disk, uploads in the background to Cloud Storage, separates speakers (`Speaker 1`, `Speaker 2`, …) with word timestamps via `gemini-transcribe-1` (Vertex AI Enterprise Interactions API on `us.rep`, plus a parallel Smart-corrected transcript pass when recorded in Smart mode), and synthesizes titles and takeaways via `gemini-helium` (`thinkingLevel: "MINIMAL"`, with `gemini-4-hydrogen` and `gemini-3.8-flash` selectable in Settings).
 - **🔋 Resilient Pixel Companion**: Native `libopus` decoding (`Codec 20` & `Codec 21`), Android `ForegroundService` (`connectedDevice`) for lock-screen/app-switch recording, **hands-free Omi hardware button start/finish with haptic buzz confirmation**, BLE auto-reconnect, crash-safe disk PCM/WAV upload queue, and Lustrous Light/Auto/Dark themes.
 - **⏯️ Tap-to-Seek Audio Review (Mobile & Web)**: Toggle between **Smart Transcript** and **Diarized Turns**, and tap any speaker turn card on your phone or in the Lustrous Web Review Dashboard to seek the 16kHz WAV player directly to that timestamp.
 
@@ -125,7 +125,7 @@ make run-app
 1. **Guided First-Launch Setup**: On first launch (or anytime in **Settings** ⚙️), enter your deployed Cloud Run `https://` Service URL first (or `http://localhost:8080` in debug `make run-app` builds via `make adb-reverse`) to verify `/api/health` and auto-bootstrap Firebase from `GET /api/client-config`, then sign in with your authorized Google account (skipped automatically in `Local No-Auth Mode`).
 2. **Connect Wearable**: Turn on your Omi device and tap **Scan for Omi Device**. Once paired, Omi-Pixel remembers your wearable ID and automatically reconnects on future launches.
 3. **Record & Stream**: Tap **Start Conversation** (long-press to toggle **Verbatim** vs **Smart** mode). Speech is decoded from BLE Opus packets to 16kHz PCM and streamed to Gemini Transcribe Live 1 with automatic WebSocket reconnect, 9-minute session rotation, and a calm **Listening (quiet)** indicator during Omi VAD silence pauses.
-4. **Diarize & Review**: Tap **Finish Recording & Diarize**. The full session WAV is uploaded to Cloud Storage, diarized by speaker on Vertex AI, summarized by Gemini 4 Hydrogen (default), and saved to Firestore.
+4. **Diarize & Review**: Tap **Finish Recording & Diarize**. The full session WAV is uploaded to Cloud Storage, diarized by speaker on Vertex AI, summarized by Gemini Helium (default), and saved to Firestore.
 5. **Listen, Label & Share**: Tap any speaker turn card on your phone or in the Web Review Dashboard to seek the 16kHz WAV player, rename speakers or toggle **Me**, compare/resolve duplicate uploads, or share read-only transcripts with allowlisted collaborators.
 
 ---
@@ -134,6 +134,8 @@ make run-app
 
 - **[User Guide](docs/user-guide.md)**: End-to-end GCP & Firebase setup, Pixel 11 installation options (USB, Sideload APK, Wireless ADB), and troubleshooting.
 - **[Developer Guide](docs/developer-guide.md)**: Two-pass pipeline specification, BLE GATT characteristics, packet header framing, and REST/WebSocket API contracts.
+- **[Model Evaluation & Quality Bars](docs/model-evaluation.md)**: Capability-to-model matrix, acceptance gates, evaluation protocol, and recorded Vertex AI benchmarks.
+- **[Wearable Tools](tools/README.md)**: Standalone `omi-firmware.py` BLE firmware inspector & step-up OTA fetcher (`make check-omi-firmware` / `make fetch-omi-firmware`).
 - **[Changelog](CHANGELOG.md)**: Release history and version notes.
 
 ---
