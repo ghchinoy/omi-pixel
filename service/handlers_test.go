@@ -147,10 +147,10 @@ func TestServerHealthAndSessions(t *testing.T) {
 	for _, marker := range []string{
 		`class="lustrous-root"`,
 		`data-theme="system"`,
-		`https://cdn.jsdelivr.net/npm/@ghchinoy/lustrous-lit@0.6.0/fonts/lustrous-fonts.css`,
-		`https://cdn.jsdelivr.net/npm/@ghchinoy/lustrous-lit@0.6.0/dist/lustrous-theme.css`,
+		`https://cdn.jsdelivr.net/npm/@ghchinoy/lustrous-lit@0.6.1/fonts/lustrous-fonts.css`,
+		`https://cdn.jsdelivr.net/npm/@ghchinoy/lustrous-lit@0.6.1/dist/lustrous-theme.css`,
 		`<link rel="modulepreload" href="/static/app.js" />`,
-		`<link rel="modulepreload" href="/static/lustrous-lit-0.6.0.bundle.js" />`,
+		`<link rel="modulepreload" href="/static/lustrous-lit-0.6.1.bundle.js" />`,
 		`href="/static/app.css"`,
 		`src="/static/app.js"`,
 		`<lustrous-segmented-control`,
@@ -160,7 +160,7 @@ func TestServerHealthAndSessions(t *testing.T) {
 			t.Errorf("GET / body missing Lustrous marker %q", marker)
 		}
 	}
-	if bytes.Contains([]byte(webBody), []byte(`esm.sh/@ghchinoy/lustrous-lit@0.6.0/components/`)) ||
+	if bytes.Contains([]byte(webBody), []byte(`esm.sh/@ghchinoy/lustrous-lit@0.6.1/components/`)) ||
 		bytes.Contains([]byte(webBody), []byte(`lustrous-lit@0.3.1`)) {
 		t.Errorf("GET / body contains stale 0.3.1 or esm.sh subpath component imports")
 	}
@@ -171,8 +171,8 @@ func TestServerHealthAndSessions(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Errorf("GET /static/app.js status = %d, want %d", rec.Code, http.StatusOK)
 	}
-	if !bytes.Contains(rec.Body.Bytes(), []byte(`"/static/lustrous-lit-0.6.0.bundle.js"`)) {
-		t.Errorf("GET /static/app.js missing vendored Lustrous 0.6.0 bundle reference")
+	if !bytes.Contains(rec.Body.Bytes(), []byte(`"/static/lustrous-lit-0.6.1.bundle.js"`)) {
+		t.Errorf("GET /static/app.js missing vendored Lustrous 0.6.1 bundle reference")
 	}
 	appJS := rec.Body.String()
 	for _, marker := range []string{
@@ -4183,7 +4183,7 @@ func TestWebSPASecurityHeadersAndSRI(t *testing.T) {
 		}
 		for _, wantPreload := range []string{
 			`<link rel="modulepreload" href="/static/app.js" />`,
-			`<link rel="modulepreload" href="/static/lustrous-lit-0.6.0.bundle.js" />`,
+			`<link rel="modulepreload" href="/static/lustrous-lit-0.6.1.bundle.js" />`,
 		} {
 			if !strings.Contains(body, wantPreload) {
 				t.Errorf("GET %s body missing %q", path, wantPreload)
@@ -4196,14 +4196,14 @@ func TestWebSPASecurityHeadersAndSRI(t *testing.T) {
 	}
 
 	// Verify vendored static bundle is served with JS MIME type and security headers.
-	req := httptest.NewRequest(http.MethodGet, "/static/lustrous-lit-0.6.0.bundle.js", nil)
+	req := httptest.NewRequest(http.MethodGet, "/static/lustrous-lit-0.6.1.bundle.js", nil)
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /static/lustrous-lit-0.6.0.bundle.js status = %d, want %d", rec.Code, http.StatusOK)
+		t.Fatalf("GET /static/lustrous-lit-0.6.1.bundle.js status = %d, want %d", rec.Code, http.StatusOK)
 	}
 	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "javascript") {
-		t.Errorf("GET /static/lustrous-lit-0.6.0.bundle.js Content-Type = %q, want javascript", ct)
+		t.Errorf("GET /static/lustrous-lit-0.6.1.bundle.js Content-Type = %q, want javascript", ct)
 	}
 	if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
 		t.Errorf("static asset X-Content-Type-Options = %q, want nosniff", got)
@@ -4212,7 +4212,7 @@ func TestWebSPASecurityHeadersAndSRI(t *testing.T) {
 		t.Errorf("static asset Cache-Control = %q, want %q", got, "public, max-age=31536000, immutable")
 	}
 	if rec.Body.Len() == 0 {
-		t.Errorf("GET /static/lustrous-lit-0.6.0.bundle.js returned empty body")
+		t.Errorf("GET /static/lustrous-lit-0.6.1.bundle.js returned empty body")
 	}
 
 	// Verify embedded SPA assets (/static/app.css, /static/app.js) are served with proper MIME types,
@@ -4361,9 +4361,9 @@ func TestWebSPADevDirLiveReloadAndErrorHandling(t *testing.T) {
 
 	// Vendored lustrous bundle still resolves from embedded staticFS when WEB_DEV_DIR is set.
 	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/static/lustrous-lit-0.6.0.bundle.js", nil))
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/static/lustrous-lit-0.6.1.bundle.js", nil))
 	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /static/lustrous-lit-0.6.0.bundle.js status = %d, want %d", rec.Code, http.StatusOK)
+		t.Fatalf("GET /static/lustrous-lit-0.6.1.bundle.js status = %d, want %d", rec.Code, http.StatusOK)
 	}
 
 	// 2. Updating files on disk is immediately reflected without restarting the server.
