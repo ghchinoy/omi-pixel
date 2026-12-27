@@ -81,6 +81,7 @@ type Session struct {
 	UserSpeakerID         *int              `json:"user_speaker_id,omitempty" firestore:"user_speaker_id,omitempty"`
 	HasAudio              bool              `json:"has_audio" firestore:"-"`
 	Status                SessionStatus     `json:"status" firestore:"status"`
+	ErrorMessage          string            `json:"error_message,omitempty" firestore:"error_message,omitempty"`
 	Language              string            `json:"language" firestore:"language"`
 	TranscriptionMode     string            `json:"transcription_mode,omitempty" firestore:"transcription_mode,omitempty"`
 	SmartTranscript       string            `json:"smart_transcript,omitempty" firestore:"smart_transcript,omitempty"`

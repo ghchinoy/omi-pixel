@@ -74,6 +74,12 @@ type AudioStore interface {
 	Close() error
 }
 
+// StreamingAudioStore is an optional extension of AudioStore that uploads WAV
+// audio directly from an io.Reader without buffering the entire payload in RAM.
+type StreamingAudioStore interface {
+	UploadWAVReader(ctx context.Context, sessionID string, r io.Reader) (string, error)
+}
+
 // GCSStore persists session audio to a Google Cloud Storage bucket.
 type GCSStore struct {
 	client *storage.Client
@@ -99,22 +105,36 @@ func NewGCSStore(ctx context.Context, bucket string) (*GCSStore, error) {
 
 // UploadWAV uploads WAV audio to gs://{bucket}/sessions/{sessionID}/audio.wav
 func (g *GCSStore) UploadWAV(ctx context.Context, sessionID string, wavBytes []byte) (string, error) {
+	return g.UploadWAVReader(ctx, sessionID, bytes.NewReader(wavBytes))
+}
+
+// UploadWAVReader streams WAV audio from r directly to gs://{bucket}/sessions/{sessionID}/audio.wav
+// without buffering the full payload in memory.
+func (g *GCSStore) UploadWAVReader(ctx context.Context, sessionID string, r io.Reader) (string, error) {
 	if g == nil || g.client == nil {
 		return "", fmt.Errorf("gcs store is not initialized")
+	}
+	if r == nil {
+		return "", fmt.Errorf("audio reader is nil")
 	}
 
 	objectPath := fmt.Sprintf("sessions/%s/audio.wav", sessionID)
 	obj := g.client.Bucket(g.bucket).Object(objectPath)
 
-	w := obj.NewWriter(ctx)
+	uploadCtx, cancelUpload := context.WithCancel(ctx)
+	defer cancelUpload()
+
+	w := obj.NewWriter(uploadCtx)
 	w.ContentType = "audio/wav"
 	w.Metadata = map[string]string{
 		"session_id": sessionID,
 	}
 
-	if _, err := w.Write(wavBytes); err != nil {
+	n, err := io.Copy(w, r)
+	if err != nil {
+		cancelUpload()
 		_ = w.Close()
-		return "", fmt.Errorf("failed writing to gcs object %s: %w", objectPath, err)
+		return "", fmt.Errorf("failed streaming to gcs object %s: %w", objectPath, err)
 	}
 
 	if err := w.Close(); err != nil {
@@ -122,7 +142,7 @@ func (g *GCSStore) UploadWAV(ctx context.Context, sessionID string, wavBytes []b
 	}
 
 	gsURI := fmt.Sprintf("gs://%s/%s", g.bucket, objectPath)
-	log.Printf("[GCSStore] Uploaded %d bytes to %s", len(wavBytes), gsURI)
+	log.Printf("[GCSStore] Uploaded %d bytes to %s", n, gsURI)
 	return gsURI, nil
 }
 
@@ -270,6 +290,20 @@ func (n *NoopAudioStore) UploadWAV(_ context.Context, sessionID string, wavBytes
 	copy(copied, wavBytes)
 	n.files[sessionID] = copied
 	return fmt.Sprintf("memory://sessions/%s/audio.wav", sessionID), nil
+}
+
+func (n *NoopAudioStore) UploadWAVReader(ctx context.Context, sessionID string, r io.Reader) (string, error) {
+	if r == nil {
+		return "", fmt.Errorf("audio reader is nil")
+	}
+	wavBytes, err := io.ReadAll(io.LimitReader(r, maxAudioBodyBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("failed reading wav stream for %s: %w", sessionID, err)
+	}
+	if int64(len(wavBytes)) > maxAudioBodyBytes {
+		return "", fmt.Errorf("wav stream exceeds maximum size of %d bytes", maxAudioBodyBytes)
+	}
+	return n.UploadWAV(ctx, sessionID, wavBytes)
 }
 
 func (n *NoopAudioStore) StatWAV(_ context.Context, sessionID string) (int64, error) {

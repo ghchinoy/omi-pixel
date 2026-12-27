@@ -15,6 +15,7 @@ import (
 	"log"
 	"net/http"
 	"net/mail"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -82,6 +83,7 @@ type Server struct {
 	bgWg                   sync.WaitGroup
 	asyncSem               chan struct{}
 	maxResolveDuplicateIDs int
+	uploadTempDir          string
 }
 
 // SetAllowedOrigins configures explicit cross-origin browser origins permitted by CORS.
@@ -594,8 +596,31 @@ func (s *Server) handleUploadAudio(w http.ResponseWriter, r *http.Request) {
 
 	r.Body = http.MaxBytesReader(w, r.Body, maxAudioBodyBytes)
 
-	// 1. Extract WAV audio bytes from request body before mutating session state
-	var audioBytes []byte
+	// 1. Spool incoming WAV payload directly to a temp file while streaming SHA-256
+	// so large uploads (up to 50 MiB) never need to be buffered in Go heap RAM.
+	tmpFile, err := os.CreateTemp(s.uploadTempDir, "omi-upload-*.wav")
+	if err != nil {
+		log.Printf("[handleUploadAudio] Failed to create temp spool file for session %s: %v", id, err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	tmpPath := tmpFile.Name()
+	tmpCleaned := false
+	cleanupTempFile := func() {
+		if tmpCleaned {
+			return
+		}
+		tmpCleaned = true
+		_ = tmpFile.Close()
+		if rmErr := os.Remove(tmpPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			log.Printf("[handleUploadAudio] Failed to remove temp spool file %s: %v", tmpPath, rmErr)
+		}
+	}
+	defer cleanupTempFile()
+
+	hasher := sha256.New()
+	spoolWriter := io.MultiWriter(tmpFile, hasher)
+	var audioSize int64
 	contentType := r.Header.Get("Content-Type")
 
 	if strings.HasPrefix(contentType, "multipart/form-data") {
@@ -619,17 +644,23 @@ func (s *Server) handleUploadAudio(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			foundAudio = true
-			audioBytes, err = io.ReadAll(part)
+			n, copyErr := io.Copy(spoolWriter, io.LimitReader(part, maxAudioBodyBytes+1))
 			_ = part.Close()
-			if err != nil {
+			if copyErr != nil {
 				var maxBytesErr *http.MaxBytesError
-				if errors.As(err, &maxBytesErr) || errors.Is(err, io.ErrUnexpectedEOF) {
+				if errors.As(copyErr, &maxBytesErr) || errors.Is(copyErr, io.ErrUnexpectedEOF) {
 					http.Error(w, "failed to parse multipart form", http.StatusBadRequest)
 					return
 				}
+				log.Printf("[handleUploadAudio] Failed to spool multipart audio for session %s: %v", id, copyErr)
 				http.Error(w, "failed to read audio file", http.StatusInternalServerError)
 				return
 			}
+			if n > maxAudioBodyBytes {
+				http.Error(w, "audio payload exceeds maximum allowed size", http.StatusRequestEntityTooLarge)
+				return
+			}
+			audioSize = n
 			break
 		}
 		if !foundAudio {
@@ -637,22 +668,31 @@ func (s *Server) handleUploadAudio(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
-		// Assume raw WAV body
-		var err error
-		audioBytes, err = io.ReadAll(r.Body)
-		if err != nil {
-			http.Error(w, "failed to read raw audio body", http.StatusRequestEntityTooLarge)
+		// Stream raw WAV body directly into the temp spool file + SHA-256 hasher
+		n, copyErr := io.Copy(spoolWriter, io.LimitReader(r.Body, maxAudioBodyBytes+1))
+		if copyErr != nil {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(copyErr, &maxBytesErr) {
+				http.Error(w, "audio payload exceeds maximum allowed size", http.StatusRequestEntityTooLarge)
+				return
+			}
+			log.Printf("[handleUploadAudio] Failed to spool raw audio for session %s: %v", id, copyErr)
+			http.Error(w, "failed to read raw audio body", http.StatusBadRequest)
 			return
 		}
+		if n > maxAudioBodyBytes {
+			http.Error(w, "audio payload exceeds maximum allowed size", http.StatusRequestEntityTooLarge)
+			return
+		}
+		audioSize = n
 	}
 
-	if len(audioBytes) < 44 { // minimum WAV header size
+	if audioSize < 44 { // minimum WAV header size
 		http.Error(w, "audio payload is too small to be a valid WAV", http.StatusBadRequest)
 		return
 	}
 
-	sum := sha256.Sum256(audioBytes)
-	audioHash := hex.EncodeToString(sum[:])
+	audioHash := hex.EncodeToString(hasher.Sum(nil))
 
 	// 2. Read existing session or create placeholder; guard against duplicate uploads
 	session := existingSession
@@ -667,7 +707,7 @@ func (s *Server) handleUploadAudio(w http.ResponseWriter, r *http.Request) {
 	} else if session.Status == StatusCompleted && session.AudioSHA256 != "" {
 		if session.AudioSHA256 == audioHash {
 			// Exact duplicate retry: return existing completed session without re-uploading or re-diarizing
-			log.Printf("[handleUploadAudio] Idempotent hit: session %s already completed with identical audio (%s, %d bytes)", id, audioHash[:12], len(audioBytes))
+			log.Printf("[handleUploadAudio] Idempotent hit: session %s already completed with identical audio (%s, %d bytes)", id, audioHash[:12], audioSize)
 			segs, _ := s.store.GetSegments(ctx, id)
 			if segs == nil {
 				segs = []Segment{}
@@ -691,7 +731,7 @@ func (s *Server) handleUploadAudio(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "internal server error", http.StatusInternalServerError)
 				return
 			}
-			log.Printf("[handleUploadAudio] Different audio uploaded for completed session %s (old=%dB new=%dB); preserving as sibling %s", id, session.AudioBytes, len(audioBytes), dupID)
+			log.Printf("[handleUploadAudio] Different audio uploaded for completed session %s (old=%dB new=%dB); preserving as sibling %s", id, session.AudioBytes, audioSize, dupID)
 			id = dupID
 			session = &Session{
 				ID:                dupID,
@@ -709,8 +749,9 @@ func (s *Server) handleUploadAudio(w http.ResponseWriter, r *http.Request) {
 	}
 
 	session.Status = StatusProcessing
+	session.ErrorMessage = ""
 	session.AudioSHA256 = audioHash
-	session.AudioBytes = int64(len(audioBytes))
+	session.AudioBytes = audioSize
 
 	// 3. Check query params for summary preference, summary model, and transcription mode
 	generateSummary := true
@@ -724,21 +765,69 @@ func (s *Server) handleUploadAudio(w http.ResponseWriter, r *http.Request) {
 		session.TranscriptionMode = "verbatim"
 	}
 
-	// 4. Optionally upload to GCS (or local in-memory audio store)
+	// 4. Stream spooled WAV to GCS (or fallback to UploadWAV / inline audio bytes when no gs:// URI)
 	var gcsURI string
+	var audioBytes []byte
 	if s.audioStore != nil {
-		uri, err := s.audioStore.UploadWAV(ctx, id, audioBytes)
-		if err != nil {
-			log.Printf("[handleUploadAudio] Audio store upload failed (%v), falling back to inline audio", err)
-		} else if uri != "" {
-			session.AudioURL = uri
-			session.HasAudio = true
-			if strings.HasPrefix(uri, "gs://") {
-				gcsURI = uri
-				audioBytes = nil
+		if _, err := tmpFile.Seek(0, io.SeekStart); err != nil {
+			log.Printf("[handleUploadAudio] Failed seeking temp spool file for session %s: %v", id, err)
+			http.Error(w, "internal server error", http.StatusInternalServerError)
+			return
+		}
+		if streamingStore, ok := s.audioStore.(StreamingAudioStore); ok {
+			uri, err := streamingStore.UploadWAVReader(ctx, id, tmpFile)
+			if err != nil {
+				log.Printf("[handleUploadAudio] Streaming audio store upload failed (%v), falling back to inline audio", err)
+			} else if uri != "" {
+				session.AudioURL = uri
+				session.HasAudio = true
+				if strings.HasPrefix(uri, "gs://") {
+					gcsURI = uri
+				}
+			}
+		} else {
+			wavBytes, readErr := io.ReadAll(io.LimitReader(tmpFile, maxAudioBodyBytes+1))
+			if readErr != nil {
+				log.Printf("[handleUploadAudio] Failed reading temp spool file for session %s: %v", id, readErr)
+				http.Error(w, "internal server error", http.StatusInternalServerError)
+				return
+			}
+			uri, err := s.audioStore.UploadWAV(ctx, id, wavBytes)
+			if err != nil {
+				log.Printf("[handleUploadAudio] Audio store upload failed (%v), falling back to inline audio", err)
+				audioBytes = wavBytes
+			} else if uri != "" {
+				session.AudioURL = uri
+				session.HasAudio = true
+				if strings.HasPrefix(uri, "gs://") {
+					gcsURI = uri
+				} else {
+					audioBytes = wavBytes
+				}
+			} else {
+				audioBytes = wavBytes
 			}
 		}
 	}
+
+	// Only load WAV bytes into RAM when no gs:// URI is available (local no-auth / fallback mode).
+	if gcsURI == "" && audioBytes == nil {
+		if _, err := tmpFile.Seek(0, io.SeekStart); err != nil {
+			log.Printf("[handleUploadAudio] Failed seeking temp spool file for inline fallback on session %s: %v", id, err)
+			http.Error(w, "internal server error", http.StatusInternalServerError)
+			return
+		}
+		wavBytes, readErr := io.ReadAll(io.LimitReader(tmpFile, maxAudioBodyBytes+1))
+		if readErr != nil {
+			log.Printf("[handleUploadAudio] Failed reading temp spool file for inline fallback on session %s: %v", id, readErr)
+			http.Error(w, "internal server error", http.StatusInternalServerError)
+			return
+		}
+		audioBytes = wavBytes
+	}
+
+	// Release the temp spool file before persisting or running long diarization calls.
+	cleanupTempFile()
 
 	if err := s.store.SaveSession(ctx, session); err != nil {
 		log.Printf("[handleUploadAudio] Failed to persist processing session %s: %v", id, err)
@@ -779,6 +868,85 @@ func (s *Server) handleUploadAudio(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusOK, detail)
 }
 
+// sanitizeDiarizationFailure maps internal diarization errors to concise,
+// actionable, user-safe messages without exposing internal GCP project IDs,
+// bucket paths, service account emails, tokens, stack traces, or raw upstream payloads.
+func sanitizeDiarizationFailure(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "Transcription timed out before finishing. Please try reprocessing the session."
+	}
+	if errors.Is(err, context.Canceled) {
+		return "Transcription was canceled before completion. Please try reprocessing the session."
+	}
+	if errors.Is(err, ErrTooManySegments) {
+		return "Transcript exceeded the maximum supported segment limit for a single session."
+	}
+	if isAudioNotFoundError(err) {
+		return "Recorded audio could not be found for transcription."
+	}
+
+	lower := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(lower, "http 429"),
+		strings.Contains(lower, "code 429"),
+		strings.Contains(lower, "resource_exhausted"),
+		strings.Contains(lower, "too many requests"),
+		strings.Contains(lower, "rate limit"),
+		strings.Contains(lower, "quota"):
+		return "Transcription service is temporarily rate-limited. Please retry in a few moments."
+	case strings.Contains(lower, "http 504"),
+		strings.Contains(lower, "gateway timeout"),
+		strings.Contains(lower, "deadline exceeded"),
+		strings.Contains(lower, "timed out"),
+		strings.Contains(lower, "timeout"):
+		return "Transcription timed out before finishing. Please try reprocessing the session."
+	case strings.Contains(lower, "http 401"),
+		strings.Contains(lower, "http 403"),
+		strings.Contains(lower, "code 401"),
+		strings.Contains(lower, "code 403"),
+		strings.Contains(lower, "permission_denied"),
+		strings.Contains(lower, "permission denied"),
+		strings.Contains(lower, "unauthenticated"),
+		strings.Contains(lower, "unauthorized"),
+		strings.Contains(lower, "oauth token"),
+		strings.Contains(lower, "credentials not initialized"),
+		strings.Contains(lower, "is not configured"):
+		return "Transcription service authentication or configuration failed. Contact the administrator."
+	case strings.Contains(lower, "http 404"),
+		strings.Contains(lower, "code 404"),
+		strings.Contains(lower, "no such object"),
+		strings.Contains(lower, "audio not found"):
+		return "Recorded audio could not be found for transcription."
+	case strings.Contains(lower, "http 400"),
+		strings.Contains(lower, "code 400"),
+		strings.Contains(lower, "invalid_argument"),
+		strings.Contains(lower, "invalid argument"),
+		strings.Contains(lower, "no transcription candidates"),
+		strings.Contains(lower, "empty audio"),
+		strings.Contains(lower, "corrupt"),
+		strings.Contains(lower, "too small"),
+		strings.Contains(lower, "unsupported audio"):
+		return "Audio could not be transcribed because the recording was empty or invalid."
+	case strings.Contains(lower, "http 500"),
+		strings.Contains(lower, "http 502"),
+		strings.Contains(lower, "http 503"),
+		strings.Contains(lower, "code 500"),
+		strings.Contains(lower, "code 502"),
+		strings.Contains(lower, "code 503"),
+		strings.Contains(lower, "service unavailable"),
+		strings.Contains(lower, "bad gateway"),
+		strings.Contains(lower, "temporarily unavailable"):
+		return "Transcription service is temporarily unavailable. Please try reprocessing the session."
+	case strings.Contains(lower, "context canceled"):
+		return "Transcription was canceled before completion. Please try reprocessing the session."
+	default:
+		return "Transcription failed due to a processing error. Please try reprocessing the session."
+	}
+}
+
 func (s *Server) runDiarizationAndPersist(
 	ctx context.Context,
 	session *Session,
@@ -788,9 +956,11 @@ func (s *Server) runDiarizationAndPersist(
 	summaryModelOverride string,
 ) (*SessionDetail, error) {
 	if s.gemini == nil {
+		err := fmt.Errorf("gemini client is not configured")
 		session.Status = StatusFailed
+		session.ErrorMessage = sanitizeDiarizationFailure(err)
 		_ = s.store.SaveSession(ctx, session)
-		return nil, fmt.Errorf("gemini client is not configured")
+		return nil, err
 	}
 
 	loggedBytes := session.AudioBytes
@@ -802,6 +972,7 @@ func (s *Server) runDiarizationAndPersist(
 	if err != nil {
 		log.Printf("Gemini diarization failed for session %s: %v", session.ID, err)
 		session.Status = StatusFailed
+		session.ErrorMessage = sanitizeDiarizationFailure(err)
 		_ = s.store.SaveSession(ctx, session)
 		return nil, err
 	}
@@ -809,12 +980,14 @@ func (s *Server) runDiarizationAndPersist(
 		err := fmt.Errorf("diarization produced %d segments (limit %d): %w", len(diarized.Segments), maxSegmentsPerSession, ErrTooManySegments)
 		log.Printf("Gemini diarization exceeded segment limit for session %s: %v", session.ID, err)
 		session.Status = StatusFailed
+		session.ErrorMessage = sanitizeDiarizationFailure(err)
 		_ = s.store.SaveSession(ctx, session)
 		return nil, err
 	}
 
 	now := time.Now().UTC()
 	session.Status = StatusCompleted
+	session.ErrorMessage = ""
 	session.FinishedAt = &now
 	if diarized.Title != "" {
 		session.Title = diarized.Title
@@ -938,6 +1111,7 @@ func (s *Server) handleReprocessSession(w http.ResponseWriter, r *http.Request) 
 	}
 
 	session.Status = StatusProcessing
+	session.ErrorMessage = ""
 	_ = s.store.SaveSession(ctx, session)
 
 	if asyncMode {
@@ -1033,6 +1207,9 @@ func (s *Server) handleSaveSegments(w http.ResponseWriter, r *http.Request) {
 		session.Summary = req.Summary
 	}
 	session.Status = targetStatus
+	if targetStatus == StatusCompleted {
+		session.ErrorMessage = ""
+	}
 	now := time.Now().UTC()
 	session.FinishedAt = &now
 
