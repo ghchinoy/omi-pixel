@@ -1,4 +1,4 @@
-const LUSTROUS_BUNDLE_URL = "/static/lustrous-lit-0.3.1.bundle.js";
+const LUSTROUS_BUNDLE_URL = "/static/lustrous-lit-0.6.0.bundle.js";
 
 function fallbackReadLustrousThemePreference(storageKey, fallback = "system") {
   try {
@@ -1038,14 +1038,29 @@ function formatLoadAudioLabel(session) {
   return "Load audio (" + (bytes / (1024 * 1024)).toFixed(1) + " MB)";
 }
 
-function setButtonDisabled(btn, disabled) {
+function isFocusInside(root) {
+  if (!root || !document.activeElement) return false;
+  if (document.activeElement === root) return true;
+  if (typeof root.contains === "function" && root.contains(document.activeElement)) return true;
+  return Boolean(resolveFocusedElementInRoot(root));
+}
+
+function setButtonLoading(btn, loading) {
   if (!btn) return;
-  btn.disabled = Boolean(disabled);
-  if (disabled) {
-    if (typeof btn.setAttribute === "function") btn.setAttribute("disabled", "");
+  if (loading) {
+    if (typeof btn.setAttribute === "function") {
+      btn.setAttribute("aria-disabled", "true");
+      btn.setAttribute("aria-busy", "true");
+    }
   } else if (typeof btn.removeAttribute === "function") {
-    btn.removeAttribute("disabled");
+    btn.removeAttribute("aria-disabled");
+    btn.removeAttribute("aria-busy");
   }
+}
+
+function isButtonLoading(btn) {
+  if (!btn || typeof btn.getAttribute !== "function") return false;
+  return btn.getAttribute("aria-disabled") === "true" || btn.getAttribute("aria-busy") === "true";
 }
 
 function playAudioSafely(player) {
@@ -1064,11 +1079,8 @@ function attachSessionAudioToDom(blobUrl, sizeBytes, options = {}) {
   const loadBtn = document.getElementById("load-audio-btn");
   const statusText = document.getElementById("audio-status-text");
   if (!player) return null;
-  const shouldMoveFocus = Boolean(
-    document.activeElement &&
-    ((loadBtn && document.activeElement === loadBtn) ||
-      (loadRow && typeof loadRow.contains === "function" && loadRow.contains(document.activeElement)))
-  );
+  const shouldMoveFocus = isFocusInside(loadBtn) || isFocusInside(loadRow);
+  setButtonLoading(loadBtn, false);
   player.src = blobUrl;
   player.hidden = false;
   if (loadRow) loadRow.hidden = true;
@@ -1423,6 +1435,7 @@ async function renderSessionDetail(sessionId, silent = false, options = {}) {
         const endSec = Number(seg.end || 0);
         const startLabel = startSec.toFixed(1) + "s";
         const endLabel = endSec.toFixed(1) + "s";
+        const timeRange = startLabel + " – " + endLabel;
         turnsHtml +=
           '<lustrous-box class="turn-card" data-turn-key="' + escapeHtml(turnKey) + '" data-start="' + seg.start + '" background="' + turnBg + '" border border-radius="l" padding="l">' +
           '<lustrous-flex direction="column" gap="s">' +
@@ -1430,9 +1443,9 @@ async function renderSessionDetail(sessionId, silent = false, options = {}) {
           '<button type="button" class="turn-speaker-btn" data-turn-key="' + escapeHtml(turnKey) + '" data-speaker-id="' + (seg.speaker_id || 0) + '" aria-label="' + escapeHtml(speakerLabel + ", rename speaker") + '" title="Click to rename speaker">' +
           '<lustrous-badge class="turn-speaker-badge" tone="' + tone + '">' + escapeHtml(speakerLabel) + '</lustrous-badge>' +
           '</button>' +
-          '<button type="button" class="turn-play-btn" data-turn-key="' + escapeHtml(turnKey) + '" data-start="' + seg.start + '" aria-label="Play ' + startLabel + ' to ' + endLabel + '">' +
+          '<button type="button" class="turn-play-btn" data-turn-key="' + escapeHtml(turnKey) + '" data-start="' + seg.start + '" aria-label="Play ' + timeRange + '">' +
           '<lustrous-icon name="playArrow" size="xs" aria-hidden="true"></lustrous-icon>' +
-          '<span>' + startLabel + ' – ' + endLabel + '</span>' +
+          '<span>' + timeRange + '</span>' +
           '</button>' +
           '</lustrous-flex>' +
           '<lustrous-text variant="body-large">' + escapeHtml(seg.text) + '</lustrous-text>' +
@@ -1475,7 +1488,7 @@ async function renderSessionDetail(sessionId, silent = false, options = {}) {
         (hasLoadedSessionAudio ? " hidden" : "") +
         '>' +
         '<lustrous-button id="load-audio-btn" variant="outline" size="s" icon="download"' +
-        (isLoadingSessionAudio ? " disabled" : "") +
+        (isLoadingSessionAudio ? ' aria-disabled="true" aria-busy="true"' : "") +
         '>' + escapeHtml(formatLoadAudioLabel(s)) + '</lustrous-button>' +
         '<lustrous-text variant="body-small" muted>Audio is loaded on demand to save bandwidth</lustrous-text>' +
         '</lustrous-flex>' +
@@ -1588,7 +1601,9 @@ async function renderSessionDetail(sessionId, silent = false, options = {}) {
     });
 
     if (s.has_audio) {
-      document.getElementById("load-audio-btn")?.addEventListener("click", () => {
+      const loadAudioBtn = document.getElementById("load-audio-btn");
+      loadAudioBtn?.addEventListener("click", () => {
+        if (isButtonLoading(loadAudioBtn)) return;
         loadAudioPlayer(sessionId, token, { autoplay: true });
       });
       if (hasLoadedSessionAudio) {
@@ -1710,7 +1725,7 @@ async function loadAudioPlayer(sessionId, token, options = {}) {
 
   const fetchPromise = (async () => {
     try {
-      setButtonDisabled(loadBtn, true);
+      setButtonLoading(loadBtn, true);
       if (!silent) {
         if (statusText) statusText.textContent = "Loading audio…";
         announceStatus("Loading session audio…", { dedupeKey });
@@ -1764,14 +1779,23 @@ async function loadAudioPlayer(sessionId, token, options = {}) {
       }
       if (e && e.status === 404) {
         const container = document.getElementById("audio-player-container");
+        const hadFocusInContainer = isFocusInside(container);
+        setButtonLoading(document.getElementById("load-audio-btn"), false);
         if (container) container.hidden = true;
+        announceStatus("Audio recording not found (HTTP 404).", { dedupeKey });
+        if (hadFocusInContainer) {
+          const main = document.getElementById("app-view");
+          const heading = main ? main.querySelector('lustrous-text[heading="2"]') : null;
+          const backBtn = document.getElementById("back-sessions-btn");
+          focusElementSafe(heading || backBtn || main, { preventScroll: true });
+        }
         return null;
       }
       if (e && e.message === "ACCESS_DENIED") {
         renderAccessDenied();
         return null;
       }
-      setButtonDisabled(document.getElementById("load-audio-btn"), false);
+      setButtonLoading(document.getElementById("load-audio-btn"), false);
       console.error("Failed to load audio stream", e);
       const errMsg = e && e.status ? "Audio unavailable (HTTP " + e.status + ")" : "Audio stream error";
       const currentStatusText = document.getElementById("audio-status-text");
@@ -1998,7 +2022,7 @@ async function loadModalAudioPlayer(playerId, statusId, sessionId, label, option
       for (const t of targets) {
         const st = document.getElementById(t.statusId);
         if (st) st.textContent = loadingMsg;
-        if (t.loadBtnId) setButtonDisabled(document.getElementById(t.loadBtnId), true);
+        if (t.loadBtnId) setButtonLoading(document.getElementById(t.loadBtnId), true);
       }
       announceStatus(prefix + loadingMsg, { dedupeKey });
 
@@ -2023,14 +2047,17 @@ async function loadModalAudioPlayer(playerId, statusId, sessionId, label, option
       for (const t of targets) {
         const p = document.getElementById(t.playerId);
         const btn = t.loadBtnId ? document.getElementById(t.loadBtnId) : null;
-        if (btn && document.activeElement === btn && p) {
+        if (btn && isFocusInside(btn) && p) {
           focusPlayer = p;
         }
         if (p) {
           p.src = url;
           p.hidden = false;
         }
-        if (btn) btn.hidden = true;
+        if (btn) {
+          setButtonLoading(btn, false);
+          btn.hidden = true;
+        }
         const st = document.getElementById(t.statusId);
         if (st) st.textContent = readyMsg;
       }
@@ -2051,7 +2078,7 @@ async function loadModalAudioPlayer(playerId, statusId, sessionId, label, option
       for (const t of targets) {
         const st = document.getElementById(t.statusId);
         if (st) st.textContent = errMsg;
-        if (t.loadBtnId) setButtonDisabled(document.getElementById(t.loadBtnId), false);
+        if (t.loadBtnId) setButtonLoading(document.getElementById(t.loadBtnId), false);
       }
       announceStatus(prefix + errMsg, { dedupeKey });
       return null;
@@ -2083,7 +2110,7 @@ function renderDuplicateDialogHeader(badgesHtml = "") {
     '<lustrous-text id="dup-dialog-title" variant="title-large" heading="2">Compare Duplicate Recordings</lustrous-text>' +
     badgesHtml +
     '</lustrous-flex>' +
-    '<lustrous-button id="dup-close-btn" variant="ghost" size="s">Close</lustrous-button>' +
+    '<lustrous-button id="dup-close-btn" variant="on-surface-variant" size="s">Close</lustrous-button>' +
     '</lustrous-flex>'
   );
 }
@@ -2200,7 +2227,9 @@ function renderDuplicateCompareContent(dialog, a, b, reason) {
     : null;
 
   if (a.has_audio) {
-    document.getElementById("dup-load-audio-a")?.addEventListener("click", () => {
+    const loadBtnA = document.getElementById("dup-load-audio-a");
+    loadBtnA?.addEventListener("click", () => {
+      if (isButtonLoading(loadBtnA)) return;
       loadModalAudioPlayer("dup-audio-a", "dup-audio-status-a", a.id, "Recording A", {
         loadBtnId: "dup-load-audio-a",
         targets: sharedTargets,
@@ -2210,7 +2239,9 @@ function renderDuplicateCompareContent(dialog, a, b, reason) {
     });
   }
   if (b.has_audio) {
-    document.getElementById("dup-load-audio-b")?.addEventListener("click", () => {
+    const loadBtnB = document.getElementById("dup-load-audio-b");
+    loadBtnB?.addEventListener("click", () => {
+      if (isButtonLoading(loadBtnB)) return;
       loadModalAudioPlayer("dup-audio-b", "dup-audio-status-b", b.id, "Recording B", {
         loadBtnId: "dup-load-audio-b",
         targets: sharedTargets,

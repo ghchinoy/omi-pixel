@@ -5,13 +5,13 @@
 #
 # Usage:
 #   ./service/web/vendor-lustrous.sh [version]
-#   make vendor-lustrous [LUSTROUS_VERSION=0.3.1]
+#   make vendor-lustrous [LUSTROUS_VERSION=0.6.0]
 #
 # Requires: npm and npx (Node.js)
 
 set -euo pipefail
 
-VERSION="${1:-0.3.1}"
+VERSION="${1:-0.6.0}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUT_FILE="${SCRIPT_DIR}/static/lustrous-lit-${VERSION}.bundle.js"
 

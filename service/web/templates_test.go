@@ -2,9 +2,14 @@ package web
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"fmt"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -474,13 +479,23 @@ func TestLustrousUpgradeAndHeadingSemantics(t *testing.T) {
 	}
 	html := buf.String()
 
-	if strings.Contains(html, "@ghchinoy/lustrous-lit@0.3.0") {
-		t.Errorf("rendered SPA HTML still references @ghchinoy/lustrous-lit@0.3.0")
+	for _, forbidden := range []string{
+		"@ghchinoy/lustrous-lit@0.3.0",
+		"@ghchinoy/lustrous-lit@0.3.1",
+		"lustrous-lit-0.3.1.bundle.js",
+	} {
+		if strings.Contains(html, forbidden) {
+			t.Errorf("rendered SPA HTML still references %q", forbidden)
+		}
 	}
 	for _, want := range []string{
-		`https://cdn.jsdelivr.net/npm/@ghchinoy/lustrous-lit@0.3.1/fonts/lustrous-fonts.css`,
-		`https://cdn.jsdelivr.net/npm/@ghchinoy/lustrous-lit@0.3.1/dist/lustrous-theme.css`,
+		`https://cdn.jsdelivr.net/npm/@ghchinoy/lustrous-lit@0.6.0/fonts/lustrous-fonts.css`,
+		`integrity="sha384-u2fpKkvxJ0PEIwzC8X4aOU+1bNwHVcG2qq35K85sjXeSmDCRm6K83MNcYHKNpv5q"`,
+		`https://cdn.jsdelivr.net/npm/@ghchinoy/lustrous-lit@0.6.0/dist/lustrous-theme.css`,
+		`integrity="sha384-lVQbwWfW2gS5g+WngjCDEsAMoAyg6MZz5bhOfe7u3ejxt43RrFDOHO/mIwbuH83y"`,
 		`href="/static/app.css"`,
+		`<link rel="modulepreload" href="/static/app.js" />`,
+		`<link rel="modulepreload" href="/static/lustrous-lit-0.6.0.bundle.js" />`,
 		`src="/static/app.js"`,
 		`window.__OMI_CONFIG__`,
 		`<h1 class="brand-heading">`,
@@ -491,8 +506,14 @@ func TestLustrousUpgradeAndHeadingSemantics(t *testing.T) {
 	}
 
 	inlineScript := extractInlineScript(t)
-	if !strings.Contains(inlineScript, `"/static/lustrous-lit-0.3.1.bundle.js"`) {
-		t.Errorf("assets/app.js missing vendored lustrous bundle reference")
+	if !strings.Contains(inlineScript, `"/static/lustrous-lit-0.6.0.bundle.js"`) {
+		t.Errorf("assets/app.js missing vendored lustrous 0.6.0 bundle reference")
+	}
+	if strings.Contains(inlineScript, "lustrous-lit-0.3.1.bundle.js") {
+		t.Errorf("assets/app.js still references lustrous-lit-0.3.1.bundle.js")
+	}
+	if strings.Contains(inlineScript, `id="dup-close-btn" variant="ghost"`) {
+		t.Errorf("assets/app.js #dup-close-btn must not use unsupported variant=\"ghost\"")
 	}
 
 	// Ensure #brand-home-btn does not nest heading="1" inside the button (which hides the h1 from assistive tech).
@@ -646,13 +667,28 @@ function createDomSpaContext(options = {}) {
       textContent: "",
       value: attrsMap.get("value") || "",
       open: attrsMap.has("open"),
-      disabled: attrsMap.has("disabled"),
+      get disabled() {
+        return node.attributes.has("disabled");
+      },
+      set disabled(val) {
+        if (val) {
+          node.attributes.set("disabled", "");
+          if (doc.activeElement && (doc.activeElement === node || node.contains(doc.activeElement))) {
+            doc.activeElement = doc.body;
+          }
+        } else {
+          node.attributes.delete("disabled");
+        }
+      },
       get hidden() {
         return node.attributes.has("hidden");
       },
       set hidden(val) {
         if (val) {
           node.attributes.set("hidden", "");
+          if (doc.activeElement && (doc.activeElement === node || node.contains(doc.activeElement))) {
+            doc.activeElement = doc.body;
+          }
         } else {
           node.attributes.delete("hidden");
         }
@@ -697,6 +733,9 @@ function createDomSpaContext(options = {}) {
       setAttribute(k, v) {
         node.attributes.set(k, String(v));
         if (k === "id") node.id = String(v);
+        if ((k === "disabled" || k === "hidden") && doc.activeElement && (doc.activeElement === node || node.contains(doc.activeElement))) {
+          doc.activeElement = doc.body;
+        }
       },
       removeAttribute(k) {
         node.attributes.delete(k);
@@ -728,6 +767,12 @@ function createDomSpaContext(options = {}) {
         return results;
       },
       focus(opts) {
+        if (node.disabled) return;
+        let cur = node;
+        while (cur) {
+          if (cur.hidden) return;
+          cur = cur.parentElement;
+        }
         node.focusCalls += 1;
         node.lastFocusOptions = opts || null;
         doc.activeElement = node;
@@ -1980,6 +2025,8 @@ func TestSessionDetailLazyAudioAndBlobLifecycle(t *testing.T) {
   assert.ok(reRenderedBtn, "expected re-rendered #load-audio-btn");
   assert.equal(reRenderedBtn.disabled, false, "re-rendered #load-audio-btn must not be stuck disabled");
   assert.equal(reRenderedBtn.getAttribute("disabled"), null, "re-rendered #load-audio-btn must not have disabled attribute");
+  assert.equal(reRenderedBtn.getAttribute("aria-disabled"), null, "re-rendered #load-audio-btn must not be stuck aria-disabled");
+  assert.equal(reRenderedBtn.getAttribute("aria-busy"), null, "re-rendered #load-audio-btn must not be stuck aria-busy");
 
   // Clicking the re-rendered #load-audio-btn must succeed normally.
   const audioCountBeforeRetry = audioRequests.length;
@@ -2156,9 +2203,11 @@ func TestAuthDisabledOmitsFirebaseScripts(t *testing.T) {
 	enabledHTML := enabledBuf.String()
 	enabledNormalized := strings.Join(strings.Fields(enabledHTML), " ")
 	for _, want := range []string{
-		"firebase-app-compat.js",
-		"firebase-auth-compat.js",
-		"authDisabled: false",
+		`<script defer src="https://www.gstatic.com/firebasejs/13.4.0/firebase-app-compat.js"`,
+		`<script defer src="https://www.gstatic.com/firebasejs/13.4.0/firebase-auth-compat.js"`,
+		`authDisabled: false`,
+		`<link rel="modulepreload" href="/static/app.js" />`,
+		`<link rel="modulepreload" href="/static/lustrous-lit-0.6.0.bundle.js" />`,
 	} {
 		if !strings.Contains(enabledNormalized, want) {
 			t.Errorf("AuthDisabled=false HTML missing %q", want)
@@ -2636,14 +2685,26 @@ func TestTurnCardSiblingControlsAndAccessibility(t *testing.T) {
     "Alice &quot;Lead&quot; &lt;PM&gt; (Me), rename speaker",
     "speaker button aria-label must HTML-escape quotes and angle brackets"
   );
-  assert.equal(playBtn0.getAttribute("aria-label"), "Play 0.0s to 14.2s");
+  assert.equal(playBtn0.getAttribute("aria-label"), "Play 0.0s – 14.2s");
+  assert.ok(
+    main.innerHTML.includes("<span>0.0s – 14.2s</span>"),
+    "expected visible timestamp label 0.0s – 14.2s inside .turn-play-btn"
+  );
+  assert.ok(
+    playBtn0.getAttribute("aria-label").includes("0.0s – 14.2s"),
+    "WCAG 2.5.3 Label in Name: .turn-play-btn aria-label must contain exact visible text"
+  );
   assert.equal(playBtn0.getAttribute("data-start"), "0");
 
   // Second turn
   const speakerBtn1 = cards[1].querySelector(".turn-speaker-btn");
   const playBtn1 = cards[1].querySelector(".turn-play-btn");
   assert.equal(speakerBtn1.getAttribute("aria-label"), "Speaker 2, rename speaker");
-  assert.equal(playBtn1.getAttribute("aria-label"), "Play 14.5s to 29.8s");
+  assert.equal(playBtn1.getAttribute("aria-label"), "Play 14.5s – 29.8s");
+  assert.ok(
+    playBtn1.getAttribute("aria-label").includes("14.5s – 29.8s"),
+    "WCAG 2.5.3 Label in Name: second .turn-play-btn aria-label must contain exact visible text"
+  );
 
   // Clicking play button when session has no audio is a safe no-op
   playBtn0.dispatchEvent("click", {});
@@ -3100,6 +3161,410 @@ func TestAccessibleLabelsDialogAudioAndCompareButtons(t *testing.T) {
     "Session recording audio: Conversation Session",
     "#session-audio-player must fall back to Conversation Session when title is empty"
   );
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+	runNodeScript(t, harness)
+}
+
+func TestStaticHandlerETagAndConditionalRequests(t *testing.T) {
+	handler := StaticHandler()
+
+	// 1. Embedded unversioned SPA assets (/app.js, /app.css) emit strong quoted SHA-256 ETags
+	//    and support exact, weak (W/), comma-separated, and wildcard (*) If-None-Match 304s.
+	for _, asset := range []string{"app.js", "app.css"} {
+		raw, err := fs.ReadFile(AssetsFS(""), asset)
+		if err != nil {
+			t.Fatalf("fs.ReadFile(AssetsFS(\"\"), %q) error = %v", asset, err)
+		}
+		sum := sha256.Sum256(raw)
+		wantETag := fmt.Sprintf(`"%x"`, sum)
+
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/"+asset, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /%s status = %d, want %d", asset, rec.Code, http.StatusOK)
+		}
+		if got := rec.Header().Get("ETag"); got != wantETag {
+			t.Errorf("GET /%s ETag = %q, want %q", asset, got, wantETag)
+		}
+		if got := rec.Header().Get("Cache-Control"); got != "no-cache" {
+			t.Errorf("GET /%s Cache-Control = %q, want %q", asset, got, "no-cache")
+		}
+
+		// Matching If-None-Match cases must return 304 Not Modified with empty body + ETag + Cache-Control.
+		matchingHeaders := []struct {
+			name   string
+			method string
+			val    string
+		}{
+			{"exact_get", http.MethodGet, wantETag},
+			{"exact_head", http.MethodHead, wantETag},
+			{"weak_prefix", http.MethodGet, "W/" + wantETag},
+			{"comma_list", http.MethodGet, `"stale-1", W/` + wantETag + `, "stale-2"`},
+			{"wildcard", http.MethodGet, "*"},
+		}
+		for _, tc := range matchingHeaders {
+			t.Run(asset+"/"+tc.name, func(t *testing.T) {
+				req := httptest.NewRequest(tc.method, "/"+asset, nil)
+				req.Header.Set("If-None-Match", tc.val)
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+				if rec.Code != http.StatusNotModified {
+					t.Errorf("%s /%s If-None-Match=%q status = %d, want %d", tc.method, asset, tc.val, rec.Code, http.StatusNotModified)
+				}
+				if rec.Body.Len() != 0 {
+					t.Errorf("%s /%s 304 body len = %d, want 0", tc.method, asset, rec.Body.Len())
+				}
+				if got := rec.Header().Get("ETag"); got != wantETag {
+					t.Errorf("%s /%s 304 ETag = %q, want %q", tc.method, asset, got, wantETag)
+				}
+				if got := rec.Header().Get("Cache-Control"); got != "no-cache" {
+					t.Errorf("%s /%s 304 Cache-Control = %q, want %q", tc.method, asset, got, "no-cache")
+				}
+			})
+		}
+
+		// Non-matching If-None-Match must return 200 OK with full body and current ETag.
+		mismatchReq := httptest.NewRequest(http.MethodGet, "/"+asset, nil)
+		mismatchReq.Header.Set("If-None-Match", `"deadbeef"`)
+		mismatchRec := httptest.NewRecorder()
+		handler.ServeHTTP(mismatchRec, mismatchReq)
+		if mismatchRec.Code != http.StatusOK {
+			t.Errorf("GET /%s mismatched If-None-Match status = %d, want %d", asset, mismatchRec.Code, http.StatusOK)
+		}
+		if !bytes.Equal(mismatchRec.Body.Bytes(), raw) {
+			t.Errorf("GET /%s mismatched If-None-Match body mismatch", asset)
+		}
+		if got := mismatchRec.Header().Get("ETag"); got != wantETag {
+			t.Errorf("GET /%s mismatched If-None-Match ETag = %q, want %q", asset, got, wantETag)
+		}
+	}
+
+	// 2. Versioned vendored bundle retains immutable caching; .html and missing paths return 404 with no ETag.
+	bundleRec := httptest.NewRecorder()
+	handler.ServeHTTP(bundleRec, httptest.NewRequest(http.MethodGet, "/lustrous-lit-0.6.0.bundle.js", nil))
+	if bundleRec.Code != http.StatusOK {
+		t.Fatalf("GET /lustrous-lit-0.6.0.bundle.js status = %d, want %d", bundleRec.Code, http.StatusOK)
+	}
+	if got := bundleRec.Header().Get("Cache-Control"); got != "public, max-age=31536000, immutable" {
+		t.Errorf("bundle Cache-Control = %q, want immutable", got)
+	}
+
+	for _, blocked := range []string{"/index.html", "/missing.js", "/"} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, blocked, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("GET %s status = %d, want %d", blocked, rec.Code, http.StatusNotFound)
+		}
+		if got := rec.Header().Get("ETag"); got != "" {
+			t.Errorf("GET %s ETag = %q, want empty", blocked, got)
+		}
+		if got := rec.Header().Get("Cache-Control"); got != "" {
+			t.Errorf("GET %s Cache-Control = %q, want empty", blocked, got)
+		}
+	}
+
+	// 3. WEB_DEV_DIR dev mode serves Cache-Control: no-store with NO ETag and never returns 304.
+	devDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(devDir, "app.js"), []byte(`console.log("dev");`), 0o600); err != nil {
+		t.Fatalf("WriteFile(dev app.js) error = %v", err)
+	}
+	devHandler := StaticHandlerWithDevDir(devDir)
+	devReq := httptest.NewRequest(http.MethodGet, "/app.js", nil)
+	devReq.Header.Set("If-None-Match", "*")
+	devRec := httptest.NewRecorder()
+	devHandler.ServeHTTP(devRec, devReq)
+	if devRec.Code != http.StatusOK {
+		t.Errorf("dev GET /app.js with If-None-Match=* status = %d, want %d", devRec.Code, http.StatusOK)
+	}
+	if got := devRec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("dev GET /app.js Cache-Control = %q, want %q", got, "no-store")
+	}
+	if got := devRec.Header().Get("ETag"); got != "" {
+		t.Errorf("dev GET /app.js ETag = %q, want empty", got)
+	}
+}
+
+func TestDeferredAudioLoadFocusPreservation(t *testing.T) {
+	inlineScript := extractInlineScript(t)
+	harness := buildDomHarnessPrefix(inlineScript) + `
+(async () => {
+  const flush = () => new Promise((r) => setImmediate(r));
+
+  const sessA = {
+    Session: {
+      id: "focus-sess-1",
+      title: "Focus Preservation Sync",
+      status: "completed",
+      has_audio: true,
+      audio_bytes: 1024 * 1024,
+      duration_seconds: 32,
+    },
+    segments: [
+      { speaker_id: 0, speaker: "Host", start: 0, end: 5.0, text: "Hello." },
+    ],
+  };
+
+  const dupSameA = {
+    id: "dup-same-a",
+    title: "Same Take A",
+    status: "completed",
+    duration_seconds: 60,
+    audio_bytes: 1920044,
+    audio_sha256: "identical-hash-xyz",
+    has_audio: true,
+    segments: [{ speaker: "Speaker 1", text: "Hi" }],
+  };
+  const dupSameB = {
+    id: "dup-same-b",
+    title: "Same Take B",
+    status: "completed",
+    duration_seconds: 60,
+    audio_bytes: 1920044,
+    audio_sha256: "identical-hash-xyz",
+    has_audio: true,
+    segments: [{ speaker: "Speaker 1", text: "Hi" }],
+  };
+  const dupDiffB = {
+    ...dupSameB,
+    id: "dup-diff-b",
+    audio_sha256: "other-hash-999",
+  };
+
+  const ctx = createDomSpaContext({
+    sessions: [],
+    details: { "focus-sess-1": sessA },
+  });
+
+  // 0. Sanity-check mock DOM harness: setting native disabled on a focused button MUST blur to document.body
+  //    (ensuring regression tests genuinely catch native disabled focus loss).
+  await ctx.spa.renderSessionDetail("focus-sess-1", false);
+  const probeBtn = ctx.document.getElementById("load-audio-btn");
+  probeBtn.focus();
+  assert.equal(ctx.document.activeElement, probeBtn);
+  probeBtn.disabled = true;
+  assert.equal(ctx.document.activeElement, ctx.document.body, "mock DOM must blur activeElement when native disabled is set");
+  probeBtn.disabled = false;
+
+  let audioBehavior = null;
+  let audioFetchCount = 0;
+
+  ctx.setFetchImpl(async (url, options = {}) => {
+    if (url === "/api/sessions/dup-same-a") return { ok: true, status: 200, json: async () => dupSameA };
+    if (url === "/api/sessions/dup-same-b") return { ok: true, status: 200, json: async () => dupSameB };
+    if (url === "/api/sessions/dup-diff-b") return { ok: true, status: 200, json: async () => dupDiffB };
+    if (url === "/api/sessions/focus-sess-1") return { ok: true, status: 200, json: async () => sessA };
+    if (url.endsWith("/audio")) {
+      audioFetchCount += 1;
+      return audioBehavior(url, options);
+    }
+    return { ok: true, status: 200, json: async () => [] };
+  });
+
+  // 1. Session detail: clicking #load-audio-btn sets aria-disabled="true" + aria-busy="true" (NOT native disabled),
+  //    preserves focus while in-flight, blocks re-entry clicks, and moves focus to <audio> on completion.
+  let resolveAudio = null;
+  audioBehavior = () => new Promise((resolve) => { resolveAudio = resolve; });
+  audioFetchCount = 0;
+
+  await ctx.spa.renderSessionDetail("focus-sess-1", false);
+  const loadBtn1 = ctx.document.getElementById("load-audio-btn");
+  loadBtn1.focus();
+  assert.equal(ctx.document.activeElement, loadBtn1);
+
+  loadBtn1.dispatchEvent("click", {});
+  await flush();
+
+  assert.equal(audioFetchCount, 1, "expected 1 audio fetch");
+  assert.equal(loadBtn1.disabled, false, "#load-audio-btn must NOT use native disabled during fetch");
+  assert.equal(loadBtn1.getAttribute("disabled"), null, "#load-audio-btn must NOT have disabled attribute");
+  assert.equal(loadBtn1.getAttribute("aria-disabled"), "true", "#load-audio-btn must set aria-disabled=\"true\" while loading");
+  assert.equal(loadBtn1.getAttribute("aria-busy"), "true", "#load-audio-btn must set aria-busy=\"true\" while loading");
+  assert.equal(ctx.document.activeElement, loadBtn1, "keyboard focus must remain on #load-audio-btn while fetch is in flight");
+
+  // Re-entry click while aria-disabled/aria-busy must be ignored.
+  loadBtn1.dispatchEvent("click", {});
+  await flush();
+  assert.equal(audioFetchCount, 1, "re-entry click while loading must not start a duplicate fetch");
+
+  resolveAudio({ ok: true, status: 200, blob: async () => ({ size: 1024 * 1024 }) });
+  await flush();
+  await flush();
+
+  const player1 = ctx.document.getElementById("session-audio-player");
+  assert.equal(ctx.document.activeElement, player1, "focus must move to #session-audio-player when #load-audio-btn stayed focused");
+  assert.equal(loadBtn1.getAttribute("aria-disabled"), null);
+  assert.equal(loadBtn1.getAttribute("aria-busy"), null);
+
+  // 2. Session detail tabbed-away case: if user tabs to #copy-transcript-btn while audio loads, do NOT yank focus.
+  ctx.spa.navigate("/");
+  await flush();
+  await ctx.spa.renderSessionDetail("focus-sess-1", false);
+  const loadBtn2 = ctx.document.getElementById("load-audio-btn");
+  const copyBtn2 = ctx.document.getElementById("copy-transcript-btn");
+  assert.ok(loadBtn2 && copyBtn2);
+  loadBtn2.focus();
+  loadBtn2.dispatchEvent("click", {});
+  await flush();
+  copyBtn2.focus();
+  assert.equal(ctx.document.activeElement, copyBtn2);
+
+  resolveAudio({ ok: true, status: 200, blob: async () => ({ size: 1024 * 1024 }) });
+  await flush();
+  await flush();
+  assert.equal(ctx.document.activeElement, copyBtn2, "completion must NOT yank focus when user tabbed away");
+
+  // 3. Session detail HTTP 404 (focus inside #audio-player-container): announces 404, hides container, moves focus cleanly to heading.
+  ctx.spa.navigate("/");
+  await flush();
+  audioBehavior = async () => ({ ok: false, status: 404 });
+  await ctx.spa.renderSessionDetail("focus-sess-1", false);
+  const loadBtn404 = ctx.document.getElementById("load-audio-btn");
+  loadBtn404.focus();
+  loadBtn404.dispatchEvent("click", {});
+  await flush();
+  await flush();
+
+  assert.equal(ctx.document.getElementById("audio-player-container").hidden, true, "404 must hide #audio-player-container");
+  assert.match(
+    ctx.document.getElementById("app-live-region").getAttribute("message") || "",
+    /404/,
+    "404 must call announceStatus on #app-live-region"
+  );
+  assert.notEqual(ctx.document.activeElement, ctx.document.body, "404 must not drop focus to document.body");
+  assert.equal(ctx.document.activeElement.tagName, "LUSTROUS-TEXT");
+  assert.equal(ctx.document.activeElement.getAttribute("heading"), "2", "404 must move focus to session heading");
+
+  // 3b. Session detail HTTP 404 (tabbed away): hides container and announces, without yanking focus.
+  ctx.spa.navigate("/");
+  await flush();
+  audioBehavior = () => new Promise((resolve) => { resolveAudio = resolve; });
+  await ctx.spa.renderSessionDetail("focus-sess-1", false);
+  const loadBtn404Tab = ctx.document.getElementById("load-audio-btn");
+  const copyBtn404Tab = ctx.document.getElementById("copy-transcript-btn");
+  loadBtn404Tab.focus();
+  loadBtn404Tab.dispatchEvent("click", {});
+  await flush();
+  copyBtn404Tab.focus();
+  resolveAudio({ ok: false, status: 404 });
+  await flush();
+  await flush();
+  assert.equal(ctx.document.getElementById("audio-player-container").hidden, true);
+  assert.equal(ctx.document.activeElement, copyBtn404Tab, "404 must not yank focus if user tabbed outside audio container");
+
+  // 4. Session detail HTTP 500: clears aria-disabled & aria-busy, announces error, keeps focus on retry button.
+  ctx.spa.navigate("/");
+  await flush();
+  audioBehavior = async () => ({ ok: false, status: 500 });
+  await ctx.spa.renderSessionDetail("focus-sess-1", false);
+  const loadBtn500 = ctx.document.getElementById("load-audio-btn");
+  loadBtn500.focus();
+  loadBtn500.dispatchEvent("click", {});
+  await flush();
+  await flush();
+
+  assert.equal(loadBtn500.getAttribute("aria-disabled"), null, "500 must clear aria-disabled");
+  assert.equal(loadBtn500.getAttribute("aria-busy"), null, "500 must clear aria-busy");
+  assert.equal(ctx.document.activeElement, loadBtn500, "500 must keep focus on #load-audio-btn for retry");
+  assert.equal(ctx.document.getElementById("app-live-region").getAttribute("message"), "Audio unavailable (HTTP 500)");
+
+  // 5. Session detail network error: clears aria-disabled & aria-busy, announces error, keeps focus on retry button.
+  audioBehavior = async () => { throw new TypeError("Failed to fetch"); };
+  loadBtn500.dispatchEvent("click", {});
+  await flush();
+  await flush();
+
+  assert.equal(loadBtn500.getAttribute("aria-disabled"), null, "network error must clear aria-disabled");
+  assert.equal(loadBtn500.getAttribute("aria-busy"), null, "network error must clear aria-busy");
+  assert.equal(ctx.document.activeElement, loadBtn500, "network error must keep focus on #load-audio-btn");
+  assert.equal(ctx.document.getElementById("app-live-region").getAttribute("message"), "Audio stream error");
+
+  // 6. Compare modal (sameHash): aria-disabled + aria-busy on both buttons, re-entry blocked, focus moves to #dup-audio-a.
+  audioFetchCount = 0;
+  audioBehavior = () => new Promise((resolve) => { resolveAudio = resolve; });
+  await ctx.spa.openDuplicateCompareModal("dup-same-a", "dup-same-b", "Exact duplicate audio");
+  const dupBtnA = ctx.document.getElementById("dup-load-audio-a");
+  const dupBtnB = ctx.document.getElementById("dup-load-audio-b");
+  dupBtnA.focus();
+  dupBtnA.dispatchEvent("click", {});
+  await flush();
+
+  assert.equal(audioFetchCount, 1);
+  assert.equal(dupBtnA.disabled, false);
+  assert.equal(dupBtnB.disabled, false);
+  assert.equal(dupBtnA.getAttribute("aria-disabled"), "true");
+  assert.equal(dupBtnA.getAttribute("aria-busy"), "true");
+  assert.equal(dupBtnB.getAttribute("aria-disabled"), "true");
+  assert.equal(dupBtnB.getAttribute("aria-busy"), "true");
+  assert.equal(ctx.document.activeElement, dupBtnA, "focus must stay on #dup-load-audio-a during sameHash fetch");
+
+  // Clicking #dup-load-audio-b while sameHash fetch is in flight must be guarded.
+  dupBtnB.dispatchEvent("click", {});
+  await flush();
+  assert.equal(audioFetchCount, 1, "sameHash sibling button click must be blocked while loading");
+
+  resolveAudio({ ok: true, status: 200, blob: async () => ({ size: 1920044 }) });
+  await flush();
+  await flush();
+  assert.equal(ctx.document.activeElement, ctx.document.getElementById("dup-audio-a"), "sameHash completion must move focus to #dup-audio-a");
+
+  // 7. Compare modal (sameHash) tabbed-away to #dup-keep-a-btn: do NOT yank focus on completion.
+  await ctx.spa.openDuplicateCompareModal("dup-same-a", "dup-same-b", "Exact duplicate audio");
+  const dupBtnA2 = ctx.document.getElementById("dup-load-audio-a");
+  const keepABtn = ctx.document.getElementById("dup-keep-a-btn");
+  dupBtnA2.focus();
+  dupBtnA2.dispatchEvent("click", {});
+  await flush();
+  keepABtn.focus();
+  assert.equal(ctx.document.activeElement, keepABtn);
+
+  resolveAudio({ ok: true, status: 200, blob: async () => ({ size: 1920044 }) });
+  await flush();
+  await flush();
+  assert.equal(ctx.document.activeElement, keepABtn, "modal audio completion must NOT yank focus when user tabbed away");
+
+  // 8. Compare modal (sameHash) user tabs to sibling #dup-load-audio-b while loading -> focus moves cleanly to #dup-audio-b.
+  await ctx.spa.openDuplicateCompareModal("dup-same-a", "dup-same-b", "Exact duplicate audio");
+  const dupBtnA3 = ctx.document.getElementById("dup-load-audio-a");
+  const dupBtnB3 = ctx.document.getElementById("dup-load-audio-b");
+  dupBtnA3.focus();
+  dupBtnA3.dispatchEvent("click", {});
+  await flush();
+  dupBtnB3.focus();
+  assert.equal(ctx.document.activeElement, dupBtnB3);
+
+  resolveAudio({ ok: true, status: 200, blob: async () => ({ size: 1920044 }) });
+  await flush();
+  await flush();
+  assert.equal(ctx.document.activeElement, ctx.document.getElementById("dup-audio-b"), "tabbing to #dup-load-audio-b during sameHash load must transfer focus to #dup-audio-b when hidden");
+
+  // 9. Compare modal (non-sameHash) HTTP 500 & network error keep focus on respective retry buttons and announce status.
+  await ctx.spa.openDuplicateCompareModal("dup-same-a", "dup-diff-b", "Overlapping recording window");
+  const diffBtnA = ctx.document.getElementById("dup-load-audio-a");
+  const diffBtnB = ctx.document.getElementById("dup-load-audio-b");
+
+  audioBehavior = async () => ({ ok: false, status: 500 });
+  diffBtnA.focus();
+  diffBtnA.dispatchEvent("click", {});
+  await flush();
+  await flush();
+  assert.equal(diffBtnA.getAttribute("aria-disabled"), null);
+  assert.equal(diffBtnA.getAttribute("aria-busy"), null);
+  assert.equal(ctx.document.activeElement, diffBtnA, "modal 500 must keep focus on #dup-load-audio-a");
+  assert.equal(ctx.document.getElementById("dup-live-region").getAttribute("message"), "Recording A: Audio unavailable (HTTP 500)");
+
+  audioBehavior = async () => { throw new TypeError("offline"); };
+  diffBtnB.focus();
+  diffBtnB.dispatchEvent("click", {});
+  await flush();
+  await flush();
+  assert.equal(diffBtnB.getAttribute("aria-disabled"), null);
+  assert.equal(diffBtnB.getAttribute("aria-busy"), null);
+  assert.equal(ctx.document.activeElement, diffBtnB, "modal network error must keep focus on #dup-load-audio-b");
+  assert.equal(ctx.document.getElementById("dup-live-region").getAttribute("message"), "Recording B: Audio load error");
 })().catch((err) => {
   console.error(err);
   process.exit(1);
