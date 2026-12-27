@@ -92,7 +92,7 @@ class _LoginScreenState extends State<LoginScreen> {
                                   : (isReady
                                       ? 'Sign in with your authorized Google account to connect to Cloud Run live transcription and diarization services.'
                                       : (AuthService.instance.lastConfigError ??
-                                          'Firebase is not configured yet. Enter your Cloud Run URL in Settings and tap Test Connection or Save first.')),
+                                          'Firebase is not configured yet. Enter your Cloud Run URL in Settings and tap Save Settings first.')),
                               style: theme.textTheme.bodyMedium?.copyWith(color: theme.colorScheme.onSurfaceVariant),
                               textAlign: TextAlign.center,
                             ),

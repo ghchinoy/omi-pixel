@@ -505,12 +505,24 @@ void main() {
       );
       expect(enabledSignIn.onPressed, isNotNull);
 
-      // Now switch to a local no-auth backend via Test Connection and verify UI updates immediately
+      // Probing a local no-auth backend via Test Connection must be read-only:
+      // it reports the detected mode in the status banner WITHOUT mutating
+      // saved URL or active AuthService state until the user taps Save.
       activeConfig = {'auth_disabled': true};
       await tester.enterText(find.byType(TextField), 'http://localhost:8080');
       await tester.tap(find.text('Test Connection'));
       await tester.pumpAndSettle();
 
+      expect(SettingsService.instance.cloudRunUrl, 'https://proj-one.run.app');
+      expect(AuthService.instance.authMode, BackendAuthMode.firebaseConfigured);
+      expect(find.textContaining('Local No-Auth Mode detected'), findsOneWidget);
+      expect(find.text('Not signed in'), findsOneWidget);
+
+      // Explicitly saving applies the new URL and switches auth mode to Local No-Auth
+      await tester.tap(find.byIcon(Icons.check));
+      await tester.pumpAndSettle();
+
+      expect(SettingsService.instance.cloudRunUrl, 'http://localhost:8080');
       expect(AuthService.instance.authMode, BackendAuthMode.localNoAuth);
       expect(find.text('Local No-Auth Mode'), findsOneWidget);
       expect(find.text('Sign In'), findsNothing);

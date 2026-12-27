@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:web_socket_channel/io.dart';
@@ -56,6 +57,9 @@ class GeminiLiveService {
   static const Duration defaultKeepaliveInterval = Duration(seconds: 20);
 
   static const int _minBytesToSend = 3200; // ~100ms of 16kHz 16-bit mono
+  static const int _maxFlushFrameBytes = 16000; // ~500ms of 16kHz 16-bit mono
+  // Bounded pre-connect PCM ring buffer cap: 320,000 bytes == 10s of 16kHz 16-bit mono PCM.
+  static const int defaultMaxPreConnectBufferBytes = 320000;
   static final String _silenceKeepaliveBase64 = base64Encode(Uint8List(_minBytesToSend));
 
   final LiveWebSocketChannelFactory? _channelFactory;
@@ -63,6 +67,7 @@ class GeminiLiveService {
   final List<Duration> _reconnectDelays;
   final Duration _sessionRotationInterval;
   final Duration _keepaliveInterval;
+  final int _maxPreConnectBufferBytes;
 
   GeminiLiveService({
     LiveWebSocketChannelFactory? channelFactory,
@@ -70,11 +75,13 @@ class GeminiLiveService {
     List<Duration> reconnectDelays = defaultReconnectDelays,
     Duration sessionRotationInterval = defaultSessionRotationInterval,
     Duration keepaliveInterval = defaultKeepaliveInterval,
+    int maxPreConnectBufferBytes = defaultMaxPreConnectBufferBytes,
   })  : _channelFactory = channelFactory,
         _tokenProvider = tokenProvider,
         _reconnectDelays = reconnectDelays.isEmpty ? defaultReconnectDelays : reconnectDelays,
         _sessionRotationInterval = sessionRotationInterval,
-        _keepaliveInterval = keepaliveInterval;
+        _keepaliveInterval = keepaliveInterval,
+        _maxPreConnectBufferBytes = maxPreConnectBufferBytes;
 
   WebSocketChannel? _channel;
   StreamSubscription? _sub;
@@ -116,6 +123,10 @@ class GeminiLiveService {
 
   final List<Uint8List> _pcmBuffer = [];
   int _bufferedBytes = 0;
+  final Queue<Uint8List> _preConnectPcmBuffer = Queue<Uint8List>();
+  int _preConnectBufferedBytes = 0;
+  int _preConnectDroppedBytes = 0;
+  bool _preConnectOverflowLogged = false;
   int _sentChunksCount = 0;
 
   @visibleForTesting
@@ -123,6 +134,12 @@ class GeminiLiveService {
 
   @visibleForTesting
   int get sentChunksCount => _sentChunksCount;
+
+  @visibleForTesting
+  int get preConnectBufferedBytes => _preConnectBufferedBytes;
+
+  @visibleForTesting
+  int get preConnectDroppedBytes => _preConnectDroppedBytes;
 
   /// Builds the Cloud Run Live WebSocket proxy URI without embedding auth tokens in the query string.
   ///
@@ -201,6 +218,13 @@ class GeminiLiveService {
     _authErrorController.add(status);
   }
 
+  void _clearPreConnectBuffer() {
+    _preConnectPcmBuffer.clear();
+    _preConnectBufferedBytes = 0;
+    _preConnectDroppedBytes = 0;
+    _preConnectOverflowLogged = false;
+  }
+
   Future<bool> connect({
     required String cloudRunUrl,
     String language = 'en',
@@ -215,12 +239,28 @@ class GeminiLiveService {
         'Blocked Live Proxy connection due to invalid backend URL: ${validation.errorMessage}',
       );
       _autoReconnectEnabled = false;
+      _clearPreConnectBuffer();
       _setAuthError(null);
       _setState(LiveTranscriptionState.disabled);
       return false;
     }
 
-    await disconnect(resetState: false);
+    // Synchronously advance the connection token, detach any prior socket, and
+    // transition into `connecting` BEFORE the first await so incoming PCM chunks
+    // are buffered immediately and a concurrent disconnect() cancels cleanly.
+    final token = ++_connectionToken;
+    _cancelActiveTimers();
+    _isConnected = false;
+    _connectedController.add(false);
+    _pcmBuffer.clear();
+    _bufferedBytes = 0;
+    _clearPreConnectBuffer();
+    _sentChunksCount = 0;
+    _lastAudioSentAt = null;
+    final oldSub = _sub;
+    final oldChannel = _channel;
+    _sub = null;
+    _channel = null;
 
     _cloudRunUrl = validation.normalizedUrl!;
     _language = language;
@@ -230,16 +270,27 @@ class GeminiLiveService {
     _reconnectAttempt = 0;
     _didAuthRetry = false;
     _setAuthError(null);
-
     _setState(LiveTranscriptionState.connecting);
-    return _openSocket(isReconnect: false);
+
+    if (oldSub != null) {
+      await oldSub.cancel();
+    }
+    if (oldChannel != null) {
+      await oldChannel.sink.close();
+    }
+    if (token != _connectionToken) {
+      return false;
+    }
+
+    return _openSocket(isReconnect: false, existingToken: token);
   }
 
   Future<bool> _openSocket({
     required bool isReconnect,
     bool forceTokenRefresh = false,
+    int? existingToken,
   }) async {
-    final token = ++_connectionToken;
+    final token = existingToken ?? ++_connectionToken;
     _cancelActiveTimers();
 
     final wsUri = buildLiveProxyUri(
@@ -261,6 +312,7 @@ class GeminiLiveService {
       headers['Authorization'] = 'Bearer $idToken';
     }
 
+    WebSocketChannel? channel;
     try {
       _sentChunksCount = 0;
       _pcmBuffer.clear();
@@ -272,7 +324,7 @@ class GeminiLiveService {
             : 'Connecting to Cloud Run Live Proxy ($wsUri)...',
       );
 
-      final channel = _channelFactory != null
+      channel = _channelFactory != null
           ? _channelFactory(wsUri, headers.isEmpty ? null : headers)
           : IOWebSocketChannel.connect(
               wsUri,
@@ -284,6 +336,9 @@ class GeminiLiveService {
 
       await channel.ready;
       if (token != _connectionToken) {
+        if (identical(_channel, channel)) {
+          _channel = null;
+        }
         unawaited(channel.sink.close());
         return false;
       }
@@ -335,7 +390,15 @@ class GeminiLiveService {
 
       return true;
     } catch (e) {
-      if (token != _connectionToken) return false;
+      if (token != _connectionToken) {
+        if (channel != null) {
+          if (identical(_channel, channel)) {
+            _channel = null;
+          }
+          unawaited(channel.sink.close());
+        }
+        return false;
+      }
       final authCode = extractHttpAuthStatusCode(e);
       if (authCode != null) {
         return _handleAuthRejection(token, authCode, e.toString());
@@ -371,6 +434,7 @@ class GeminiLiveService {
     }
 
     _autoReconnectEnabled = false;
+    _clearPreConnectBuffer();
     final currentEmail = AuthService.instance.currentUser?.email ??
         BackendAccessStatus.extractEmailFromMessage(rawError);
     final status = statusCode == 403
@@ -407,6 +471,7 @@ class GeminiLiveService {
     _connectedController.add(false);
 
     if (!_autoReconnectEnabled) {
+      _clearPreConnectBuffer();
       _setState(LiveTranscriptionState.paused);
       return;
     }
@@ -427,6 +492,7 @@ class GeminiLiveService {
     if (_reconnectAttempt <= 3) {
       _setState(LiveTranscriptionState.reconnecting);
     } else {
+      _clearPreConnectBuffer();
       _setState(LiveTranscriptionState.paused);
     }
 
@@ -539,6 +605,7 @@ class GeminiLiveService {
         _connectedController.add(true);
         _setState(LiveTranscriptionState.connected);
         _startSessionTimers(token);
+        _flushPreConnectBuffer();
         DiagnosticLogService.instance.info('GeminiLive', 'Live Proxy Ready (Session: ${json['sessionId']})');
         return;
       }
@@ -575,8 +642,139 @@ class GeminiLiveService {
     }
   }
 
+  void _enqueuePreConnectChunk(Uint8List pcmChunk) {
+    if (_maxPreConnectBufferBytes <= 0 || pcmChunk.isEmpty) return;
+
+    final cap = _maxPreConnectBufferBytes >= 2
+        ? _maxPreConnectBufferBytes - (_maxPreConnectBufferBytes % 2)
+        : _maxPreConnectBufferBytes;
+
+    if (pcmChunk.length >= cap) {
+      if (_preConnectBufferedBytes > 0) {
+        _preConnectDroppedBytes += _preConnectBufferedBytes;
+      }
+      final dropFromChunk = pcmChunk.length - cap;
+      _preConnectDroppedBytes += dropFromChunk;
+      _preConnectPcmBuffer.clear();
+      _preConnectPcmBuffer.addLast(
+        Uint8List.fromList(pcmChunk.sublist(dropFromChunk)),
+      );
+      _preConnectBufferedBytes = cap;
+      _logPreConnectOverflowOnce();
+      return;
+    }
+
+    _preConnectPcmBuffer.addLast(Uint8List.fromList(pcmChunk));
+    _preConnectBufferedBytes += pcmChunk.length;
+
+    bool droppedAny = false;
+    while (_preConnectBufferedBytes > cap && _preConnectPcmBuffer.isNotEmpty) {
+      final oldest = _preConnectPcmBuffer.removeFirst();
+      _preConnectBufferedBytes -= oldest.length;
+      _preConnectDroppedBytes += oldest.length;
+      droppedAny = true;
+    }
+    if (droppedAny) {
+      _logPreConnectOverflowOnce();
+    }
+  }
+
+  void _logPreConnectOverflowOnce() {
+    if (_preConnectOverflowLogged) return;
+    _preConnectOverflowLogged = true;
+    DiagnosticLogService.instance.warn(
+      'GeminiLive',
+      'Pre-connect PCM ring buffer reached ${_maxPreConnectBufferBytes}B cap; dropping oldest chunks while waiting for Live Proxy ready',
+    );
+  }
+
+  void _sendPcmFrame(Uint8List pcmBytes) {
+    if (_channel == null || !_isConnected || pcmBytes.isEmpty) return;
+    final frame = {
+      'audio': base64Encode(pcmBytes),
+      'mimeType': 'audio/pcm;rate=16000',
+    };
+
+    try {
+      _channel!.sink.add(jsonEncode(frame));
+      _lastAudioSentAt = DateTime.now();
+      _sentChunksCount++;
+      if (_sentChunksCount % 20 == 0) {
+        debugPrint('[GeminiLive] Streamed $_sentChunksCount audio chunks to proxy');
+      }
+    } catch (e) {
+      DiagnosticLogService.instance.warn('GeminiLive', 'Failed to send media chunk: $e');
+    }
+  }
+
+  void _flushPreConnectBuffer() {
+    if (_preConnectPcmBuffer.isEmpty || !_isConnected || _channel == null) {
+      return;
+    }
+
+    final totalBytes = _preConnectBufferedBytes;
+    final droppedBytes = _preConnectDroppedBytes;
+    final frameChunks = <Uint8List>[];
+    int frameBytes = 0;
+
+    void flushCurrentFrame() {
+      if (frameBytes == 0) return;
+      final combined = Uint8List(frameBytes);
+      int offset = 0;
+      for (final chunk in frameChunks) {
+        combined.setRange(offset, offset + chunk.length, chunk);
+        offset += chunk.length;
+      }
+      frameChunks.clear();
+      frameBytes = 0;
+      _sendPcmFrame(combined);
+    }
+
+    while (_preConnectPcmBuffer.isNotEmpty && _isConnected && _channel != null) {
+      final chunk = _preConnectPcmBuffer.removeFirst();
+      _preConnectBufferedBytes -= chunk.length;
+
+      if (chunk.length > _maxFlushFrameBytes) {
+        flushCurrentFrame();
+        int start = 0;
+        while (start < chunk.length && _isConnected && _channel != null) {
+          final end = (start + _maxFlushFrameBytes < chunk.length)
+              ? start + _maxFlushFrameBytes
+              : chunk.length;
+          _sendPcmFrame(Uint8List.sublistView(chunk, start, end));
+          start = end;
+        }
+        continue;
+      }
+
+      if (frameBytes + chunk.length > _maxFlushFrameBytes) {
+        flushCurrentFrame();
+      }
+      frameChunks.add(chunk);
+      frameBytes += chunk.length;
+    }
+
+    flushCurrentFrame();
+    _preConnectPcmBuffer.clear();
+    _preConnectBufferedBytes = 0;
+    _preConnectOverflowLogged = false;
+
+    DiagnosticLogService.instance.info(
+      'GeminiLive',
+      'Flushed $totalBytes pre-connect PCM bytes (dropped=$droppedBytes) after Live Proxy ready',
+    );
+  }
+
   void sendPcmChunk(Uint8List pcmChunk) {
-    if (_channel == null || !_isConnected) return;
+    if (pcmChunk.isEmpty) return;
+
+    if (_channel == null || !_isConnected) {
+      if (_state == LiveTranscriptionState.connecting ||
+          _state == LiveTranscriptionState.reconnecting) {
+        _enqueuePreConnectChunk(pcmChunk);
+      }
+      return;
+    }
 
     _pcmBuffer.add(pcmChunk);
     _bufferedBytes += pcmChunk.length;
@@ -590,22 +788,7 @@ class GeminiLiveService {
       }
       _pcmBuffer.clear();
       _bufferedBytes = 0;
-
-      final frame = {
-        'audio': base64Encode(combined),
-        'mimeType': 'audio/pcm;rate=16000',
-      };
-
-      try {
-        _channel!.sink.add(jsonEncode(frame));
-        _lastAudioSentAt = DateTime.now();
-        _sentChunksCount++;
-        if (_sentChunksCount % 20 == 0) {
-          debugPrint('[GeminiLive] Streamed $_sentChunksCount audio chunks to proxy');
-        }
-      } catch (e) {
-        DiagnosticLogService.instance.warn('GeminiLive', 'Failed to send media chunk: $e');
-      }
+      _sendPcmFrame(combined);
     }
   }
 
@@ -622,6 +805,7 @@ class GeminiLiveService {
     }
     _pcmBuffer.clear();
     _bufferedBytes = 0;
+    _clearPreConnectBuffer();
     _sentChunksCount = 0;
     _lastAudioSentAt = null;
     final oldSub = _sub;

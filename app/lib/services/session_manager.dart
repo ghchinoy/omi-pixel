@@ -123,9 +123,10 @@ class SessionManager with WidgetsBindingObserver {
   bool _lifecycleObserverRegistered = false;
   AppLifecycleState? _lastLifecycleState;
 
-  final GeminiLiveService _geminiLive = GeminiLiveService();
+  GeminiLiveService _geminiLive = GeminiLiveService();
   RecordingFileStore _fileStore = RecordingFileStore();
   SessionCacheStore _cacheStore = SessionCacheStore();
+  int _recordingGeneration = 0;
   static const Duration _audioHealthEmitInterval = Duration(milliseconds: 500);
   int _totalRecordedBytes = 0;
   int _receivedPacketCount = 0;
@@ -222,6 +223,16 @@ class SessionManager with WidgetsBindingObserver {
       if (u.sessionId == sessionId) return u;
     }
     return null;
+  }
+
+  @visibleForTesting
+  void setGeminiLiveForTesting(GeminiLiveService service) {
+    _geminiLive = service;
+  }
+
+  @visibleForTesting
+  void resetGeminiLiveForTesting() {
+    _geminiLive = GeminiLiveService();
   }
 
   @visibleForTesting
@@ -635,7 +646,40 @@ class SessionManager with WidgetsBindingObserver {
     }
   }
 
-  Future<bool> startRecording() async {
+  Future<void> _connectGeminiLiveInBackground({
+    required int generation,
+    required String cloudRunUrl,
+    required String sessionId,
+    required String language,
+    required String mode,
+  }) async {
+    await _geminiLive.connect(
+      cloudRunUrl: cloudRunUrl,
+      sessionId: sessionId,
+      language: language,
+      mode: mode,
+      autoReconnect: true,
+    );
+    if (!_isRecording || _recordingGeneration != generation) {
+      await _geminiLive.disconnect();
+    }
+  }
+
+  Future<void> _startForegroundServiceForGeneration(
+    int generation, {
+    Future<bool> Function()? startForegroundServiceFn,
+  }) async {
+    await (startForegroundServiceFn ?? startForegroundRecordingService)();
+    if (!_isRecording || _recordingGeneration != generation) {
+      await _stopForegroundServiceIfIdle();
+    }
+  }
+
+  Future<bool> startRecording({
+    @visibleForTesting Stream<List<int>> Function()? pcmAudioStreamProvider,
+    @visibleForTesting Future<Session?> Function(Session session)? createSessionFn,
+    @visibleForTesting Future<bool> Function()? startForegroundServiceFn,
+  }) async {
     if (_isRecording) return true;
 
     final device = BleService.instance.currentDevice;
@@ -643,6 +687,7 @@ class SessionManager with WidgetsBindingObserver {
       return false;
     }
 
+    final generation = ++_recordingGeneration;
     final sessionId = 'sess_${const Uuid().v4().substring(0, 8)}';
     final now = DateTime.now();
 
@@ -672,34 +717,18 @@ class SessionManager with WidgetsBindingObserver {
     _emitAudioHealth(bleConnected: true, stalled: false, force: true);
     _recordingStateController.add(true);
 
-    String batteryOptStatus = 'n/a';
-    if (Platform.isAndroid) {
-      try {
-        final ignoring = await FlutterForegroundTask.isIgnoringBatteryOptimizations;
-        batteryOptStatus = ignoring ? 'unrestricted' : 'restricted';
-      } catch (_) {
-        batteryOptStatus = 'unknown';
-      }
-    }
-    DiagnosticLogService.instance.info(
-      'SessionManager',
-      'Recording started: session=$sessionId device=${device.name}(${device.id})'
-          ' codec=${device.codec.name} battery=${device.batteryLevel}%'
-          ' mtu=${BleService.instance.negotiatedMtu}'
-          ' opusLoaded=${AudioDecoder.instance.isOpusLoaded}'
-          ' mode=${SettingsService.instance.liveTranscriptionMode}'
-          ' lang=${SettingsService.instance.preferredLanguage}'
-          ' batteryOpt=$batteryOptStatus'
-          ' lifecycle=${_currentLifecycleName()}',
-    );
-
     // Open on-device PCM file under ApplicationDocumentsDirectory for crash-safe streaming
+    // BEFORE launching background network/foreground work so capture starts immediately.
     try {
       await _fileStore.startPcmStream(sessionId);
     } catch (e) {
       final msg = 'Failed to open local recording file: $e';
       DiagnosticLogService.instance.error('SessionManager', msg);
       _warningController.add(msg);
+    }
+
+    if (!_isRecording || _recordingGeneration != generation) {
+      return false;
     }
 
     // Monitor BLE connection drops during recording
@@ -721,9 +750,10 @@ class SessionManager with WidgetsBindingObserver {
     });
 
     // 1. Notify Cloud Run of session start (non-blocking)
-    unawaited(ApiClient.instance.createSession(_activeSession!));
+    unawaited((createSessionFn ?? ApiClient.instance.createSession)(_activeSession!));
 
-    // 2. Start Gemini Transcribe Live 1 Streaming via Cloud Run proxy if configured
+    // 2. Start Gemini Transcribe Live 1 Streaming via Cloud Run proxy in background
+    // so recording start never stalls on token refresh or WebSocket handshake.
     await _geminiTranscriptSub?.cancel();
     _geminiTranscriptSub = null;
     await _geminiStateSub?.cancel();
@@ -736,6 +766,7 @@ class SessionManager with WidgetsBindingObserver {
     final cloudRunUrl = SettingsService.instance.cloudRunUrl;
     if (cloudRunUrl.isNotEmpty) {
       _geminiAuthErrorSub = _geminiLive.authErrorStream.listen((authErr) {
+        if (!_isRecording || _recordingGeneration != generation) return;
         _currentLiveAuthError = authErr;
         _liveAuthErrorController.add(authErr);
         if (authErr != null && authErr.isAuthBlocked) {
@@ -744,6 +775,7 @@ class SessionManager with WidgetsBindingObserver {
       });
 
       _geminiStateSub = _geminiLive.stateStream.listen((state) {
+        if (!_isRecording || _recordingGeneration != generation) return;
         _currentLiveTranscriptionState = state;
         _liveTranscriptionStateController.add(state);
         DiagnosticLogService.instance.info(
@@ -753,24 +785,24 @@ class SessionManager with WidgetsBindingObserver {
       });
 
       // Attach transcript listener unconditionally so reconnects stream captions immediately.
-      _geminiTranscriptSub = _geminiLive.transcriptStream.listen(_ingestTranscriptEvent);
+      _geminiTranscriptSub = _geminiLive.transcriptStream.listen((event) {
+        if (!_isRecording || _recordingGeneration != generation) return;
+        _ingestTranscriptEvent(event);
+      });
 
-      await _geminiLive.connect(
+      unawaited(_connectGeminiLiveInBackground(
+        generation: generation,
         cloudRunUrl: cloudRunUrl,
         sessionId: sessionId,
         language: SettingsService.instance.preferredLanguage,
         mode: SettingsService.instance.liveTranscriptionMode,
-        autoReconnect: true,
-      );
+      ));
     } else {
       _currentLiveTranscriptionState = LiveTranscriptionState.disabled;
       _liveTranscriptionStateController.add(LiveTranscriptionState.disabled);
     }
 
-    // 3. Start Foreground notification service so Android keeps BLE/WS alive in background
-    await startForegroundRecordingService();
-
-    // 4. Start timer & periodic audio stall detection
+    // 3. Start timer & periodic audio stall detection
     _durationTimer?.cancel();
     _durationTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
       _elapsedSeconds++;
@@ -786,15 +818,19 @@ class SessionManager with WidgetsBindingObserver {
       _evaluateAudioHealthTick();
     });
 
-    // 5. Subscribe to BLE Audio Stream
+    // 4. Subscribe to BLE Audio Stream immediately (PCM chunks buffer in
+    // GeminiLiveService's bounded ring buffer until the Live Proxy is ready)
     await _audioStreamSub?.cancel();
-    _audioStreamSub = BleService.instance.startPcmAudioStream().listen(
+    final audioStream = pcmAudioStreamProvider != null
+        ? pcmAudioStreamProvider()
+        : BleService.instance.startPcmAudioStream();
+    _audioStreamSub = audioStream.listen(
       (pcmBytes) {
         final chunk = Uint8List.fromList(pcmBytes);
         _fileStore.appendPcmChunk(chunk);
         _recordIncomingAudioPacket(chunk.length);
 
-        // Stream to Gemini Live
+        // Stream to Gemini Live (buffered while connecting, flushed on 'ready')
         _geminiLive.sendPcmChunk(chunk);
       },
       onError: (Object err, StackTrace st) {
@@ -818,6 +854,36 @@ class SessionManager with WidgetsBindingObserver {
         _warningController.add('Omi audio stream ended unexpectedly. Tap Finish to save captured audio.');
       },
     );
+
+    // 5. Start Foreground notification service & log battery telemetry without
+    // blocking UI navigation or local PCM capture.
+    unawaited(_startForegroundServiceForGeneration(
+      generation,
+      startForegroundServiceFn: startForegroundServiceFn,
+    ));
+
+    unawaited(() async {
+      String batteryOptStatus = 'n/a';
+      if (Platform.isAndroid) {
+        try {
+          final ignoring = await FlutterForegroundTask.isIgnoringBatteryOptimizations;
+          batteryOptStatus = ignoring ? 'unrestricted' : 'restricted';
+        } catch (_) {
+          batteryOptStatus = 'unknown';
+        }
+      }
+      DiagnosticLogService.instance.info(
+        'SessionManager',
+        'Recording started: session=$sessionId device=${device.name}(${device.id})'
+            ' codec=${device.codec.name} battery=${device.batteryLevel}%'
+            ' mtu=${BleService.instance.negotiatedMtu}'
+            ' opusLoaded=${AudioDecoder.instance.isOpusLoaded}'
+            ' mode=${SettingsService.instance.liveTranscriptionMode}'
+            ' lang=${SettingsService.instance.preferredLanguage}'
+            ' batteryOpt=$batteryOptStatus'
+            ' lifecycle=${_currentLifecycleName()}',
+      );
+    }());
 
     return true;
   }
@@ -986,6 +1052,7 @@ class SessionManager with WidgetsBindingObserver {
     );
     unawaited(DiagnosticLogService.instance.flush());
 
+    _recordingGeneration++;
     _isRecording = false;
     _recordingStateController.add(false);
     _durationTimer?.cancel();
@@ -999,6 +1066,10 @@ class SessionManager with WidgetsBindingObserver {
     _geminiTranscriptSub = null;
     await _geminiStateSub?.cancel();
     _geminiStateSub = null;
+    await _geminiAuthErrorSub?.cancel();
+    _geminiAuthErrorSub = null;
+    _currentLiveAuthError = null;
+    _liveAuthErrorController.add(null);
     await _geminiLive.disconnect();
     _currentLiveTranscriptionState = LiveTranscriptionState.disabled;
     _liveTranscriptionStateController.add(LiveTranscriptionState.disabled);

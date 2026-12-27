@@ -6,6 +6,7 @@ import 'package:http/http.dart' as http;
 import '../models/backend_access_status.dart';
 import '../models/segment.dart';
 import '../models/session.dart';
+import 'app_http_client.dart';
 import 'auth_service.dart';
 import 'backend_url_validator.dart';
 import 'diagnostic_log_service.dart';
@@ -29,6 +30,8 @@ class AudioUploadResult {
 class ApiClient {
   static final ApiClient instance = ApiClient._();
   ApiClient._();
+
+  http.Client get httpClient => AppHttpClient.instance;
 
   String get _baseUrl => SettingsService.instance.cloudRunUrl;
 
@@ -168,7 +171,7 @@ class ApiClient {
       });
       final postFn = httpPost ??
           (Uri u, {Map<String, String>? headers, Object? body}) =>
-              http.post(u, headers: headers, body: body);
+              httpClient.post(u, headers: headers, body: body);
 
       final resp = await _sendWithAuthRetry(
         'createSession',
@@ -263,8 +266,10 @@ class ApiClient {
     final getToken = tokenProvider ?? ({bool forceRefresh = false}) => AuthService.instance.getIdToken(forceRefresh: forceRefresh);
     final doSend = sendRequest ??
         (http.MultipartRequest req) async {
-          final streamedResp = await req.send().timeout(const Duration(minutes: 3));
-          return http.Response.fromStream(streamedResp).timeout(const Duration(minutes: 3));
+          final streamedResp =
+              await httpClient.send(req).timeout(const Duration(minutes: 3));
+          return http.Response.fromStream(streamedResp)
+              .timeout(const Duration(minutes: 3));
         };
 
     Future<http.Response> attempt({required bool forceRefresh}) async {
@@ -381,7 +386,7 @@ class ApiClient {
       );
       final getFn = httpGet ??
           (Uri u, {Map<String, String>? headers}) =>
-              http.get(u, headers: headers).timeout(const Duration(seconds: 10));
+              httpClient.get(u, headers: headers).timeout(const Duration(seconds: 10));
 
       final resp = await _sendWithAuthRetry(
         'listSessions',
@@ -454,7 +459,7 @@ class ApiClient {
       );
       final getFn = httpGet ??
           (Uri u, {Map<String, String>? headers}) =>
-              http.get(u, headers: headers).timeout(const Duration(seconds: 10));
+              httpClient.get(u, headers: headers).timeout(const Duration(seconds: 10));
 
       final resp = await _sendWithAuthRetry(
         'getSession($sessionId)',
@@ -557,7 +562,7 @@ class ApiClient {
       final body = jsonEncode(payload);
       final postFn = httpPost ??
           (Uri u, {Map<String, String>? headers, Object? body}) =>
-              http.post(u, headers: headers, body: body);
+              httpClient.post(u, headers: headers, body: body);
 
       final resp = await _sendWithAuthRetry(
         'saveSegments($sessionId)',
@@ -619,7 +624,7 @@ class ApiClient {
       );
       final postFn = httpPost ??
           (Uri u, {Map<String, String>? headers}) =>
-              http.post(u, headers: headers).timeout(const Duration(minutes: 3));
+              httpClient.post(u, headers: headers).timeout(const Duration(minutes: 3));
       final resp = await _sendWithAuthRetry(
         'reprocessSession($sessionId)',
         (headers) => postFn(url, headers: headers),
@@ -664,7 +669,7 @@ class ApiClient {
       );
       final deleteFn = httpDelete ??
           (Uri u, {Map<String, String>? headers}) =>
-              http.delete(u, headers: headers).timeout(const Duration(seconds: 15));
+              httpClient.delete(u, headers: headers).timeout(const Duration(seconds: 15));
       final resp = await _sendWithAuthRetry(
         'deleteSession($sessionId)',
         (headers) => deleteFn(url, headers: headers),

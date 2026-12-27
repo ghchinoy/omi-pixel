@@ -288,7 +288,8 @@ class AccessibleStatusBanner extends StatelessWidget {
                   else
                     Wrap(
                       spacing: 8,
-                      runSpacing: 6,
+                      runSpacing: 8,
+                      crossAxisAlignment: WrapCrossAlignment.center,
                       children: actions!,
                     ),
                 ],

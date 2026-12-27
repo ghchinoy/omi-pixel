@@ -8,6 +8,7 @@ import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 import 'package:http/http.dart' as http;
 
 import '../models/device.dart';
+import '../services/app_http_client.dart';
 import '../services/audio_decoder.dart';
 import '../services/auth_service.dart';
 import '../services/backend_url_validator.dart';
@@ -104,7 +105,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     try {
       final validation = BackendUrlValidator.validate(baseUrl);
       if (!validation.isValid || validation.normalizedUrl == null) return;
-      final getter = widget.httpGet ?? (u) => http.get(u).timeout(const Duration(seconds: 5));
+      final getter = widget.httpGet ??
+          (u) => AppHttpClient.instance.get(u).timeout(const Duration(seconds: 5));
       final resp = await getter(
         BackendUrlValidator.buildEndpointUri(validation.normalizedUrl!, '/api/health'),
       );
@@ -202,18 +204,32 @@ class _SettingsScreenState extends State<SettingsScreen> {
     if (mounted) setState(() {});
   }
 
-  String _formatBootstrapStatus(BackendBootstrapResult result) {
+  String _formatBootstrapStatus(
+    BackendBootstrapResult result, {
+    bool isReadOnlyProbe = false,
+    String? probedUrl,
+  }) {
     final verSuffix = result.backendVersion != null ? ' (v${result.backendVersion})' : '';
     if (!result.reachable) {
       return result.errorMessage ?? 'Connection failed';
     }
+    final needsSaveHint = isReadOnlyProbe &&
+        (probedUrl != SettingsService.instance.cloudRunUrl ||
+            result.authMode != AuthService.instance.authMode ||
+            (result.projectId != null &&
+                result.projectId != AuthService.instance.activeProjectId));
+    final saveHint = needsSaveHint ? ' • Tap Save Settings to apply' : '';
     switch (result.authMode) {
       case BackendAuthMode.localNoAuth:
-        return 'Backend reachable$verSuffix • Local No-Auth Mode (sign-in skipped)';
+        return isReadOnlyProbe
+            ? 'Backend reachable$verSuffix • Local No-Auth Mode detected$saveHint'
+            : 'Backend reachable$verSuffix • Local No-Auth Mode (sign-in skipped)';
       case BackendAuthMode.firebaseConfigured:
         final project = result.projectId != null ? ' (${result.projectId})' : '';
         final switchedPrefix = result.switchedBackend ? 'Switched backend • ' : '';
-        return '${switchedPrefix}Cloud Run reachable$verSuffix • Firebase configured$project';
+        return isReadOnlyProbe
+            ? 'Cloud Run reachable$verSuffix • Firebase detected$project$saveHint'
+            : '${switchedPrefix}Cloud Run reachable$verSuffix • Firebase configured$project';
       case BackendAuthMode.configurationError:
         return result.errorMessage ?? 'Backend reachable$verSuffix, but Firebase config failed';
       case BackendAuthMode.unconfigured:
@@ -348,15 +364,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
     });
 
     try {
-      final result = await AuthService.instance.bootstrapFromBackend(
+      final result = await AuthService.instance.probeBackend(
         normalizedUrl,
         httpGet: widget.httpGet,
-        initializeFirebase: widget.initializeFirebase,
       );
       if (!mounted) return;
       setState(() {
-        _backendVersion = result.backendVersion ?? _backendVersion;
-        _connectionStatusMessage = _formatBootstrapStatus(result);
+        if (normalizedUrl == SettingsService.instance.cloudRunUrl &&
+            result.backendVersion != null) {
+          _backendVersion = result.backendVersion;
+        }
+        _connectionStatusMessage = _formatBootstrapStatus(
+          result,
+          isReadOnlyProbe: true,
+          probedUrl: normalizedUrl,
+        );
         _connectionSuccess = result.isReady;
       });
     } catch (e) {
@@ -465,8 +487,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
             subtitle: Text(
               isError
                   ? (AuthService.instance.lastConfigError ??
-                      'Could not load Firebase config from backend. Verify your URL above and tap Test Connection.')
-                  : 'Enter your Cloud Run backend URL above and tap Test Connection or Save to configure Firebase automatically.',
+                      'Could not load Firebase config from backend. Verify your URL above and tap Save Settings.')
+                  : 'Enter your Cloud Run backend URL above and tap Save Settings to configure Firebase automatically.',
             ),
             trailing: const FilledButton(
               onPressed: null,

@@ -33,6 +33,7 @@ class HomeScreen extends StatefulWidget {
 }
 
 class _HomeScreenState extends State<HomeScreen> {
+  static final DateFormat _sessionDateFormat = DateFormat('MMM dd, HH:mm');
   bool _retryingUploads = false;
   bool _setupBannerDismissed = false;
   StreamSubscription<Session>? _diarizationDoneSub;
@@ -131,7 +132,6 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final lustrous = LustrousColors.of(context);
 
     return Scaffold(
       appBar: AppBar(
@@ -158,91 +158,121 @@ class _HomeScreenState extends State<HomeScreen> {
       ),
       body: RefreshIndicator(
         onRefresh: () => SessionManager.instance.refreshSessions(),
-        child: ListView(
-          padding: const EdgeInsets.all(16.0),
-          children: [
-            // Dismissible Setup Banner when backend URL is not configured
-            _buildSetupBanner(context),
+        child: CustomScrollView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          slivers: [
+            SliverPadding(
+              padding: const EdgeInsets.fromLTRB(16.0, 16.0, 16.0, 8.0),
+              sliver: SliverToBoxAdapter(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    // Dismissible Setup Banner when backend URL is not configured
+                    _buildSetupBanner(context),
 
-            // Device Status Card
-            _buildDeviceCard(context),
+                    // Device Status Card
+                    _buildDeviceCard(context),
 
-            const SizedBox(height: 16),
+                    const SizedBox(height: 16),
 
-            // Start Recording CTA
-            _buildRecordingCta(context),
+                    // Start Recording CTA & accessible Live Mode switcher
+                    _buildRecordingCta(context),
 
-            // Pending On-Device Audio Uploads Banner
-            _buildPendingUploadsCard(context),
+                    // Pending On-Device Audio Uploads Banner
+                    _buildPendingUploadsCard(context),
 
-            const SizedBox(height: 24),
+                    const SizedBox(height: 24),
 
-            // Auth / Allowlist Status Banner (Firebase mode only)
-            _buildAuthStatusBanner(context),
+                    // Auth / Allowlist Status Banner (Firebase mode only)
+                    _buildAuthStatusBanner(context),
 
-            // Recent Sessions Header
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                const Expanded(
-                  child: SemanticSectionHeading.titleMedium(
-                    'Recent Conversations',
-                    overflow: TextOverflow.ellipsis,
-                  ),
+                    // Recent Sessions Header
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        const Expanded(
+                          child: SemanticSectionHeading.titleMedium(
+                            'Recent Conversations',
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                        IconButton(
+                          icon: const Icon(Icons.refresh, size: 20),
+                          tooltip: 'Refresh conversations',
+                          onPressed: () => SessionManager.instance.refreshSessions(),
+                        ),
+                      ],
+                    ),
+                  ],
                 ),
-                IconButton(
-                  icon: const Icon(Icons.refresh, size: 20),
-                  tooltip: 'Refresh conversations',
-                  onPressed: () => SessionManager.instance.refreshSessions(),
-                ),
-              ],
+              ),
             ),
+            _buildSessionsSliver(context),
+          ],
+        ),
+      ),
+    );
+  }
 
-            const SizedBox(height: 8),
+  Widget _buildSessionsSliver(BuildContext context) {
+    final theme = Theme.of(context);
+    final lustrous = LustrousColors.of(context);
 
-            // Sessions Stream List
-            ValueListenableBuilder<String>(
-              valueListenable: SettingsService.instance.cloudRunUrlNotifier,
-              builder: (context, cloudRunUrl, _) {
-                return ValueListenableBuilder<BackendAuthMode>(
-                  valueListenable: AuthService.instance.authModeNotifier,
-                  builder: (context, authMode, _) {
-                    return StreamBuilder<BackendAccessStatus>(
-                      stream: SessionManager.instance.backendAccessStatusStream,
-                      initialData: SessionManager.instance.backendAccessStatus,
-                      builder: (context, accessSnap) {
-                        final accessStatus =
-                            accessSnap.data ?? const BackendAccessStatus.unknown();
-                        final isFirebaseMode = cloudRunUrl.isNotEmpty &&
-                            authMode == BackendAuthMode.firebaseConfigured;
-                        final isSignedOutInFirebase = isFirebaseMode &&
-                            !accessStatus.isAuthorized &&
-                            !AuthService.instance.isSignedIn;
-                        final authBlocked = isFirebaseMode &&
-                            (accessStatus.isAuthBlocked || isSignedOutInFirebase);
+    return ValueListenableBuilder<String>(
+      valueListenable: SettingsService.instance.cloudRunUrlNotifier,
+      builder: (context, cloudRunUrl, _) {
+        return ValueListenableBuilder<BackendAuthMode>(
+          valueListenable: AuthService.instance.authModeNotifier,
+          builder: (context, authMode, _) {
+            return StreamBuilder<BackendAccessStatus>(
+              stream: SessionManager.instance.backendAccessStatusStream,
+              initialData: SessionManager.instance.backendAccessStatus,
+              builder: (context, accessSnap) {
+                final accessStatus =
+                    accessSnap.data ?? const BackendAccessStatus.unknown();
+                final isFirebaseMode = cloudRunUrl.isNotEmpty &&
+                    authMode == BackendAuthMode.firebaseConfigured;
+                final isSignedOutInFirebase = isFirebaseMode &&
+                    !accessStatus.isAuthorized &&
+                    !AuthService.instance.isSignedIn;
+                final authBlocked = isFirebaseMode &&
+                    (accessStatus.isAuthBlocked || isSignedOutInFirebase);
 
-                        return StreamBuilder<Set<String>>(
-                          stream: SessionManager.instance.diarizingSessionsStream,
-                          initialData: SessionManager.instance.activeDiarizingSessions,
-                          builder: (context, _) {
-                            return StreamBuilder<List<Session>>(
-                              stream: SessionManager.instance.sessionsStream,
-                              initialData: SessionManager.instance.cachedSessions,
-                              builder: (context, snapshot) {
-                                final sessions = snapshot.data ?? [];
+                return StreamBuilder<Set<String>>(
+                  stream: SessionManager.instance.diarizingSessionsStream,
+                  initialData: SessionManager.instance.activeDiarizingSessions,
+                  builder: (context, diarizingSnap) {
+                    final activeDiarizingIds =
+                        diarizingSnap.data ?? const <String>{};
+                    return StreamBuilder<List<PendingAudioUpload>>(
+                      stream: SessionManager.instance.pendingUploadsStream,
+                      initialData: SessionManager.instance.pendingUploads,
+                      builder: (context, pendingSnap) {
+                        final pendingBySessionId = <String, PendingAudioUpload>{
+                          for (final upload in (pendingSnap.data ?? const <PendingAudioUpload>[]))
+                            upload.sessionId: upload,
+                        };
+                        return StreamBuilder<List<Session>>(
+                          stream: SessionManager.instance.sessionsStream,
+                          initialData: SessionManager.instance.cachedSessions,
+                          builder: (context, snapshot) {
+                            final sessions = snapshot.data ?? const <Session>[];
 
-                                if (sessions.isEmpty) {
-                                  final emptyTitle = authBlocked
-                                      ? (accessStatus.isForbidden
-                                          ? 'Account not yet authorized.'
-                                          : 'Sign in to load your conversations.')
-                                      : 'No conversations recorded yet.';
-                                  final emptySubtitle = authBlocked
-                                      ? (accessStatus.isForbidden
-                                          ? 'Authorize your account above, then tap Retry.'
-                                          : 'You can still record locally via BLE and sync after signing in.')
-                                      : 'Tap "Start Conversation" to record and diarize.';
-                                  return Container(
+                            if (sessions.isEmpty) {
+                              final emptyTitle = authBlocked
+                                  ? (accessStatus.isForbidden
+                                      ? 'Account not yet authorized.'
+                                      : 'Sign in to load your conversations.')
+                                  : 'No conversations recorded yet.';
+                              final emptySubtitle = authBlocked
+                                  ? (accessStatus.isForbidden
+                                      ? 'Authorize your account above, then tap Retry.'
+                                      : 'You can still record locally via BLE and sync after signing in.')
+                                  : 'Tap "Start Conversation" to record and diarize.';
+                              return SliverPadding(
+                                padding: const EdgeInsets.fromLTRB(16.0, 0.0, 16.0, 16.0),
+                                sliver: SliverToBoxAdapter(
+                                  child: Container(
                                     padding: const EdgeInsets.all(32.0),
                                     alignment: Alignment.center,
                                     child: Column(
@@ -268,13 +298,29 @@ class _HomeScreenState extends State<HomeScreen> {
                                         ),
                                       ],
                                     ),
-                                  );
-                                }
+                                  ),
+                                ),
+                              );
+                            }
 
-                                return Column(
-                                  children: sessions.map((s) => _buildSessionCard(context, s)).toList(),
-                                );
-                              },
+                            return SliverPadding(
+                              padding: const EdgeInsets.fromLTRB(16.0, 0.0, 16.0, 16.0),
+                              sliver: SliverList.builder(
+                                itemCount: sessions.length,
+                                itemBuilder: (context, index) {
+                                  final session = sessions[index];
+                                  final isActivelyDiarizing =
+                                      activeDiarizingIds.contains(session.id);
+                                  final hasPendingAudio = !isActivelyDiarizing &&
+                                      pendingBySessionId.containsKey(session.id);
+                                  return _buildSessionCard(
+                                    context,
+                                    session,
+                                    isActivelyDiarizing: isActivelyDiarizing,
+                                    hasPendingAudio: hasPendingAudio,
+                                  );
+                                },
+                              ),
                             );
                           },
                         );
@@ -283,10 +329,10 @@ class _HomeScreenState extends State<HomeScreen> {
                   },
                 );
               },
-            ),
-          ],
-        ),
-      ),
+            );
+          },
+        );
+      },
     );
   }
 
@@ -473,69 +519,45 @@ class _HomeScreenState extends State<HomeScreen> {
         final hasLegacyInvalidUrl = SettingsService.instance.hasInvalidStoredCloudRunUrl;
         return Padding(
           padding: const EdgeInsets.only(bottom: 12.0),
-          child: Card(
-            color: theme.colorScheme.primaryContainer.withValues(alpha: 0.45),
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(14),
-              side: BorderSide(color: theme.colorScheme.primary.withValues(alpha: 0.4)),
-            ),
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(12, 10, 6, 10),
-              child: Row(
-                children: [
-                  Icon(Icons.cloud_off_outlined, color: theme.colorScheme.primary, size: 22),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(
-                          hasLegacyInvalidUrl
-                              ? 'Backend URL requires HTTPS'
-                              : 'Backend not configured',
-                          style: theme.textTheme.titleSmall?.copyWith(
-                            fontWeight: FontWeight.bold,
-                            color: theme.colorScheme.onPrimaryContainer,
-                          ),
-                        ),
-                        Text(
-                          hasLegacyInvalidUrl
-                              ? 'Update your saved http:// URL to https:// to reconnect.'
-                              : 'Connect Cloud Run or local server to transcribe.',
-                          style: theme.textTheme.bodySmall?.copyWith(
-                            color: theme.colorScheme.onSurfaceVariant,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(width: 4),
-                  FilledButton.tonal(
-                    style: FilledButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                      minimumSize: Size.zero,
-                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    ),
-                    onPressed: () {
-                      Navigator.push(
-                        context,
-                        MaterialPageRoute(builder: (_) => const SetupWizardScreen()),
-                      );
-                    },
-                    child: const Text('Set Up'),
-                  ),
-                  IconButton(
-                    icon: Icon(Icons.close, size: 18, color: theme.colorScheme.onSurfaceVariant),
-                    tooltip: 'Dismiss setup banner',
-                    visualDensity: VisualDensity.compact,
-                    onPressed: () {
-                      setState(() => _setupBannerDismissed = true);
-                    },
-                  ),
-                ],
+          child: AccessibleStatusBanner(
+            tone: AccessibleStatusTone.info,
+            padding: const EdgeInsets.all(14.0),
+            borderRadius: BorderRadius.circular(14),
+            icon: Icons.cloud_off_outlined,
+            title: hasLegacyInvalidUrl
+                ? 'Backend URL requires HTTPS'
+                : 'Backend not configured',
+            message: hasLegacyInvalidUrl
+                ? 'Update your saved http:// URL to https:// to reconnect.'
+                : 'Connect Cloud Run or local server to transcribe.',
+            actions: [
+              FilledButton.tonal(
+                style: FilledButton.styleFrom(
+                  minimumSize: const Size(48, 48),
+                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                  tapTargetSize: MaterialTapTargetSize.padded,
+                ),
+                onPressed: () {
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute(builder: (_) => const SetupWizardScreen()),
+                  );
+                },
+                child: const Text('Set Up'),
               ),
-            ),
+              IconButton(
+                icon: Icon(Icons.close, size: 20, color: theme.colorScheme.onSurfaceVariant),
+                tooltip: 'Dismiss setup banner',
+                style: IconButton.styleFrom(
+                  minimumSize: const Size(48, 48),
+                  tapTargetSize: MaterialTapTargetSize.padded,
+                ),
+                constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+                onPressed: () {
+                  setState(() => _setupBannerDismissed = true);
+                },
+              ),
+            ],
           ),
         );
       },
@@ -853,6 +875,7 @@ class _HomeScreenState extends State<HomeScreen> {
           builder: (context, liveMode, _) {
             final modeLabel = liveMode == 'smart' ? 'Smart' : 'Verbatim';
             return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 LustrousActionButton(
                   minHeight: 56,
@@ -863,30 +886,29 @@ class _HomeScreenState extends State<HomeScreen> {
                   label: 'Start Conversation',
                   labelStyle: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
                 ),
-                const SizedBox(height: 6),
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 8.0),
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Icon(
-                        liveMode == 'smart' ? Icons.auto_fix_high : Icons.record_voice_over,
-                        size: 13,
-                        color: theme.colorScheme.onSurfaceVariant,
-                      ),
-                      const SizedBox(width: 5),
-                      Flexible(
-                        child: Text(
-                          'Mode: $modeLabel • Hold to switch',
-                          textAlign: TextAlign.center,
-                          softWrap: true,
-                          style: theme.textTheme.bodySmall?.copyWith(
-                            color: theme.colorScheme.onSurfaceVariant,
-                            fontSize: 12,
-                          ),
-                        ),
-                      ),
-                    ],
+                const SizedBox(height: 8),
+                OutlinedButton.icon(
+                  key: const Key('live_mode_switcher_button'),
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(0, 48),
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                    tapTargetSize: MaterialTapTargetSize.padded,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                  ),
+                  onPressed: _showLiveModePicker,
+                  icon: Icon(
+                    liveMode == 'smart' ? Icons.auto_fix_high : Icons.record_voice_over,
+                    size: 18,
+                  ),
+                  label: Semantics(
+                    hint: 'Switch between Verbatim and Smart live transcription modes',
+                    child: Text(
+                      'Live Mode: $modeLabel • Switch',
+                      textAlign: TextAlign.center,
+                      softWrap: true,
+                    ),
                   ),
                 ),
               ],
@@ -979,12 +1001,14 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  Widget _buildSessionCard(BuildContext context, Session session) {
+  Widget _buildSessionCard(
+    BuildContext context,
+    Session session, {
+    required bool isActivelyDiarizing,
+    required bool hasPendingAudio,
+  }) {
     final theme = Theme.of(context);
     final lustrous = LustrousColors.of(context);
-    final dateFormat = DateFormat('MMM dd, HH:mm');
-    final isActivelyDiarizing = SessionManager.instance.isDiarizing(session.id);
-    final hasPendingAudio = !isActivelyDiarizing && SessionManager.instance.hasPendingUpload(session.id);
 
     Color statusColor = theme.colorScheme.onSurfaceVariant;
     Color statusBg = theme.colorScheme.surfaceContainerHigh;
@@ -1106,7 +1130,7 @@ class _HomeScreenState extends State<HomeScreen> {
               Row(
                 children: [
                   Text(
-                    dateFormat.format(session.startedAt.toLocal()),
+                    _sessionDateFormat.format(session.startedAt.toLocal()),
                     style: TextStyle(color: theme.colorScheme.onSurfaceVariant, fontSize: 12),
                   ),
                   if (session.durationSeconds > 0) ...[

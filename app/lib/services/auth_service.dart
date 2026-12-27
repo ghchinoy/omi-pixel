@@ -8,6 +8,7 @@ import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../firebase_options.dart';
+import 'app_http_client.dart';
 import 'backend_url_validator.dart';
 
 /// Callback invoked when the active auth session or backend changes and
@@ -430,6 +431,123 @@ class AuthService {
     );
   }
 
+  /// Probes `<cloudRunUrl>/api/health` and `<cloudRunUrl>/api/client-config`
+  /// read-only WITHOUT signing out, mutating [authMode], initializing Firebase,
+  /// clearing cached sessions, or writing persisted preferences.
+  Future<BackendBootstrapResult> probeBackend(
+    String cloudRunUrl, {
+    Future<http.Response> Function(Uri uri)? httpGet,
+  }) async {
+    final validation = BackendUrlValidator.validate(cloudRunUrl);
+    if (!validation.isValid || validation.normalizedUrl == null) {
+      return BackendBootstrapResult(
+        reachable: false,
+        authMode: BackendAuthMode.unconfigured,
+        errorMessage: validation.errorMessage ?? 'Enter a valid https:// backend URL.',
+      );
+    }
+
+    final Uri healthUri;
+    final Uri configUri;
+    try {
+      healthUri = BackendUrlValidator.buildEndpointUri(
+        validation.normalizedUrl!,
+        '/api/health',
+      );
+      configUri = BackendUrlValidator.buildEndpointUri(
+        validation.normalizedUrl!,
+        '/api/client-config',
+      );
+    } catch (e) {
+      return BackendBootstrapResult(
+        reachable: false,
+        authMode: BackendAuthMode.unconfigured,
+        errorMessage: 'Invalid backend URL: $e',
+      );
+    }
+
+    final getter = httpGet ??
+        (u) => AppHttpClient.instance.get(u).timeout(const Duration(seconds: 6));
+
+    String? backendVersion;
+    try {
+      final healthResp = await getter(healthUri);
+      if (healthResp.statusCode != 200) {
+        return BackendBootstrapResult(
+          reachable: false,
+          authMode: BackendAuthMode.unconfigured,
+          errorMessage: 'Service returned HTTP ${healthResp.statusCode} on /api/health',
+        );
+      }
+      try {
+        final healthData = jsonDecode(healthResp.body);
+        if (healthData is Map<String, dynamic>) {
+          final ver = healthData['version'] as String?;
+          if (ver != null && ver.isNotEmpty) {
+            backendVersion = ver;
+          }
+        }
+      } catch (_) {}
+    } catch (e) {
+      return BackendBootstrapResult(
+        reachable: false,
+        authMode: BackendAuthMode.unconfigured,
+        errorMessage: 'Connection failed: $e',
+      );
+    }
+
+    try {
+      final configResp = await getter(configUri);
+      if (configResp.statusCode != 200) {
+        return BackendBootstrapResult(
+          reachable: true,
+          authMode: BackendAuthMode.configurationError,
+          backendVersion: backendVersion,
+          errorMessage: 'GET /api/client-config failed with HTTP ${configResp.statusCode}',
+        );
+      }
+      final payload = jsonDecode(configResp.body);
+      if (payload is! Map<String, dynamic>) {
+        return BackendBootstrapResult(
+          reachable: true,
+          authMode: BackendAuthMode.configurationError,
+          backendVersion: backendVersion,
+          errorMessage: 'Unexpected JSON response from /api/client-config',
+        );
+      }
+      final parsed = parseClientConfig(payload);
+      if (parsed.mode == BackendAuthMode.localNoAuth) {
+        return BackendBootstrapResult(
+          reachable: true,
+          authMode: BackendAuthMode.localNoAuth,
+          backendVersion: backendVersion,
+        );
+      }
+      if (parsed.mode == BackendAuthMode.firebaseConfigured &&
+          parsed.firebaseOptions != null) {
+        return BackendBootstrapResult(
+          reachable: true,
+          authMode: BackendAuthMode.firebaseConfigured,
+          backendVersion: backendVersion,
+          projectId: parsed.firebaseOptions!.projectId,
+        );
+      }
+      return BackendBootstrapResult(
+        reachable: true,
+        authMode: BackendAuthMode.configurationError,
+        backendVersion: backendVersion,
+        errorMessage: parsed.errorMessage ?? 'Invalid client configuration from backend.',
+      );
+    } catch (e) {
+      return BackendBootstrapResult(
+        reachable: true,
+        authMode: BackendAuthMode.configurationError,
+        backendVersion: backendVersion,
+        errorMessage: 'Failed to load backend auth config: $e',
+      );
+    }
+  }
+
   /// Verifies `<cloudRunUrl>/api/health` and fetches `<cloudRunUrl>/api/client-config`
   /// to configure Firebase or Local No-Auth Mode at runtime.
   ///
@@ -469,7 +587,8 @@ class AuthService {
       );
     }
 
-    final getter = httpGet ?? (u) => http.get(u).timeout(const Duration(seconds: 6));
+    final getter = httpGet ??
+        (u) => AppHttpClient.instance.get(u).timeout(const Duration(seconds: 6));
 
     String? backendVersion;
     try {
@@ -563,7 +682,8 @@ class AuthService {
         validation.normalizedUrl!,
         '/api/client-config',
       );
-      final resp = await (httpGet ?? (u) => http.get(u).timeout(const Duration(seconds: 6)))(uri);
+      final resp = await (httpGet ??
+          (u) => AppHttpClient.instance.get(u).timeout(const Duration(seconds: 6)))(uri);
       if (resp.statusCode != 200) {
         final err = 'GET /api/client-config failed: HTTP ${resp.statusCode}';
         debugPrint('[AuthService] $err');
@@ -671,7 +791,7 @@ class AuthService {
     }
     if (!_isAvailable || _authMode != BackendAuthMode.firebaseConfigured) {
       throw Exception(
-        'Firebase is not configured yet. Enter your Cloud Run URL in Settings and tap Test Connection or Save, or run make configure-firebase.',
+        'Firebase is not configured yet. Enter your Cloud Run URL in Settings and tap Save Settings, or run make configure-firebase.',
       );
     }
 

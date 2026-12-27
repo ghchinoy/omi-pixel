@@ -848,7 +848,7 @@ void main() {
       await tester.pump();
 
       expect(SettingsService.instance.liveTranscriptionMode, 'verbatim');
-      expect(find.text('Mode: Verbatim • Hold to switch'), findsOneWidget);
+      expect(find.text('Live Mode: Verbatim • Switch'), findsOneWidget);
 
       await tester.longPress(find.text('Start Conversation'));
       await tester.pumpAndSettle();
@@ -860,7 +860,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(SettingsService.instance.liveTranscriptionMode, 'smart');
-      expect(find.text('Mode: Smart • Hold to switch'), findsOneWidget);
+      expect(find.text('Live Mode: Smart • Switch'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
 
