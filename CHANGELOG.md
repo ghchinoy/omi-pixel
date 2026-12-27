@@ -8,6 +8,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.8] - 2026-12-27
+
+### Web Foundation & Lustrous Design System (`service/web/`)
+- **Upgraded `@ghchinoy/lustrous-lit` `0.3.1` → `0.6.1`**: Re-vendored `service/web/static/lustrous-lit-0.6.1.bundle.js` with live-verified SHA-384 SRI hashes for CDN font/theme stylesheets, updated `vendor-lustrous.sh` and `Makefile` defaults to `0.6.1`, and migrated `#dup-close-btn` to `variant="on-surface-variant"` `[omi-pixel-km0]`.
+- **Static Caching & Cold-Load Performance**: Added precomputed strong SHA-256 `ETag` + RFC 9110 `If-None-Match` (`304 Not Modified`) handling for embedded `/static/app.js` and `app.css` while preserving `Cache-Control: no-store` under `WEB_DEV_DIR`, added `defer` to Firebase compat SDK scripts, and added `<link rel="modulepreload">` for `/static/app.js` and the vendored Lustrous bundle `[omi-pixel-km0]`.
+- **Web Accessibility Polish**: Fixed WCAG 2.5.3 Label in Name on `.turn-play-btn` (`Play 0.0s – 14.2s`) and prevented keyboard focus loss when triggering deferred audio load buttons (`aria-disabled`/`aria-busy` + explicit focus handoff) `[omi-pixel-km0]`.
+
+### Flutter Companion Reliability, Performance & Accessibility (`app/`)
+- **Non-Blocking Recording Startup & Pre-Connect PCM Ring Buffer**: Decoupled `SessionManager.startRecording()` from Firebase token refresh and WebSocket handshakes so on-device PCM capture starts immediately while `GeminiLiveService` buffers up to 320 KB (~10s) of pre-connect PCM in a bounded FIFO ring buffer and cancels cleanly on mid-handshake stop `[omi-pixel-acd]`.
+- **Pooled Persistent HTTP Client**: Introduced shared `AppHttpClient.instance` and routed all `ApiClient` (including `MultipartRequest`), `AuthService`, and `SettingsScreen` HTTP traffic through it `[omi-pixel-acd]`.
+- **Read-Only `Test Connection` Probe**: Added `AuthService.probeBackend(...)` so tapping **Test Connection** in Settings inspects `/api/health` and `/api/client-config` without signing out, mutating active Firebase state, or clearing cached sessions until **Save Settings** is tapped `[omi-pixel-acd]`.
+- **Home Screen Virtualization & Touch-Target Accessibility**: Migrated `HomeScreen` to `CustomScrollView` + `SliverList.builder` with O(1) pending-upload map lookups, added a `>= 48dp` tap/TalkBack-accessible Live Mode switcher alongside long-press, and migrated the setup banner to `AccessibleStatusBanner` with `>= 48dp` targets and `>= 8dp` spacing at 1.0× and 2.0× text scaling `[omi-pixel-acd]`.
+
+### Backend Streaming & Error Persistence (`service/`)
+- **Temp-File Spooled WAV Uploads**: Added `StreamingAudioStore.UploadWAVReader` (`GCSStore` / `NoopAudioStore`) so `POST /api/sessions/{id}/audio` spools uploads to temp disk while streaming SHA-256 and skips passing raw bytes to Vertex AI when a `gs://` URI is present `[omi-pixel-du9]`.
+- **Sanitized Diarization Error Persistence**: Added `Session.ErrorMessage` and `sanitizeDiarizationFailure(err)` so failed async diarization records a clean, non-leaky cause (cleared on reprocess/completion) `[omi-pixel-du9]`.
+
+### Infrastructure & Makefile Hygiene (`Makefile`, `infra/`)
+- **Safe `.env` Loading & Override Precedence**: Added `infra/_env.sh` (`load_env_file` + `--make` emitter) across all `infra/*.sh` scripts to safely parse unquoted values like `FIRESTORE_DATABASE=(default)` without shell `source`/`eval`, enforced `CLI > shell env > infra/.env > defaults` Make precedence, isolated Android `DART_DEFINES` from Web Firebase keys, and added `infra/test-env-and-makefile.sh` `[omi-pixel-74h]`.
+
 ## [0.5.7] - 2026-12-25
 
 ### Performance & Models
@@ -257,7 +277,8 @@ _Initial release._
 - Audio playback cards with turn tap-to-seek synchronization on both mobile and web clients.
 - Infrastructure automation scripts (`infra/`) and top-level `Makefile`.
 
-[Unreleased]: https://github.com/ghchinoy/omi-pixel/compare/v0.5.7...HEAD
+[Unreleased]: https://github.com/ghchinoy/omi-pixel/compare/v0.5.8...HEAD
+[0.5.8]: https://github.com/ghchinoy/omi-pixel/compare/v0.5.7...v0.5.8
 [0.5.7]: https://github.com/ghchinoy/omi-pixel/compare/v0.5.6...v0.5.7
 [0.5.6]: https://github.com/ghchinoy/omi-pixel/compare/v0.5.5...v0.5.6
 [0.5.5]: https://github.com/ghchinoy/omi-pixel/compare/v0.5.4...v0.5.5
