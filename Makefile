@@ -4,9 +4,23 @@
 SHELL := /usr/bin/env bash
 .DEFAULT_GOAL := help
 
-# Load environment configuration if present
--include infra/.env
+# Load environment configuration safely if present.
+# Precedence: Make CLI override > Shell environment > infra/.env > Makefile defaults.
+_OMI_MK_DIR := $(dir $(lastword $(MAKEFILE_LIST)))
+OMI_ENV_FILE ?= $(_OMI_MK_DIR)infra/.env
+_OMI_HASH := \#
+_OMI_EMPTY :=
+define _OMI_NL
+
+
+endef
+ifneq ($(wildcard $(OMI_ENV_FILE)),)
+  _OMI_RS := $(shell printf '\036')
+  _OMI_ENV_RAW := $(shell bash "$(_OMI_MK_DIR)infra/_env.sh" --make "$(OMI_ENV_FILE)")
+  $(eval $(subst $(_OMI_RS),$(_OMI_NL),$(value _OMI_ENV_RAW)))
+endif
 export
+unexport _OMI_MK_DIR OMI_ENV_FILE _OMI_HASH _OMI_EMPTY _OMI_RS _OMI_NL _OMI_ENV_RAW
 
 GOOGLE_CLOUD_PROJECT ?= your-gcp-project-id
 GOOGLE_CLOUD_LOCATION ?= global
@@ -17,21 +31,26 @@ ifeq ($(strip $(GCS_BUCKET)),)
 endif
 FIREBASE_API_KEY ?=
 FIREBASE_APP_ID ?=
-FIREBASE_ANDROID_API_KEY ?= $(FIREBASE_API_KEY)
-ifeq ($(strip $(FIREBASE_ANDROID_API_KEY)),)
-  FIREBASE_ANDROID_API_KEY := $(FIREBASE_API_KEY)
-endif
-FIREBASE_ANDROID_APP_ID ?= $(FIREBASE_APP_ID)
-ifeq ($(strip $(FIREBASE_ANDROID_APP_ID)),)
-  FIREBASE_ANDROID_APP_ID := $(FIREBASE_APP_ID)
-endif
+FIREBASE_ANDROID_API_KEY ?=
+FIREBASE_ANDROID_APP_ID ?=
 FIREBASE_MESSAGING_SENDER_ID ?=
 PORT ?= 8080
 
-DART_DEFINES := --dart-define=FIREBASE_PROJECT_ID=$(GOOGLE_CLOUD_PROJECT) \
-	--dart-define=FIREBASE_API_KEY=$(FIREBASE_ANDROID_API_KEY) \
-	--dart-define=FIREBASE_APP_ID=$(FIREBASE_ANDROID_APP_ID) \
-	--dart-define=FIREBASE_MESSAGING_SENDER_ID=$(FIREBASE_MESSAGING_SENDER_ID)
+DART_DEFINES :=
+ifneq ($(strip $(FIREBASE_ANDROID_API_KEY)),)
+ifneq ($(strip $(FIREBASE_ANDROID_APP_ID)),)
+  DART_DEFINES := --dart-define=FIREBASE_API_KEY=$(FIREBASE_ANDROID_API_KEY) \
+    --dart-define=FIREBASE_APP_ID=$(FIREBASE_ANDROID_APP_ID)
+  ifneq ($(strip $(GOOGLE_CLOUD_PROJECT)),)
+  ifneq ($(strip $(GOOGLE_CLOUD_PROJECT)),your-gcp-project-id)
+    DART_DEFINES += --dart-define=FIREBASE_PROJECT_ID=$(GOOGLE_CLOUD_PROJECT)
+  endif
+  endif
+  ifneq ($(strip $(FIREBASE_MESSAGING_SENDER_ID)),)
+    DART_DEFINES += --dart-define=FIREBASE_MESSAGING_SENDER_ID=$(FIREBASE_MESSAGING_SENDER_ID)
+  endif
+endif
+endif
 
 .PHONY: help run-local run-local-noauth run-app adb-reverse configure-firebase sync-firebase-env doctor-app check-omi-firmware fetch-omi-firmware authorize deauthorize setup preflight deploy postflight release teardown test analyze build-apk install-apk icons vendor-lustrous clean
 
@@ -78,15 +97,15 @@ help:
 run-local:
 	@echo "==> Starting Omi-Pixel service on port $(PORT) (Project: $(GOOGLE_CLOUD_PROJECT), Auth: Enabled)..."
 	cd service && \
-	GOOGLE_CLOUD_PROJECT=$(GOOGLE_CLOUD_PROJECT) \
-	GOOGLE_CLOUD_LOCATION=$(GOOGLE_CLOUD_LOCATION) \
-	FIRESTORE_DATABASE=$(FIRESTORE_DATABASE) \
-	GCS_BUCKET=$(GCS_BUCKET) \
-	FIREBASE_API_KEY=$(FIREBASE_API_KEY) \
-	FIREBASE_APP_ID=$(FIREBASE_APP_ID) \
-	FIREBASE_MESSAGING_SENDER_ID=$(FIREBASE_MESSAGING_SENDER_ID) \
+	GOOGLE_CLOUD_PROJECT="$(GOOGLE_CLOUD_PROJECT)" \
+	GOOGLE_CLOUD_LOCATION="$(GOOGLE_CLOUD_LOCATION)" \
+	FIRESTORE_DATABASE="$(FIRESTORE_DATABASE)" \
+	GCS_BUCKET="$(GCS_BUCKET)" \
+	FIREBASE_API_KEY="$(FIREBASE_API_KEY)" \
+	FIREBASE_APP_ID="$(FIREBASE_APP_ID)" \
+	FIREBASE_MESSAGING_SENDER_ID="$(FIREBASE_MESSAGING_SENDER_ID)" \
 	AUTH_DISABLED=false \
-	PORT=$(PORT) \
+	PORT="$(PORT)" \
 	go run .
 
 ## run-local-noauth: Run Go backend locally in isolated offline mode (AUTH_DISABLED=true, in-memory stores)
@@ -96,7 +115,7 @@ run-local-noauth:
 	unset GOOGLE_CLOUD_PROJECT FIRESTORE_DATABASE GCS_BUCKET GOOGLE_APPLICATION_CREDENTIALS FIREBASE_API_KEY FIREBASE_APP_ID FIREBASE_MESSAGING_SENDER_ID FIREBASE_AUTH_DOMAIN FIREBASE_STORAGE_BUCKET && \
 	AUTH_DISABLED=true \
 	WEB_DEV_DIR="$${WEB_DEV_DIR-web/assets}" \
-	PORT=$(PORT) \
+	PORT="$(PORT)" \
 	go run .
 
 ## run-app: Run Flutter companion app on connected device/emulator
@@ -191,9 +210,9 @@ doctor-app:
 	@if [ -f app/android/app/google-services.json ]; then \
 		echo "✓ Firebase Android config found (app/android/app/google-services.json)"; \
 	elif [ -n "$(FIREBASE_ANDROID_API_KEY)" ] && [ -n "$(FIREBASE_ANDROID_APP_ID)" ]; then \
-		echo "✓ Firebase --dart-define keys loaded from infra/.env (note: run 'make configure-firebase' for Google Sign-In)"; \
+		echo "✓ Firebase Android --dart-define keys loaded (FIREBASE_ANDROID_API_KEY/APP_ID; note: run 'make configure-firebase' for google-services.json / Google Sign-In)"; \
 	else \
-		echo "! No Firebase Android config yet — offline builds still work; run 'make configure-firebase' to enable Google Sign-In"; \
+		echo "! No Firebase Android config yet (FIREBASE_ANDROID_API_KEY / FIREBASE_ANDROID_APP_ID unset) — offline builds still work; run 'make configure-firebase' to enable Google Sign-In"; \
 	fi
 	@if [ -f app/android/key.properties ]; then \
 		echo "✓ Release keystore configured (app/android/key.properties)"; \
@@ -228,10 +247,10 @@ icons:
 	@echo "==> Regenerating launcher icons..."
 	cd app && dart run flutter_launcher_icons
 
-## vendor-lustrous: Rebuild vendored @ghchinoy/lustrous-lit ES module bundle (LUSTROUS_VERSION=0.3.1)
+## vendor-lustrous: Rebuild vendored @ghchinoy/lustrous-lit ES module bundle (LUSTROUS_VERSION=0.6.0)
 vendor-lustrous:
-	@echo "==> Vendoring @ghchinoy/lustrous-lit@$(or $(LUSTROUS_VERSION),0.3.1)..."
-	@./service/web/vendor-lustrous.sh $(or $(LUSTROUS_VERSION),0.3.1)
+	@echo "==> Vendoring @ghchinoy/lustrous-lit@$(or $(LUSTROUS_VERSION),0.6.0)..."
+	@./service/web/vendor-lustrous.sh $(or $(LUSTROUS_VERSION),0.6.0)
 
 ## clean: Clean build artifacts
 clean:

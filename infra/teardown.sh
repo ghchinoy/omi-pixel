@@ -84,9 +84,11 @@ if ! command -v gcloud >/dev/null 2>&1; then
   exit 1
 fi
 
+# shellcheck source=infra/_env.sh
+source "${SCRIPT_DIR}/_env.sh"
+
 if [[ -f "${ENV_FILE}" ]]; then
-  # shellcheck disable=SC1090
-  source "${ENV_FILE}"
+  load_env_file "${ENV_FILE}"
 else
   echo "Error: ${ENV_FILE} not found. Please create it from .env.template first."
   exit 1
@@ -95,11 +97,7 @@ fi
 PROJECT_ID="${GOOGLE_CLOUD_PROJECT:-}"
 REGION="${GCP_REGION:-us-central1}"
 SERVICE="${SERVICE_NAME:-omi-pixel-service}"
-if declare -p FIRESTORE_DATABASE 2>/dev/null | grep -q 'declare -a' && [[ "${FIRESTORE_DATABASE[0]:-}" == "default" ]]; then
-  DATABASE="(default)"
-else
-  DATABASE="${FIRESTORE_DATABASE:-omi-pixel}"
-fi
+DATABASE="${FIRESTORE_DATABASE:-omi-pixel}"
 if [[ -z "${GCS_BUCKET:-}" || "${GCS_BUCKET}" == *"your-gcp-project-id"* ]]; then
   BUCKET="${PROJECT_ID}-omi-pixel-audio"
 else

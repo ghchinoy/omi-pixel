@@ -6,9 +6,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SERVICE_DIR="$(cd "${SCRIPT_DIR}/../service" && pwd)"
 ENV_FILE="${SCRIPT_DIR}/.env"
 
+# shellcheck source=infra/_env.sh
+source "${SCRIPT_DIR}/_env.sh"
+
 if [[ -f "${ENV_FILE}" ]]; then
-  # shellcheck disable=SC1090
-  source "${ENV_FILE}"
+  load_env_file "${ENV_FILE}"
 else
   echo "Error: ${ENV_FILE} not found. Please create it from .env.template and run setup.sh first."
   exit 1

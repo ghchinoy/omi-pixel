@@ -47,9 +47,11 @@ cleanup_temp_files() {
 }
 trap cleanup_temp_files EXIT
 
+# shellcheck source=infra/_env.sh
+source "${SCRIPT_DIR}/_env.sh"
+
 if [[ -f "${ENV_FILE}" ]]; then
-  # shellcheck disable=SC1090
-  source "${ENV_FILE}"
+  load_env_file "${ENV_FILE}"
 else
   echo "No .env found at ${ENV_FILE}. Copying from .env.template..."
   cp "${SCRIPT_DIR}/.env.template" "${ENV_FILE}"

@@ -33,9 +33,11 @@ echo "======================================"
 echo " Omi-Pixel Postflight Verification"
 echo "======================================"
 
+# shellcheck source=infra/_env.sh
+source "${SCRIPT_DIR}/_env.sh"
+
 if [[ -f "${ENV_FILE}" ]]; then
-  # shellcheck disable=SC1090
-  source "${ENV_FILE}"
+  load_env_file "${ENV_FILE}"
 fi
 
 PROJECT_ID="${GOOGLE_CLOUD_PROJECT:-}"

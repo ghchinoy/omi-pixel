@@ -55,8 +55,9 @@ if [[ ! -f "${ENV_FILE}" ]]; then
 fi
 pass ".env file present"
 
-# shellcheck disable=SC1090
-source "${ENV_FILE}"
+# shellcheck source=infra/_env.sh
+source "${SCRIPT_DIR}/_env.sh"
+load_env_file "${ENV_FILE}"
 
 PROJECT_ID="${GOOGLE_CLOUD_PROJECT:-}"
 REGION="${GCP_REGION:-us-central1}"
