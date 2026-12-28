@@ -343,11 +343,13 @@ audio {
   outline-offset: 2px;
 }
 #app-view:focus:not(:focus-visible),
-#app-view lustrous-text[heading="2"][tabindex="-1"]:focus:not(:focus-visible) {
+#app-view lustrous-text[heading="2"][tabindex="-1"]:focus:not(:focus-visible),
+#dup-dialog-title[tabindex="-1"]:focus:not(:focus-visible) {
   outline: none;
 }
 #app-view:focus-visible,
-#app-view lustrous-text[heading="2"][tabindex="-1"]:focus-visible {
+#app-view lustrous-text[heading="2"][tabindex="-1"]:focus-visible,
+#dup-dialog-title[tabindex="-1"]:focus-visible {
   outline: 2px solid var(--lustrous-color-primary, #60a5fa);
   outline-offset: 4px;
   border-radius: var(--lustrous-radius-s, 6px);

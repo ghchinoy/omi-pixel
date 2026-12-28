@@ -259,6 +259,25 @@ function focusElementSafe(el, options = { preventScroll: true }) {
   return false;
 }
 
+function isElementConnected(el) {
+  if (!el || el === document.body || el === document.documentElement) return false;
+  if (typeof el.isConnected === "boolean") {
+    return el.isConnected;
+  }
+  let cur = el;
+  while (cur && cur.parentElement) {
+    const parent = cur.parentElement;
+    if (Array.isArray(parent.children) && !parent.children.includes(cur)) {
+      return false;
+    }
+    cur = parent;
+  }
+  if (cur && cur.id && document.getElementById(cur.id) === cur) {
+    return true;
+  }
+  return Boolean(cur && (cur === document.body || cur === document.documentElement));
+}
+
 function queryFocusTarget(root, selector) {
   if (!selector) return null;
   if (selector.startsWith("#")) {
@@ -384,9 +403,9 @@ function restoreFocusDescriptor(root, descriptor, fallbackSelector = null) {
     if (focusElementSafe(target, focusOpts)) return true;
   } else if (descriptor.type === "session-card") {
     target = queryFocusTarget(root, '.session-card[data-session-id="' + escapeAttrValue(descriptor.sessionId) + '"]');
-    if (focusElementSafe(target, focusOpts)) return true;
+    if (target && !target.hidden && focusElementSafe(target, focusOpts)) return true;
     const cards = root && typeof root.querySelectorAll === "function"
-      ? Array.from(root.querySelectorAll(".session-card"))
+      ? Array.from(root.querySelectorAll(".session-card")).filter((c) => !c.hidden)
       : [];
     if (cards.length > 0) {
       const adjIdx = Math.min(Math.max(0, descriptor.index || 0), cards.length - 1);
@@ -503,10 +522,16 @@ let activePollTimer = null;
 let navigationToken = 0;
 let hasBootedAuth = false;
 let cachedSessions = [];
+let cachedSessionMeta = [];
+let cachedSessionsVersion = 0;
+let renderedSessionCardsVersion = -1;
+let renderedSessionCardsContainer = null;
+let renderedSessionCardEls = new Map();
 let cachedDuplicatePairs = [];
 let cachedDuplicateSessionIds = new Set();
 let activeSessionListSnapshot = "";
 let currentSearchQuery = "";
+let lastAppliedSearchQuery = null;
 let lastSessionStatuses = new Map();
 let lastDetailSessionStatus = { id: null, status: null };
 let resummarizePromptSessionId = null;
@@ -514,6 +539,9 @@ let resummarizeInFlightSessionId = null;
 let shareDialogTriggerEl = null;
 let shareDialogSessionId = null;
 let shareDialogInFlight = false;
+let lastDupCompareOpener = null;
+let dupCompareRequestId = 0;
+let dupCompareSuppressRestoreFocus = false;
 let activeSessionAudio = {
   sessionId: null,
   blobUrl: null,
@@ -727,6 +755,7 @@ async function signOut() {
   clearPollTimer();
   cleanupSessionAudio();
   cleanupDupBlobUrls();
+  closeDuplicateCompareModal({ restoreFocus: false });
   closeShareSessionModal();
   currentCaller = null;
   resummarizePromptSessionId = null;
@@ -851,6 +880,7 @@ function routeView(options = {}) {
   clearPollTimer();
   cleanupSessionAudio();
   cleanupDupBlobUrls();
+  closeDuplicateCompareModal({ restoreFocus: false });
   closeShareSessionModal();
   syncPrimaryNavState();
   if (!currentUser) return;
@@ -873,6 +903,45 @@ function statusBadgeTone(status) {
     case "recording": return "cobalt";
     default: return "default";
   }
+}
+
+function buildSessionDisplayMeta(sessions) {
+  const list = Array.isArray(sessions) ? sessions : [];
+  const metaList = new Array(list.length);
+  for (let i = 0; i < list.length; i++) {
+    const s = list[i];
+    const ts = s.started_at || s.created_at;
+    const dateStr = ts
+      ? new Date(ts).toLocaleDateString("en-US", {
+          month: "short",
+          day: "numeric",
+          hour: "2-digit",
+          minute: "2-digit",
+        })
+      : "-";
+    const durStr = s.duration_seconds > 0 ? Math.round(s.duration_seconds) + "s" : "";
+    metaList[i] = {
+      session: s,
+      id: s.id,
+      dateStr,
+      durStr,
+      searchTitle: (s.title || "").toLowerCase(),
+      searchSummary: (s.summary || "").toLowerCase(),
+      searchDevice: (s.device_id || "").toLowerCase(),
+      searchOwner: (s.owner_email || "").toLowerCase(),
+    };
+  }
+  return metaList;
+}
+
+function matchesSessionSearch(entry, normalizedQuery) {
+  if (!normalizedQuery) return true;
+  return (
+    entry.searchTitle.includes(normalizedQuery) ||
+    entry.searchSummary.includes(normalizedQuery) ||
+    entry.searchDevice.includes(normalizedQuery) ||
+    entry.searchOwner.includes(normalizedQuery)
+  );
 }
 
 // 5. Session List View
@@ -912,18 +981,21 @@ async function renderSessionList(silent = false, options = {}) {
     );
     const nextSnapshot = buildSessionListSnapshot(nextSessions, nextDuplicatePairs);
 
-    cachedSessions = nextSessions;
-    cachedDuplicatePairs = nextDuplicatePairs;
-    cachedDuplicateSessionIds = new Set();
-    for (const pair of cachedDuplicatePairs) {
-      cachedDuplicateSessionIds.add(pair.a.id);
-      cachedDuplicateSessionIds.add(pair.b.id);
-    }
-
     const hasMountedList = Boolean(document.getElementById("sessions-cards"));
     if (silent && hasMountedList && nextSnapshot === activeSessionListSnapshot) {
+      cachedSessions = nextSessions;
+      cachedDuplicatePairs = nextDuplicatePairs;
       activateView("Recorded Conversations", { moveFocus: false, announce: false, token });
     } else {
+      cachedSessions = nextSessions;
+      cachedSessionMeta = buildSessionDisplayMeta(cachedSessions);
+      cachedSessionsVersion += 1;
+      cachedDuplicatePairs = nextDuplicatePairs;
+      cachedDuplicateSessionIds = new Set();
+      for (const pair of cachedDuplicatePairs) {
+        cachedDuplicateSessionIds.add(pair.a.id);
+        cachedDuplicateSessionIds.add(pair.b.id);
+      }
       activeSessionListSnapshot = nextSnapshot;
       if (silent && hasMountedList) {
         renderDuplicatesBanner(cachedDuplicatePairs, { token });
@@ -994,57 +1066,184 @@ function paintSessionList(options = {}) {
     '</lustrous-flex>' +
     '</lustrous-flex>' +
     '<div id="duplicates-banner"></div>' +
+    '<div id="sessions-search-empty" hidden>' +
+    '<lustrous-box background="surface-container" border border-radius="l" padding="xl">' +
+    '<div class="centered-state">' +
+    '<lustrous-text id="sessions-search-empty-text" variant="body-medium" muted></lustrous-text>' +
+    '</div>' +
+    '</lustrous-box>' +
+    '</div>' +
     '<lustrous-flex id="sessions-cards" direction="column" gap="m"></lustrous-flex>' +
     '</lustrous-flex>';
 
   const searchEl = document.getElementById("session-search");
   if (searchEl) {
-    searchEl.addEventListener("input", (e) => {
-      currentSearchQuery = e.target.value || "";
+    const handleSearchChange = (nextValue) => {
+      currentSearchQuery = typeof nextValue === "string" ? nextValue : "";
       updateSessionCards({ announceSearch: true });
+    };
+    searchEl.addEventListener("input", (e) => {
+      handleSearchChange(e.target?.value || "");
     });
     searchEl.addEventListener("lustrous-search", (e) => {
-      currentSearchQuery = e.detail?.value || "";
-      updateSessionCards({ announceSearch: true });
+      handleSearchChange(e.detail?.value || "");
     });
     searchEl.addEventListener("lustrous-clear", () => {
-      currentSearchQuery = "";
-      updateSessionCards({ announceSearch: true });
+      handleSearchChange("");
     });
   }
   document.getElementById("refresh-list-btn")?.addEventListener("click", () =>
     renderSessionList(false, { focusSelector: "#refresh-list-btn" })
   );
   renderDuplicatesBanner(cachedDuplicatePairs, { token: options.token });
-  updateSessionCards({ announceSearch: !options.silent, token: options.token });
+  updateSessionCards({ announceSearch: !options.silent, token: options.token, forceRebuild: true });
 }
 
 function updateSessionCards(options = {}) {
   const container = document.getElementById("sessions-cards");
   const countEl = document.getElementById("sessions-count");
-  if (!container) return;
+  const emptySearchEl = document.getElementById("sessions-search-empty");
+  const emptySearchTextEl = document.getElementById("sessions-search-empty-text");
+  if (!container) return false;
 
-  const q = currentSearchQuery.trim().toLowerCase();
-  const filtered = q
-    ? cachedSessions.filter((s) =>
-        (s.title || "").toLowerCase().includes(q) ||
-        (s.summary || "").toLowerCase().includes(q) ||
-        (s.device_id || "").toLowerCase().includes(q) ||
-        (s.owner_email || "").toLowerCase().includes(q)
-      )
-    : cachedSessions;
+  if (
+    cachedSessionMeta.length !== cachedSessions.length ||
+    (cachedSessions.length > 0 && cachedSessionMeta[0]?.session !== cachedSessions[0])
+  ) {
+    cachedSessionMeta = buildSessionDisplayMeta(cachedSessions);
+    cachedSessionsVersion += 1;
+  }
 
-  const countText = filtered.length + " of " + cachedSessions.length + " session(s)";
+  const trimmedQuery = currentSearchQuery.trim();
+  const q = trimmedQuery.toLowerCase();
+  const needsRebuild =
+    Boolean(options.forceRebuild) ||
+    renderedSessionCardsContainer !== container ||
+    renderedSessionCardsVersion !== cachedSessionsVersion;
+
+  if (!needsRebuild && !options.forceFilter && q === lastAppliedSearchQuery) {
+    return false;
+  }
+
+  const totalCount = cachedSessionMeta.length;
+  let visibleCount = 0;
+
+  if (needsRebuild) {
+    const savedFocus = captureFocusDescriptor(container);
+    let cardsHtml = "";
+
+    if (totalCount === 0) {
+      cardsHtml =
+        '<lustrous-box background="surface-container" border border-radius="l" padding="2xl">' +
+        '<div class="centered-state">' +
+        '<lustrous-icon name="micOff" size="xl"></lustrous-icon>' +
+        '<lustrous-text variant="title-medium" heading="3">No recorded sessions yet</lustrous-text>' +
+        '<lustrous-text variant="body-medium" muted>Connect your Omi wearable on Pixel and record a conversation to review it here.</lustrous-text>' +
+        '</div>' +
+        '</lustrous-box>';
+    } else {
+      for (let i = 0; i < totalCount; i++) {
+        const entry = cachedSessionMeta[i];
+        const s = entry.session;
+        const matches = matchesSessionSearch(entry, q);
+        if (matches) visibleCount += 1;
+        const tone = statusBadgeTone(s.status);
+        const isSmart = s.transcription_mode === "smart" || Boolean(s.has_smart_transcript) || Boolean(s.smart_transcript);
+        const isShared = isSharedWithViewer(s);
+        cardsHtml +=
+          '<lustrous-pressable class="session-card" data-session-id="' + escapeHtml(s.id) + '" background="surface-bright" border border-radius="l" padding="l" shadow="1"' + (matches ? "" : " hidden") + '>' +
+          '<lustrous-flex direction="column" gap="s">' +
+          '<lustrous-flex align="center" justify="space-between" gap="m" wrap="wrap">' +
+          '<lustrous-text variant="title-medium" max-lines="1">' + escapeHtml(s.title || "Untitled Conversation") + '</lustrous-text>' +
+          '<lustrous-flex align="center" gap="xs" wrap="wrap">' +
+          (isShared ? '<lustrous-badge class="shared-badge" size="compact" tone="violet">SHARED</lustrous-badge>' : "") +
+          (cachedDuplicateSessionIds.has(s.id) ? '<lustrous-badge size="compact" tone="warning">DUPLICATE</lustrous-badge>' : "") +
+          (isSmart ? '<lustrous-badge size="compact" tone="cobalt">SMART</lustrous-badge>' : "") +
+          '<lustrous-badge size="compact" tone="' + tone + '">' + escapeHtml((s.status || "unknown").toUpperCase()) + '</lustrous-badge>' +
+          '</lustrous-flex>' +
+          '</lustrous-flex>' +
+          (s.summary
+            ? '<lustrous-text variant="body-medium" muted max-lines="2">' + escapeHtml(s.summary) + '</lustrous-text>'
+            : "") +
+          '<div class="meta-row">' +
+          '<span class="meta-item"><lustrous-icon name="clock" size="xs"></lustrous-icon>' + escapeHtml(entry.dateStr) + '</span>' +
+          (entry.durStr ? '<span class="meta-item">' + escapeHtml(entry.durStr) + '</span>' : "") +
+          (isShared ? '<span class="meta-item shared-by-meta"><lustrous-icon name="person" size="xs"></lustrous-icon><span class="shared-by-text" data-shared-session-id="' + escapeHtml(s.id) + '"></span></span>' : "") +
+          (s.device_id ? '<span class="meta-item"><lustrous-icon name="smartphone" size="xs"></lustrous-icon>' + escapeHtml(s.device_id) + '</span>' : "") +
+          (s.has_audio ? '<span class="meta-item"><lustrous-icon name="volumeUp" size="xs" tone="primary"></lustrous-icon>16kHz WAV</span>' : "") +
+          '</div>' +
+          '</lustrous-flex>' +
+          '</lustrous-pressable>';
+      }
+    }
+
+    container.innerHTML = cardsHtml;
+    const sessionById = new Map(cachedSessions.map((item) => [item.id, item]));
+    container.querySelectorAll(".shared-by-text").forEach((el) => {
+      const sid = el.getAttribute("data-shared-session-id");
+      const item = sid ? sessionById.get(sid) : null;
+      const ownerEmail = item && typeof item.owner_email === "string" ? item.owner_email.trim() : "";
+      el.textContent = ownerEmail ? "Shared by " + ownerEmail : "Shared conversation";
+    });
+    renderedSessionCardEls = new Map();
+    container.querySelectorAll(".session-card").forEach((card) => {
+      const sid = card.getAttribute("data-session-id");
+      if (sid) {
+        renderedSessionCardEls.set(sid, card);
+      }
+      card.addEventListener("click", () => {
+        if (sid) navigate("/sessions/" + sid);
+      });
+    });
+
+    renderedSessionCardsContainer = container;
+    renderedSessionCardsVersion = cachedSessionsVersion;
+
+    if (savedFocus) {
+      const focusToken = options.token !== undefined ? options.token : navigationToken;
+      requestAnimationFrame(() => {
+        if (!isCurrentNavigation(focusToken)) return;
+        const currentContainer = document.getElementById("sessions-cards");
+        if (!currentContainer) return;
+        restoreFocusDescriptor(currentContainer, savedFocus, "#refresh-list-btn");
+      });
+    }
+  } else {
+    for (let i = 0; i < totalCount; i++) {
+      const entry = cachedSessionMeta[i];
+      const matches = matchesSessionSearch(entry, q);
+      if (matches) visibleCount += 1;
+      const cardEl = renderedSessionCardEls.get(entry.id);
+      if (cardEl && cardEl.hidden !== !matches) {
+        cardEl.hidden = !matches;
+      }
+    }
+  }
+
+  const showEmptySearch = totalCount > 0 && visibleCount === 0;
+  if (container.hidden !== showEmptySearch) {
+    container.hidden = showEmptySearch;
+  }
+  if (emptySearchEl && emptySearchEl.hidden !== !showEmptySearch) {
+    emptySearchEl.hidden = !showEmptySearch;
+  }
+  if (showEmptySearch && emptySearchTextEl) {
+    emptySearchTextEl.textContent = 'No conversations match "' + trimmedQuery + '".';
+  }
+
+  const countText = visibleCount + " of " + totalCount + " session(s)";
   if (countEl) {
     countEl.textContent = countText;
   }
 
+  lastAppliedSearchQuery = q;
+
   if (options.announceSearch !== false) {
     let searchAnnouncement = countText;
-    if (cachedSessions.length === 0) {
+    if (totalCount === 0) {
       searchAnnouncement = countText + ". No recorded sessions yet.";
-    } else if (filtered.length === 0) {
-      searchAnnouncement = countText + '. No conversations match "' + currentSearchQuery + '".';
+    } else if (visibleCount === 0) {
+      searchAnnouncement = countText + '. No conversations match "' + trimmedQuery + '".';
     }
     announceStatus(searchAnnouncement, {
       debounceMs: 300,
@@ -1052,86 +1251,7 @@ function updateSessionCards(options = {}) {
     });
   }
 
-  let cardsHtml = "";
-  if (cachedSessions.length === 0) {
-    cardsHtml =
-      '<lustrous-box background="surface-container" border border-radius="l" padding="2xl">' +
-      '<div class="centered-state">' +
-      '<lustrous-icon name="micOff" size="xl"></lustrous-icon>' +
-      '<lustrous-text variant="title-medium" heading="3">No recorded sessions yet</lustrous-text>' +
-      '<lustrous-text variant="body-medium" muted>Connect your Omi wearable on Pixel and record a conversation to review it here.</lustrous-text>' +
-      '</div>' +
-      '</lustrous-box>';
-  } else if (filtered.length === 0) {
-    cardsHtml =
-      '<lustrous-box background="surface-container" border border-radius="l" padding="xl">' +
-      '<div class="centered-state">' +
-      '<lustrous-text variant="body-medium" muted>No conversations match "' + escapeHtml(currentSearchQuery) + '".</lustrous-text>' +
-      '</div>' +
-      '</lustrous-box>';
-  } else {
-    for (const s of filtered) {
-      const ts = s.started_at || s.created_at;
-      const dateStr = ts
-        ? new Date(ts).toLocaleDateString("en-US", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })
-        : "-";
-      const durStr = s.duration_seconds > 0 ? Math.round(s.duration_seconds) + "s" : "";
-      const tone = statusBadgeTone(s.status);
-
-      const isSmart = s.transcription_mode === "smart" || Boolean(s.has_smart_transcript) || Boolean(s.smart_transcript);
-      const isShared = isSharedWithViewer(s);
-      cardsHtml +=
-        '<lustrous-pressable class="session-card" data-session-id="' + escapeHtml(s.id) + '" background="surface-bright" border border-radius="l" padding="l" shadow="1">' +
-        '<lustrous-flex direction="column" gap="s">' +
-        '<lustrous-flex align="center" justify="space-between" gap="m" wrap="wrap">' +
-        '<lustrous-text variant="title-medium" max-lines="1">' + escapeHtml(s.title || "Untitled Conversation") + '</lustrous-text>' +
-        '<lustrous-flex align="center" gap="xs" wrap="wrap">' +
-        (isShared ? '<lustrous-badge class="shared-badge" size="compact" tone="violet">SHARED</lustrous-badge>' : "") +
-        (cachedDuplicateSessionIds.has(s.id) ? '<lustrous-badge size="compact" tone="warning">DUPLICATE</lustrous-badge>' : "") +
-        (isSmart ? '<lustrous-badge size="compact" tone="cobalt">SMART</lustrous-badge>' : "") +
-        '<lustrous-badge size="compact" tone="' + tone + '">' + escapeHtml((s.status || "unknown").toUpperCase()) + '</lustrous-badge>' +
-        '</lustrous-flex>' +
-        '</lustrous-flex>' +
-        (s.summary
-          ? '<lustrous-text variant="body-medium" muted max-lines="2">' + escapeHtml(s.summary) + '</lustrous-text>'
-          : "") +
-        '<div class="meta-row">' +
-        '<span class="meta-item"><lustrous-icon name="clock" size="xs"></lustrous-icon>' + escapeHtml(dateStr) + '</span>' +
-        (durStr ? '<span class="meta-item">' + escapeHtml(durStr) + '</span>' : "") +
-        (isShared ? '<span class="meta-item shared-by-meta"><lustrous-icon name="person" size="xs"></lustrous-icon><span class="shared-by-text" data-shared-session-id="' + escapeHtml(s.id) + '"></span></span>' : "") +
-        (s.device_id ? '<span class="meta-item"><lustrous-icon name="smartphone" size="xs"></lustrous-icon>' + escapeHtml(s.device_id) + '</span>' : "") +
-        (s.has_audio ? '<span class="meta-item"><lustrous-icon name="volumeUp" size="xs" tone="primary"></lustrous-icon>16kHz WAV</span>' : "") +
-        '</div>' +
-        '</lustrous-flex>' +
-        '</lustrous-pressable>';
-    }
-  }
-
-  const savedFocus = captureFocusDescriptor(container);
-  container.innerHTML = cardsHtml;
-  const sessionById = new Map(filtered.map((item) => [item.id, item]));
-  container.querySelectorAll(".shared-by-text").forEach((el) => {
-    const sid = el.getAttribute("data-shared-session-id");
-    const item = sid ? sessionById.get(sid) : null;
-    const ownerEmail = item && typeof item.owner_email === "string" ? item.owner_email.trim() : "";
-    el.textContent = ownerEmail ? "Shared by " + ownerEmail : "Shared conversation";
-  });
-  container.querySelectorAll(".session-card").forEach((card) => {
-    card.addEventListener("click", () => {
-      const sid = card.getAttribute("data-session-id");
-      if (sid) navigate("/sessions/" + sid);
-    });
-  });
-
-  if (savedFocus) {
-    const focusToken = options.token !== undefined ? options.token : navigationToken;
-    requestAnimationFrame(() => {
-      if (!isCurrentNavigation(focusToken)) return;
-      const currentContainer = document.getElementById("sessions-cards");
-      if (!currentContainer) return;
-      restoreFocusDescriptor(currentContainer, savedFocus, "#refresh-list-btn");
-    });
-  }
+  return true;
 }
 
 // 6. Session Detail View
@@ -1516,6 +1636,8 @@ async function resummarizeSession(sessionId) {
       return item;
     });
     if (updatedCache) {
+      cachedSessionMeta = buildSessionDisplayMeta(cachedSessions);
+      cachedSessionsVersion += 1;
       activeSessionListSnapshot = "";
     }
 
@@ -2424,6 +2546,8 @@ async function updateSessionSharing(sessionId, nextSharedWith, meta = {}) {
         ? Object.assign({}, item, { shared_with: updatedRecipients })
         : item
     );
+    cachedSessionMeta = buildSessionDisplayMeta(cachedSessions);
+    cachedSessionsVersion += 1;
 
     const statusMsg = meta.action === "remove"
       ? "Removed " + meta.targetEmail + " from shared list"
@@ -2765,7 +2889,7 @@ function renderDuplicatesBanner(pairs, options = {}) {
     btn.addEventListener("click", () => {
       const idx = Number(btn.getAttribute("data-pair-idx"));
       const pair = pairs[idx];
-      if (pair) openDuplicateCompareModal(pair.a.id, pair.b.id, pair.reason);
+      if (pair) openDuplicateCompareModal(pair.a.id, pair.b.id, pair.reason, btn);
     });
   });
 
@@ -2887,7 +3011,7 @@ function renderDuplicateDialogHeader(badgesHtml = "") {
   return (
     '<lustrous-flex align="center" justify="space-between" gap="s" wrap="wrap">' +
     '<lustrous-flex direction="column" gap="xs">' +
-    '<lustrous-text id="dup-dialog-title" variant="title-large" heading="2">Compare Duplicate Recordings</lustrous-text>' +
+    '<lustrous-text id="dup-dialog-title" variant="title-large" heading="2" tabindex="-1">Compare Duplicate Recordings</lustrous-text>' +
     badgesHtml +
     '</lustrous-flex>' +
     '<lustrous-button id="dup-close-btn" variant="on-surface-variant" size="s">Close</lustrous-button>' +
@@ -2895,33 +3019,146 @@ function renderDuplicateDialogHeader(badgesHtml = "") {
   );
 }
 
-async function openDuplicateCompareModal(idA, idB, reason) {
+function captureDupDialogFocusId(dialog) {
+  if (!dialog) return null;
+  const focused = resolveFocusedElementInRoot(dialog);
+  if (!focused) return null;
+  const focusId = typeof focused.getAttribute === "function" ? focused.getAttribute("data-focus-id") : null;
+  if (focusId) return focusId;
+  if (focused.id) return focused.id;
+  return null;
+}
+
+function focusDupCompareDialog(dialog, preferredFocusId = null) {
+  if (!dialog || !dialog.open) return false;
+  const focusOpts = { preventScroll: true };
+  if (preferredFocusId) {
+    const byId = document.getElementById(preferredFocusId);
+    const preferred =
+      (byId && typeof dialog.contains === "function" && dialog.contains(byId) ? byId : null) ||
+      queryFocusTarget(dialog, '[data-focus-id="' + escapeAttrValue(preferredFocusId) + '"]');
+    if (preferred && (typeof dialog.contains !== "function" || dialog.contains(preferred)) && focusElementSafe(preferred, focusOpts)) {
+      return true;
+    }
+  }
+  const titleEl = document.getElementById("dup-dialog-title") || queryFocusTarget(dialog, "#dup-dialog-title");
+  if (titleEl && focusElementSafe(titleEl, focusOpts)) {
+    return true;
+  }
+  const closeBtn = document.getElementById("dup-close-btn") || queryFocusTarget(dialog, "#dup-close-btn");
+  if (closeBtn && focusElementSafe(closeBtn, focusOpts)) {
+    return true;
+  }
+  return focusElementSafe(dialog, focusOpts);
+}
+
+function restoreDupCompareOpenerFocus() {
+  const opener = lastDupCompareOpener;
+  lastDupCompareOpener = null;
+  const focusOpts = { preventScroll: true };
+  if (opener && isElementConnected(opener) && focusElementSafe(opener, focusOpts)) {
+    return true;
+  }
+  const main = document.getElementById("app-view");
+  const fallbackCompareBtn = queryFocusTarget(main, ".compare-dup-btn");
+  if (fallbackCompareBtn && focusElementSafe(fallbackCompareBtn, focusOpts)) {
+    return true;
+  }
+  const fallbackHeading = queryFocusTarget(main, 'lustrous-text[heading="2"]');
+  if (fallbackHeading && focusElementSafe(fallbackHeading, focusOpts)) {
+    return true;
+  }
+  if (main && focusElementSafe(main, focusOpts)) {
+    return true;
+  }
+  return false;
+}
+
+function closeDuplicateCompareModal(options = {}) {
+  const dialog = document.getElementById("dup-compare-dialog");
+  if (!dialog) return;
+  if (options.restoreFocus === false) {
+    dupCompareSuppressRestoreFocus = true;
+  }
+  if (dialog.open && typeof dialog.close === "function") {
+    dialog.close();
+  } else {
+    dupCompareSuppressRestoreFocus = false;
+    if (options.restoreFocus === false) {
+      lastDupCompareOpener = null;
+    }
+  }
+}
+
+async function openDuplicateCompareModal(idA, idB, reason, openerEl = null) {
   const dialog = document.getElementById("dup-compare-dialog");
   const content = document.getElementById("dup-dialog-content");
   if (!dialog || !content) return;
 
+  if (!dialog.open) {
+    const active = document.activeElement;
+    if (active && active !== document.body && !isFocusInside(dialog)) {
+      lastDupCompareOpener = active;
+    } else if (openerEl && openerEl !== document.body) {
+      lastDupCompareOpener = openerEl;
+    } else {
+      lastDupCompareOpener = null;
+    }
+  }
+
+  dupCompareRequestId += 1;
+  const reqId = dupCompareRequestId;
+
   cleanupDupBlobUrls();
   clearModalLiveRegion();
   dialog.onclose = () => {
+    dupCompareRequestId += 1;
     cleanupDupBlobUrls();
     clearModalLiveRegion();
+    const suppress = dupCompareSuppressRestoreFocus;
+    dupCompareSuppressRestoreFocus = false;
+    if (suppress) {
+      lastDupCompareOpener = null;
+    } else {
+      restoreDupCompareOpenerFocus();
+    }
   };
-  if (!dialog.open) dialog.showModal();
 
+  if (!dialog.__dupEscapeBound) {
+    dialog.__dupEscapeBound = true;
+    dialog.addEventListener("keydown", (e) => {
+      if (e && e.key === "Escape" && dialog.open) {
+        if (typeof e.preventDefault === "function") e.preventDefault();
+        dialog.close();
+      }
+    });
+  }
+
+  // Render initial loading shell BEFORE calling showModal() so aria-labelledby and initial focus resolve immediately.
   content.innerHTML =
     '<div class="dup-dialog-inner">' +
     renderDuplicateDialogHeader() +
-    renderLoadingState("Loading recording details for comparison…") +
+    renderLoadingState("Loading recording details for comparison…", { announce: false }) +
     '</div>';
-  document.getElementById("dup-close-btn")?.addEventListener("click", () => dialog.close());
+  document.getElementById("dup-close-btn")?.addEventListener("click", () => closeDuplicateCompareModal());
+
+  if (!dialog.open && typeof dialog.showModal === "function") {
+    dialog.showModal();
+  }
+  announceStatus("Loading recording details for comparison…", { dedupeKey: "modal-compare-loading" });
+  focusDupCompareDialog(dialog);
 
   try {
     const [a, b] = await Promise.all([
       apiFetch("/api/sessions/" + idA),
       apiFetch("/api/sessions/" + idB),
     ]);
+    if (reqId !== dupCompareRequestId || !dialog.open) return;
     renderDuplicateCompareContent(dialog, a, b, reason);
   } catch (e) {
+    if (reqId !== dupCompareRequestId || !dialog.open) return;
+    const wasFocusInside = isFocusInside(dialog);
+    const prevFocusId = captureDupDialogFocusId(dialog);
     content.innerHTML =
       '<div class="dup-dialog-inner">' +
       renderDuplicateDialogHeader() +
@@ -2931,7 +3168,10 @@ async function openDuplicateCompareModal(idA, idB, reason) {
         message: "Failed to load comparison: " + e.message,
       }) +
       '</div>';
-    document.getElementById("dup-close-btn")?.addEventListener("click", () => dialog.close());
+    document.getElementById("dup-close-btn")?.addEventListener("click", () => closeDuplicateCompareModal());
+    if (dialog.open && (wasFocusInside || !document.activeElement || document.activeElement === document.body)) {
+      focusDupCompareDialog(dialog, prevFocusId);
+    }
   }
 }
 
@@ -2977,6 +3217,9 @@ function renderDuplicateCompareContent(dialog, a, b, reason) {
 
   const content = document.getElementById("dup-dialog-content");
   if (!content) return;
+  const wasFocusInside = isFocusInside(dialog);
+  const prevFocusId = captureDupDialogFocusId(dialog);
+
   const badgesHtml =
     '<lustrous-flex align="center" gap="xs" wrap="wrap">' +
     '<lustrous-badge tone="warning">' + escapeHtml(reason) + '</lustrous-badge>' +
@@ -3036,7 +3279,7 @@ function renderDuplicateCompareContent(dialog, a, b, reason) {
   }
   announceStatus("Comparison details ready.", { dedupeKey: "modal-compare-ready" });
 
-  document.getElementById("dup-close-btn")?.addEventListener("click", () => dialog.close());
+  document.getElementById("dup-close-btn")?.addEventListener("click", () => closeDuplicateCompareModal());
   document.getElementById("dup-keep-a-btn")?.addEventListener("click", () =>
     resolveDuplicatePair(dialog, [a.id], [b.id], "Kept Recording A and deleted Recording B.")
   );
@@ -3046,6 +3289,10 @@ function renderDuplicateCompareContent(dialog, a, b, reason) {
   document.getElementById("dup-keep-both-btn")?.addEventListener("click", () =>
     resolveDuplicatePair(dialog, [a.id, b.id], [], "Kept both recordings and dismissed duplicate warning.")
   );
+
+  if (dialog && dialog.open && (wasFocusInside || !document.activeElement || document.activeElement === document.body)) {
+    focusDupCompareDialog(dialog, prevFocusId);
+  }
 }
 
 async function resolveDuplicatePair(dialog, keepIds, deleteIds, successMsg) {

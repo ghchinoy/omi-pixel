@@ -195,7 +195,10 @@ function createSpaContext(initialSessions = []) {
       saveSpeakerLabel,
       activateView,
       openDuplicateCompareModal,
+      closeDuplicateCompareModal,
       renderDuplicateCompareContent,
+      getLastDupCompareOpener: () => lastDupCompareOpener,
+      updateSessionCards,
       resolveDuplicatePair,
       findDuplicatePairs: __origFindDuplicatePairs,
       getCachedDuplicatePairs: () => cachedDuplicatePairs,
@@ -1051,7 +1054,10 @@ function createDomSpaContext(options = {}) {
       loadAudioPlayer,
       seekAudio,
       openDuplicateCompareModal,
+      closeDuplicateCompareModal,
       renderDuplicateCompareContent,
+      getLastDupCompareOpener: () => lastDupCompareOpener,
+      updateSessionCards,
       captureFocusDescriptor,
       restoreFocusDescriptor,
       getActiveSessionAudio: () => activeSessionAudio,
@@ -4311,6 +4317,407 @@ func TestFailedDiarizationCauseBannerAndSanitization(t *testing.T) {
   assert.ok(viewerBanner, "viewer should still see failure cause banner");
   assert.equal(viewerBanner.getAttribute("primary-action"), null, "read-only viewer must not see Reprocess button");
   assert.equal(ctx.document.getElementById("session-failed-message").textContent, "Vertex AI returned <img src=x onerror=alert(1)> timeout");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+	runNodeScript(t, harness)
+}
+
+func TestDuplicateCompareModalKeyboardFocusLifecycle(t *testing.T) {
+	inlineScript := extractInlineScript(t)
+	harness := buildDomHarnessPrefix(inlineScript) + `
+(async () => {
+  const flush = () => new Promise((r) => setImmediate(r));
+
+  const sessions = [
+    {
+      id: "dup-a",
+      title: "Morning Sync A",
+      status: "completed",
+      started_at: "2026-06-01T09:00:00Z",
+      duration_seconds: 120,
+      audio_sha256: "hash-pair-1",
+      has_audio: true,
+    },
+    {
+      id: "dup-b",
+      title: "Morning Sync B",
+      status: "completed",
+      started_at: "2026-06-01T09:00:03Z",
+      duration_seconds: 118,
+      audio_sha256: "hash-pair-1",
+      has_audio: true,
+    },
+    {
+      id: "dup-c",
+      title: "Afternoon Sync A",
+      status: "completed",
+      started_at: "2026-06-01T14:00:00Z",
+      duration_seconds: 90,
+      audio_sha256: "hash-pair-2",
+      has_audio: false,
+    },
+    {
+      id: "dup-d",
+      title: "Afternoon Sync B",
+      status: "completed",
+      started_at: "2026-06-01T14:00:02Z",
+      duration_seconds: 90,
+      audio_sha256: "hash-pair-2",
+      has_audio: false,
+    },
+  ];
+
+  const ctx = createDomSpaContext({ sessions });
+  await ctx.spa.renderSessionList(false);
+
+  const dialog = ctx.document.getElementById("dup-compare-dialog");
+  const content = ctx.document.getElementById("dup-dialog-content");
+  const compareBtns = ctx.document.getElementById("duplicates-banner").querySelectorAll(".compare-dup-btn");
+  assert.equal(compareBtns.length, 2, "expected 2 duplicate compare trigger buttons");
+
+  // Wrap showModal to assert initial loading content is built BEFORE showModal() is called.
+  const origShowModal = dialog.showModal.bind(dialog);
+  let titlePresentBeforeShowModal = false;
+  let titleTabindexBeforeShowModal = null;
+  let closeBtnPresentBeforeShowModal = false;
+  dialog.showModal = function () {
+    const titleEl = content.querySelector("#dup-dialog-title");
+    const closeEl = content.querySelector("#dup-close-btn");
+    titlePresentBeforeShowModal = Boolean(titleEl);
+    titleTabindexBeforeShowModal = titleEl ? titleEl.getAttribute("tabindex") : null;
+    closeBtnPresentBeforeShowModal = Boolean(closeEl);
+    origShowModal();
+  };
+
+  let resolveFetchA = null;
+  let resolveFetchB = null;
+  let fetchMode = "pending";
+
+  ctx.setFetchImpl(async (url) => {
+    if (url === "/api/sessions") {
+      return { ok: true, status: 200, json: async () => sessions };
+    }
+    if (url === "/api/sessions/resolve-duplicate") {
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }
+    if (fetchMode === "error") {
+      return { ok: false, status: 500, text: async () => "internal failure" };
+    }
+    if (fetchMode === "pending") {
+      if (url === "/api/sessions/dup-a") {
+        return new Promise((r) => { resolveFetchA = r; });
+      }
+      if (url === "/api/sessions/dup-b") {
+        return new Promise((r) => { resolveFetchB = r; });
+      }
+    }
+    if (url === "/api/sessions/dup-a") {
+      return { ok: true, status: 200, json: async () => ({ ...sessions[0], segments: [] }) };
+    }
+    if (url === "/api/sessions/dup-b") {
+      return { ok: true, status: 200, json: async () => ({ ...sessions[1], segments: [] }) };
+    }
+    return { ok: true, status: 200, json: async () => [] };
+  });
+
+  // 1. Focus opener button and trigger modal open via click
+  const openerBtn1 = compareBtns[0];
+  openerBtn1.focus();
+  assert.equal(ctx.document.activeElement, openerBtn1);
+
+  openerBtn1.dispatchEvent("click", {});
+
+  assert.equal(dialog.open, true, "dialog must be open immediately");
+  assert.equal(titlePresentBeforeShowModal, true, "#dup-dialog-title must be rendered BEFORE dialog.showModal()");
+  assert.equal(titleTabindexBeforeShowModal, "-1", "#dup-dialog-title must have tabindex=\"-1\"");
+  assert.equal(closeBtnPresentBeforeShowModal, true, "#dup-close-btn must be rendered BEFORE dialog.showModal()");
+  assert.equal(ctx.document.activeElement.id, "dup-dialog-title", "opening modal must move focus deterministically to #dup-dialog-title");
+  assert.equal(dialog.contains(ctx.document.activeElement), true, "initial modal focus must be inside dialog");
+
+  // 2. Loading -> Loaded transition preserves focus inside dialog (never document.body)
+  resolveFetchA({ ok: true, status: 200, json: async () => ({ ...sessions[0], segments: [] }) });
+  resolveFetchB({ ok: true, status: 200, json: async () => ({ ...sessions[1], segments: [] }) });
+  await flush();
+  await flush();
+
+  assert.notEqual(ctx.document.activeElement, ctx.document.body, "loading -> loaded transition must NEVER drop focus to document.body");
+  assert.equal(dialog.contains(ctx.document.activeElement), true, "focus must remain inside dialog after loaded content renders");
+  assert.equal(ctx.document.activeElement.id, "dup-dialog-title", "focus should land on #dup-dialog-title after loaded content renders");
+
+  // 3. Close button restores focus to triggering opener and clears lastDupCompareOpener
+  const loadedCloseBtn = ctx.document.getElementById("dup-close-btn");
+  assert.ok(loadedCloseBtn);
+  loadedCloseBtn.dispatchEvent("click", {});
+  assert.equal(dialog.open, false);
+  assert.equal(ctx.document.activeElement, openerBtn1, "Close button must restore focus to triggering opener button");
+  assert.equal(ctx.spa.getLastDupCompareOpener(), null, "lastDupCompareOpener must be cleared on close");
+
+  // 4. User tabs to #dup-close-btn during loading -> loaded transition preserves focus on #dup-close-btn
+  fetchMode = "pending";
+  const openerBtn2 = compareBtns[1];
+  openerBtn2.focus();
+  const openRun2 = ctx.spa.openDuplicateCompareModal("dup-a", "dup-b", "Exact duplicate audio");
+  const loadingCloseBtn = ctx.document.getElementById("dup-close-btn");
+  loadingCloseBtn.focus();
+  assert.equal(ctx.document.activeElement, loadingCloseBtn);
+
+  resolveFetchA({ ok: true, status: 200, json: async () => ({ ...sessions[0], segments: [] }) });
+  resolveFetchB({ ok: true, status: 200, json: async () => ({ ...sessions[1], segments: [] }) });
+  await openRun2;
+
+  assert.notEqual(ctx.document.activeElement, ctx.document.body, "loading -> loaded must not drop focus from #dup-close-btn to body");
+  assert.equal(ctx.document.activeElement.id, "dup-close-btn", "focus on matching interactive control (#dup-close-btn) should be preserved across loading -> loaded");
+
+  // 5. Escape key closes dialog and restores focus to openerBtn2
+  dialog.dispatchEvent("keydown", { key: "Escape", preventDefault() {} });
+  assert.equal(dialog.open, false, "Escape must close #dup-compare-dialog");
+  assert.equal(ctx.document.activeElement, openerBtn2, "Escape must restore focus to triggering opener button");
+  assert.equal(ctx.spa.getLastDupCompareOpener(), null);
+
+  // 6. Loading -> Error transition keeps focus inside dialog (never document.body)
+  fetchMode = "error";
+  openerBtn1.focus();
+  await ctx.spa.openDuplicateCompareModal("dup-a", "dup-b", "Exact duplicate audio");
+  assert.equal(dialog.open, true);
+  assert.notEqual(ctx.document.activeElement, ctx.document.body, "error state must not drop focus to document.body");
+  assert.equal(dialog.contains(ctx.document.activeElement), true, "error state must keep focus inside dialog");
+  assert.equal(ctx.document.activeElement.id, "dup-dialog-title");
+  ctx.document.getElementById("dup-close-btn").dispatchEvent("click", {});
+  assert.equal(ctx.document.activeElement, openerBtn1, "closing error state must restore focus to opener");
+
+  // 7. Detached opener fallback: if opener is removed from DOM before close, fall back to connected heading/control (never body)
+  fetchMode = "resolved";
+  openerBtn1.focus();
+  await ctx.spa.openDuplicateCompareModal("dup-a", "dup-b", "Exact duplicate audio");
+  assert.equal(dialog.open, true);
+  // Detach opener by clearing #duplicates-banner while modal is open
+  ctx.document.getElementById("duplicates-banner").innerHTML = "";
+  dialog.dispatchEvent("keydown", { key: "Escape", preventDefault() {} });
+  assert.equal(dialog.open, false);
+  assert.notEqual(ctx.document.activeElement, openerBtn1, "must not focus detached opener");
+  assert.notEqual(ctx.document.activeElement, ctx.document.body, "must not drop focus to document.body when opener is detached");
+  assert.equal(ctx.document.activeElement.tagName, "LUSTROUS-TEXT");
+  assert.equal(ctx.document.activeElement.getAttribute("heading"), "2", "detached opener must fall back to list heading=\"2\"");
+  assert.equal(ctx.spa.getLastDupCompareOpener(), null);
+
+  // 8. Closing modal while fetch is still in-flight ignores stale resolution and preserves opener focus
+  await ctx.spa.renderSessionList(false);
+  const freshOpener = ctx.document.getElementById("duplicates-banner").querySelector(".compare-dup-btn");
+  fetchMode = "pending";
+  freshOpener.focus();
+  const cancelledRun = ctx.spa.openDuplicateCompareModal("dup-a", "dup-b", "Exact duplicate audio");
+  ctx.document.getElementById("dup-close-btn").dispatchEvent("click", {});
+  assert.equal(dialog.open, false);
+  assert.equal(ctx.document.activeElement, freshOpener);
+  resolveFetchA({ ok: true, status: 200, json: async () => ({ ...sessions[0], segments: [] }) });
+  resolveFetchB({ ok: true, status: 200, json: async () => ({ ...sessions[1], segments: [] }) });
+  await cancelledRun;
+  assert.equal(dialog.open, false, "stale fetch resolution must not reopen closed dialog");
+  assert.equal(ctx.document.activeElement, freshOpener, "stale fetch resolution must not steal focus from opener");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+	runNodeScript(t, harness)
+}
+
+func TestSessionSearchKeystrokeFreeFilteringAndClearDedup(t *testing.T) {
+	inlineScript := extractInlineScript(t)
+	harness := buildDomHarnessPrefix(inlineScript) + `
+(async () => {
+  const sessions = [
+    {
+      id: "s1",
+      title: "Alpha Standup",
+      summary: "Morning triage and roadmap",
+      device_id: "pixel-9-pro",
+      owner_email: "alice@example.com",
+      status: "completed",
+      started_at: "2026-06-01T09:00:00Z",
+      duration_seconds: 120,
+      has_audio: true,
+    },
+    {
+      id: "s2",
+      title: "Beta Retro",
+      summary: "Sprint retrospective notes",
+      device_id: "pixel-8",
+      owner_email: "bob@example.com",
+      status: "completed",
+      started_at: "2026-06-01T10:30:00Z",
+      duration_seconds: 240,
+      has_audio: false,
+    },
+    {
+      id: "s3",
+      title: "Design Critique",
+      summary: "Alpha mockups review",
+      device_id: "omi-cv1",
+      owner_email: "carol@example.com",
+      status: "completed",
+      started_at: "2026-06-01T14:00:00Z",
+      duration_seconds: 95,
+      has_audio: true,
+    },
+  ];
+
+  // Instrument Date.prototype.toLocaleDateString to verify zero per-keystroke date formatting.
+  let localeDateCalls = 0;
+  const origToLocaleDateString = Date.prototype.toLocaleDateString;
+  Date.prototype.toLocaleDateString = function (...args) {
+    localeDateCalls += 1;
+    return origToLocaleDateString.apply(this, args);
+  };
+
+  try {
+    const ctx = createDomSpaContext({ sessions });
+    await ctx.spa.renderSessionList(false);
+
+    const cardsEl = ctx.document.getElementById("sessions-cards");
+    const countEl = ctx.document.getElementById("sessions-count");
+    const emptyEl = ctx.document.getElementById("sessions-search-empty");
+    const emptyTextEl = ctx.document.getElementById("sessions-search-empty-text");
+    const searchEl = ctx.document.getElementById("session-search");
+
+    assert.equal(localeDateCalls, sessions.length, "initial load must format each session date exactly once");
+    assert.equal(countEl.textContent, "3 of 3 session(s)");
+    assert.equal(emptyEl.hidden, true);
+    assert.equal(cardsEl.hidden, false);
+
+    // Capture exact DOM node references and initial innerHTML write count.
+    const cardBefore1 = cardsEl.querySelector('.session-card[data-session-id="s1"]');
+    const cardBefore2 = cardsEl.querySelector('.session-card[data-session-id="s2"]');
+    const cardBefore3 = cardsEl.querySelector('.session-card[data-session-id="s3"]');
+    assert.ok(cardBefore1 && cardBefore2 && cardBefore3, "expected all 3 session cards mounted");
+    const initialWrites = cardsEl.innerHTMLWrites;
+
+    // 1. Typing queries toggles hidden attribute WITHOUT recreating DOM nodes or formatting dates.
+    searchEl.dispatchEvent("input", { target: { value: "a" } });
+    searchEl.dispatchEvent("input", { target: { value: "al" } });
+    searchEl.dispatchEvent("input", { target: { value: "Alpha" } });
+
+    assert.equal(cardsEl.innerHTMLWrites, initialWrites, "search keystrokes must NEVER rewrite #sessions-cards innerHTML");
+    assert.equal(localeDateCalls, sessions.length, "search keystrokes must NEVER reformat dates");
+    assert.equal(cardsEl.querySelector('.session-card[data-session-id="s1"]'), cardBefore1, "s1 card DOM node identity must be preserved");
+    assert.equal(cardsEl.querySelector('.session-card[data-session-id="s2"]'), cardBefore2, "s2 card DOM node identity must be preserved");
+    assert.equal(cardsEl.querySelector('.session-card[data-session-id="s3"]'), cardBefore3, "s3 card DOM node identity must be preserved");
+
+    // "Alpha" matches s1 (title) and s3 (summary), hides s2.
+    assert.equal(cardBefore1.hidden, false);
+    assert.equal(cardBefore2.hidden, true);
+    assert.equal(cardBefore3.hidden, false);
+    assert.equal(cardBefore2.getAttribute("style"), null, "card hiding must use hidden attribute, NOT inline style");
+    assert.equal(emptyEl.hidden, true);
+    assert.equal(cardsEl.hidden, false);
+    assert.equal(countEl.textContent, "2 of 3 session(s)");
+
+    // Match by device_id and owner_email
+    searchEl.dispatchEvent("input", { target: { value: "pixel-8" } });
+    assert.equal(cardBefore1.hidden, true);
+    assert.equal(cardBefore2.hidden, false);
+    assert.equal(cardBefore3.hidden, true);
+    assert.equal(countEl.textContent, "1 of 3 session(s)");
+
+    searchEl.dispatchEvent("input", { target: { value: "CAROL@example.com" } });
+    assert.equal(cardBefore1.hidden, true);
+    assert.equal(cardBefore2.hidden, true);
+    assert.equal(cardBefore3.hidden, false);
+    assert.equal(countEl.textContent, "1 of 3 session(s)");
+
+    // 2. Non-matching query toggles empty-search notice cleanly with safe textContent and hides all cards without rebuilding.
+    const xssQuery = "<img src=x onerror=alert(1)>";
+    searchEl.dispatchEvent("input", { target: { value: xssQuery } });
+    assert.equal(cardsEl.innerHTMLWrites, initialWrites, "zero-match search must not wipe #sessions-cards");
+    assert.equal(cardBefore1.hidden, true);
+    assert.equal(cardBefore2.hidden, true);
+    assert.equal(cardBefore3.hidden, true);
+    assert.equal(cardsEl.hidden, true);
+    assert.equal(emptyEl.hidden, false, "empty-search notice must be visible when 0 cards match");
+    assert.equal(emptyEl.getAttribute("style"), null, "empty-search notice must use hidden attribute, NOT inline style");
+    assert.equal(emptyTextEl.textContent, 'No conversations match "' + xssQuery + '".');
+    assert.equal(countEl.textContent, "0 of 3 session(s)");
+
+    // 3. Clearing search restores all cards (same DOM nodes!) and deduplicates back-to-back clear events.
+    let countTextWrites = 0;
+    let countTextVal = countEl.textContent;
+    Object.defineProperty(countEl, "textContent", {
+      get() { return countTextVal; },
+      set(v) { countTextWrites += 1; countTextVal = v; },
+      configurable: true,
+    });
+
+    searchEl.dispatchEvent("input", { target: { value: "" } });
+    assert.equal(cardsEl.innerHTMLWrites, initialWrites, "clearing search must not rewrite #sessions-cards");
+    assert.equal(countTextWrites, 1, "first clear event should update count once");
+    assert.equal(countEl.textContent, "3 of 3 session(s)");
+    assert.equal(emptyEl.hidden, true);
+    assert.equal(cardsEl.hidden, false);
+    assert.equal(cardBefore1.hidden, false);
+    assert.equal(cardBefore2.hidden, false);
+    assert.equal(cardBefore3.hidden, false);
+
+    // Back-to-back lustrous-clear & lustrous-search with same normalized empty query must be immediate no-ops.
+    searchEl.dispatchEvent("lustrous-clear", {});
+    searchEl.dispatchEvent("lustrous-search", { detail: { value: "   " } });
+    searchEl.dispatchEvent("input", { target: { value: "" } });
+    assert.equal(countTextWrites, 1, "duplicate back-to-back clear events must be immediate no-ops");
+
+    // Duplicate non-empty query (input + lustrous-search with same normalized value) must also be a no-op.
+    searchEl.dispatchEvent("input", { target: { value: "Beta" } });
+    assert.equal(countTextWrites, 2);
+    searchEl.dispatchEvent("lustrous-search", { detail: { value: "  beta  " } });
+    assert.equal(countTextWrites, 2, "duplicate lustrous-search with same normalized query must be an immediate no-op");
+
+    // 4. Existing click listeners on preserved cards still work after filtering.
+    assert.equal(cardsEl.querySelector('.session-card[data-session-id="s2"]'), cardBefore2);
+    cardBefore2.dispatchEvent("click", {});
+    assert.equal(ctx.window.location.pathname, "/sessions/s2", "preserved card click listener must remain active");
+
+    // 5. Return to list and verify changed silent poll rebuilds ONCE and applies active filter without double-rendering.
+    ctx.window.location.pathname = "/";
+    await ctx.spa.renderSessionList(false);
+    const cardsEl2 = ctx.document.getElementById("sessions-cards");
+    const countEl2 = ctx.document.getElementById("sessions-count");
+    const searchEl2 = ctx.document.getElementById("session-search");
+    // Search query "Beta" is still active after returning to list
+    assert.equal(countEl2.textContent, "1 of 3 session(s)");
+    const writesBeforePoll = cardsEl2.innerHTMLWrites;
+
+    ctx.setApiSessions([
+      ...sessions,
+      {
+        id: "s4",
+        title: "Beta Launch Prep",
+        summary: "Final checklist",
+        device_id: "pixel-9",
+        status: "completed",
+        started_at: "2026-06-01T16:00:00Z",
+        duration_seconds: 60,
+      },
+    ]);
+    await ctx.spa.renderSessionList(true);
+
+    assert.equal(cardsEl2.innerHTMLWrites, writesBeforePoll + 1, "changed silent poll must rebuild cards exactly once (no double render)");
+    assert.equal(countEl2.textContent, "2 of 4 session(s)", "active search filter must be applied immediately during poll rebuild");
+    assert.equal(cardsEl2.querySelector('.session-card[data-session-id="s1"]').hidden, true);
+    assert.equal(cardsEl2.querySelector('.session-card[data-session-id="s2"]').hidden, false);
+    assert.equal(cardsEl2.querySelector('.session-card[data-session-id="s3"]').hidden, true);
+    assert.equal(cardsEl2.querySelector('.session-card[data-session-id="s4"]').hidden, false);
+
+    // Subsequent keystroke after poll rebuild again does 0 innerHTML writes.
+    const cardS4 = cardsEl2.querySelector('.session-card[data-session-id="s4"]');
+    searchEl2.dispatchEvent("input", { target: { value: "Launch" } });
+    assert.equal(cardsEl2.innerHTMLWrites, writesBeforePoll + 1);
+    assert.equal(cardsEl2.querySelector('.session-card[data-session-id="s4"]'), cardS4);
+    assert.equal(cardS4.hidden, false);
+    assert.equal(countEl2.textContent, "1 of 4 session(s)");
+  } finally {
+    Date.prototype.toLocaleDateString = origToLocaleDateString;
+  }
 })().catch((err) => {
   console.error(err);
   process.exit(1);
