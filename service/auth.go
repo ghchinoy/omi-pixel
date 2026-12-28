@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -76,9 +77,41 @@ var (
 	errMissingEmail     = errors.New("token missing email claim")
 )
 
+const (
+	defaultRevocationCacheTTL = 60 * time.Second
+	maxRevocationCacheTTL     = 5 * time.Minute
+	maxRevocationCacheEntries = 4096
+)
+
 // idTokenVerifier abstracts Firebase ID token verification for unit testing.
 type idTokenVerifier interface {
 	VerifyIDTokenAndCheckRevoked(ctx context.Context, idToken string) (*auth.Token, error)
+}
+
+// localIDTokenVerifier is an optional fast-path interface implemented by *auth.Client
+// for local JWT verification (signature, expiry, issuer, audience) without a remote
+// Firebase revocation RPC.
+type localIDTokenVerifier interface {
+	VerifyIDToken(ctx context.Context, idToken string) (*auth.Token, error)
+}
+
+func parseRevocationCacheTTL(raw string) time.Duration {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return defaultRevocationCacheTTL
+	}
+	d, err := time.ParseDuration(trimmed)
+	if err != nil {
+		log.Printf("[Auth] Warning: Ignoring invalid AUTH_REVOCATION_CACHE_TTL=%q; using default %s", raw, defaultRevocationCacheTTL)
+		return defaultRevocationCacheTTL
+	}
+	if d < 0 {
+		return 0
+	}
+	if d > maxRevocationCacheTTL {
+		return maxRevocationCacheTTL
+	}
+	return d
 }
 
 // Authenticator validates Firebase ID tokens and checks user authorization allowlist.
@@ -90,6 +123,11 @@ type Authenticator struct {
 	mu        sync.RWMutex
 	cache     map[string]authCacheEntry
 	lastFlush time.Time
+
+	revocationMu       sync.RWMutex
+	revocationCache    map[string]time.Time
+	revocationCacheTTL time.Duration
+	nowFunc            func() time.Time
 }
 
 // NewAuthenticator initializes Firebase Auth using ADC credentials.
@@ -110,12 +148,85 @@ func NewAuthenticator(ctx context.Context, projectID string, store Store, disabl
 	}
 
 	return &Authenticator{
-		authClient: authClient,
-		store:      store,
-		disabled:   false,
-		cache:      make(map[string]authCacheEntry),
-		lastFlush:  time.Now(),
+		authClient:         authClient,
+		store:              store,
+		disabled:           false,
+		cache:              make(map[string]authCacheEntry),
+		lastFlush:          time.Now(),
+		revocationCache:    make(map[string]time.Time),
+		revocationCacheTTL: parseRevocationCacheTTL(os.Getenv("AUTH_REVOCATION_CACHE_TTL")),
 	}, nil
+}
+
+func (a *Authenticator) now() time.Time {
+	if a.nowFunc != nil {
+		return a.nowFunc()
+	}
+	return time.Now()
+}
+
+func (a *Authenticator) isRevocationCached(key string, now time.Time) bool {
+	a.revocationMu.RLock()
+	expiresAt, ok := a.revocationCache[key]
+	a.revocationMu.RUnlock()
+	return ok && now.Before(expiresAt)
+}
+
+func (a *Authenticator) putRevocationCache(key string, expiresAt time.Time) {
+	now := a.now()
+	a.revocationMu.Lock()
+	defer a.revocationMu.Unlock()
+	if a.revocationCache == nil {
+		a.revocationCache = make(map[string]time.Time)
+	}
+	if len(a.revocationCache) >= maxRevocationCacheEntries {
+		for k, exp := range a.revocationCache {
+			if !now.Before(exp) {
+				delete(a.revocationCache, k)
+			}
+		}
+		if len(a.revocationCache) >= maxRevocationCacheEntries {
+			a.revocationCache = make(map[string]time.Time)
+		}
+	}
+	a.revocationCache[key] = expiresAt
+}
+
+func (a *Authenticator) deleteRevocationCache(key string) {
+	a.revocationMu.Lock()
+	delete(a.revocationCache, key)
+	a.revocationMu.Unlock()
+}
+
+func mapVerifyTokenError(err error) error {
+	log.Printf("[Auth] Token verification failed: %v", err)
+	switch {
+	case auth.IsIDTokenRevoked(err):
+		return errTokenRevoked
+	case auth.IsUserDisabled(err):
+		return errUserDisabled
+	default:
+		return errInvalidToken
+	}
+}
+
+func validateTokenClaims(token *auth.Token) (string, string, error) {
+	if token == nil {
+		return "", "", errInvalidToken
+	}
+
+	verified, ok := token.Claims["email_verified"].(bool)
+	if !ok || !verified {
+		return "", "", errEmailNotVerified
+	}
+
+	email, _ := token.Claims["email"].(string)
+	email = strings.TrimSpace(email)
+	if email == "" {
+		return "", "", errMissingEmail
+	}
+
+	return email, token.UID, nil
 }
 
 // VerifyToken verifies a Firebase JWT ID token, checks revocation/disabled state,
@@ -134,35 +245,48 @@ func (a *Authenticator) VerifyToken(ctx context.Context, idToken string) (string
 		return "", "", errInvalidToken
 	}
 
-	token, err := a.authClient.VerifyIDTokenAndCheckRevoked(ctx, idToken)
-	if err != nil {
-		log.Printf("[Auth] Token verification failed: %v", err)
-		switch {
-		case auth.IsIDTokenRevoked(err):
-			return "", "", errTokenRevoked
-		case auth.IsUserDisabled(err):
-			return "", "", errUserDisabled
-		default:
-			return "", "", errInvalidToken
+	if localVerifier, ok := a.authClient.(localIDTokenVerifier); ok && a.revocationCacheTTL > 0 {
+		// 1. Always verify signature, expiry, issuer, and audience locally first.
+		token, err := localVerifier.VerifyIDToken(ctx, idToken)
+		if err != nil {
+			return "", "", mapVerifyTokenError(err)
+		}
+
+		// 2. Validate email_verified and non-empty email immediately.
+		email, uid, err := validateTokenClaims(token)
+		if err != nil {
+			return "", "", err
+		}
+
+		// 3. Check short-TTL revocation cache keyed by (UID, IssuedAt).
+		if strings.TrimSpace(uid) != "" {
+			cacheKey := fmt.Sprintf("%s:%d", uid, token.IssuedAt)
+			if a.isRevocationCached(cacheKey, a.now()) {
+				return email, uid, nil
+			}
+
+			// 4. Cache miss: run authoritative Firebase revocation/disabled check.
+			checkedToken, err := a.authClient.VerifyIDTokenAndCheckRevoked(ctx, idToken)
+			if err != nil {
+				a.deleteRevocationCache(cacheKey)
+				return "", "", mapVerifyTokenError(err)
+			}
+			checkedEmail, checkedUID, err := validateTokenClaims(checkedToken)
+			if err != nil {
+				a.deleteRevocationCache(cacheKey)
+				return "", "", err
+			}
+			a.putRevocationCache(cacheKey, a.now().Add(a.revocationCacheTTL))
+			return checkedEmail, checkedUID, nil
 		}
 	}
 
-	if token == nil {
-		return "", "", errInvalidToken
+	token, err := a.authClient.VerifyIDTokenAndCheckRevoked(ctx, idToken)
+	if err != nil {
+		return "", "", mapVerifyTokenError(err)
 	}
 
-	verified, ok := token.Claims["email_verified"].(bool)
-	if !ok || !verified {
-		return "", "", errEmailNotVerified
-	}
-
-	email, _ := token.Claims["email"].(string)
-	email = strings.TrimSpace(email)
-	if email == "" {
-		return "", "", errMissingEmail
-	}
-
-	return email, token.UID, nil
+	return validateTokenClaims(token)
 }
 
 // AuthorizeUser checks if the user's email is on the Firestore authorized_users allowlist

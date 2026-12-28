@@ -70,10 +70,21 @@ func isValidSessionID(id string) bool {
 	return validSessionIDRe.MatchString(id)
 }
 
+// Diarizer abstracts audio transcription and speaker diarization.
+type Diarizer interface {
+	DiarizeAudio(ctx context.Context, audioWavBytes []byte, gcsURI string, language string, generateSummary bool, summaryModelOverride string, transcriptionMode string) (*DiarizedResult, error)
+}
+
+// TranscriptSummarizer is an optional interface for lightweight text-only title
+// and summary synthesis without reprocessing audio or accessing Cloud Storage.
+type TranscriptSummarizer interface {
+	SummarizeTranscript(ctx context.Context, transcript string, summaryModelOverride string) (title string, summary string, err error)
+}
+
 type Server struct {
 	store                  Store
 	audioStore             AudioStore
-	gemini                 *GeminiClient
+	gemini                 Diarizer
 	liveProxy              *LiveProxy
 	auth                   *Authenticator
 	spaTmpl                *template.Template
@@ -139,9 +150,12 @@ func (s *Server) releaseAsyncSlot() {
 	<-s.asyncSem
 }
 
-func NewServer(store Store, audioStore AudioStore, gemini *GeminiClient, liveProxy *LiveProxy, auth *Authenticator, spaTmpl *template.Template, webConfig web.WebConfig) *Server {
+func NewServer(store Store, audioStore AudioStore, gemini Diarizer, liveProxy *LiveProxy, auth *Authenticator, spaTmpl *template.Template, webConfig web.WebConfig) *Server {
 	if audioStore == nil {
 		audioStore = &NoopAudioStore{}
+	}
+	if gc, ok := gemini.(*GeminiClient); ok && gc == nil {
+		gemini = nil
 	}
 	return &Server{
 		store:                  store,
@@ -158,6 +172,7 @@ func NewServer(store Store, audioStore AudioStore, gemini *GeminiClient, livePro
 
 func (s *Server) protectedRoutes() http.Handler {
 	apiMux := http.NewServeMux()
+	apiMux.HandleFunc("GET /api/me", s.handleGetMe)
 	apiMux.HandleFunc("POST /api/sessions", s.handleCreateSession)
 	apiMux.HandleFunc("GET /api/sessions", s.handleListSessions)
 	apiMux.HandleFunc("POST /api/sessions/resolve-duplicate", s.handleResolveDuplicate)
@@ -166,6 +181,7 @@ func (s *Server) protectedRoutes() http.Handler {
 	apiMux.HandleFunc("POST /api/sessions/{id}/audio", s.handleUploadAudio)
 	apiMux.HandleFunc("GET /api/sessions/{id}/audio", s.handleDownloadAudio)
 	apiMux.HandleFunc("POST /api/sessions/{id}/reprocess", s.handleReprocessSession)
+	apiMux.HandleFunc("POST /api/sessions/{id}/resummarize", s.handleResummarizeSession)
 	apiMux.HandleFunc("POST /api/sessions/{id}/segments", s.handleSaveSegments)
 	apiMux.HandleFunc("PATCH /api/sessions/{id}/speakers", s.handleUpdateSpeakers)
 	apiMux.HandleFunc("PATCH /api/sessions/{id}/sharing", s.handleUpdateSharing)
@@ -198,6 +214,7 @@ func (s *Server) Routes() http.Handler {
 	}
 
 	// Mount protected API routes on main mux
+	mux.Handle("/api/me", protectedAPI)
 	mux.Handle("/api/sessions", protectedAPI)
 	mux.Handle("/api/sessions/", protectedAPI)
 	mux.Handle("/api/live", protectedAPI)
@@ -283,6 +300,29 @@ func (s *Server) handleClientConfig(w http.ResponseWriter, _ *http.Request) {
 		"auth_domain":         s.webConfig.AuthDomain,
 		"storage_bucket":      s.webConfig.StorageBucket,
 		"auth_disabled":       s.webConfig.AuthDisabled,
+	})
+}
+
+func (s *Server) handleGetMe(w http.ResponseWriter, r *http.Request) {
+	callerUID, callerEmail, isAdmin, ok := s.requireCaller(w, r)
+	if !ok {
+		return
+	}
+	role := CallerRole(r.Context())
+	if role == "" {
+		if isAdmin {
+			role = "admin"
+		} else {
+			role = "member"
+		}
+	}
+	authDisabled := s.webConfig.AuthDisabled || s.auth == nil || s.auth.disabled
+	respondJSON(w, http.StatusOK, map[string]any{
+		"uid":           callerUID,
+		"email":         callerEmail,
+		"role":          role,
+		"is_admin":      isAdmin,
+		"auth_disabled": authDisabled,
 	})
 }
 
@@ -1143,6 +1183,133 @@ func (s *Server) handleReprocessSession(w http.ResponseWriter, r *http.Request) 
 	}
 
 	respondJSON(w, http.StatusOK, detail)
+}
+
+func formatTranscriptForSummary(session *Session, labeledSegments []Segment) string {
+	var sb strings.Builder
+	for _, seg := range labeledSegments {
+		text := strings.TrimSpace(seg.Text)
+		if text == "" {
+			continue
+		}
+		if sb.Len() > 0 {
+			sb.WriteByte('\n')
+		}
+		speaker := strings.TrimSpace(seg.Speaker)
+		if speaker != "" {
+			fmt.Fprintf(&sb, "%s: %s", speaker, text)
+		} else {
+			sb.WriteString(text)
+		}
+	}
+	if sb.Len() > 0 {
+		return sb.String()
+	}
+	if session != nil {
+		return strings.TrimSpace(session.SmartTranscript)
+	}
+	return ""
+}
+
+func (s *Server) handleResummarizeSession(w http.ResponseWriter, r *http.Request) {
+	callerUID, callerEmail, isAdmin, ok := s.requireCaller(w, r)
+	if !ok {
+		return
+	}
+
+	id := r.PathValue("id")
+	if !isValidSessionID(id) {
+		http.Error(w, "missing or invalid session id", http.StatusBadRequest)
+		return
+	}
+
+	ctx := r.Context()
+	session, ok := s.loadModifiableSession(w, ctx, id, callerUID, callerEmail, isAdmin)
+	if !ok {
+		return
+	}
+
+	var req struct {
+		SummaryModel string `json:"summary_model"`
+	}
+	if r.Body != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			http.Error(w, "invalid JSON payload", http.StatusBadRequest)
+			return
+		}
+	}
+
+	requestedModel := strings.TrimSpace(req.SummaryModel)
+	if requestedModel == "" {
+		requestedModel = strings.TrimSpace(r.URL.Query().Get("summary_model"))
+	}
+	summaryModelOverride := ResolveSummaryModel(requestedModel, "")
+
+	switch session.Status {
+	case StatusCompleted:
+		// OK
+	case StatusRecording, StatusProcessing:
+		http.Error(w, "session cannot be resummarized while recording or processing", http.StatusConflict)
+		return
+	case StatusFailed:
+		http.Error(w, "cannot resummarize a failed session", http.StatusBadRequest)
+		return
+	default:
+		http.Error(w, "session must be completed before resummarizing", http.StatusConflict)
+		return
+	}
+
+	segments, err := s.store.GetSegments(ctx, id)
+	if err != nil {
+		log.Printf("[handleResummarizeSession] Failed to load segments for session %s: %v", id, err)
+		http.Error(w, "failed to load session segments", http.StatusInternalServerError)
+		return
+	}
+	labeledSegments := ApplySpeakerLabels(session, segments)
+
+	transcript := formatTranscriptForSummary(session, labeledSegments)
+	if transcript == "" {
+		http.Error(w, "session has no transcript to summarize", http.StatusBadRequest)
+		return
+	}
+
+	if s.gemini == nil {
+		http.Error(w, "summarization service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	summarizer, ok := s.gemini.(TranscriptSummarizer)
+	if !ok || summarizer == nil {
+		http.Error(w, "summarization service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if gc, isGC := summarizer.(*GeminiClient); isGC && gc == nil {
+		http.Error(w, "summarization service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+
+	title, summary, err := summarizer.SummarizeTranscript(ctx, transcript, summaryModelOverride)
+	if err != nil {
+		log.Printf("[handleResummarizeSession] Failed to resummarize session %s: %v", id, err)
+		http.Error(w, "failed to resummarize session", http.StatusInternalServerError)
+		return
+	}
+
+	if cleanTitle := strings.TrimSpace(title); cleanTitle != "" {
+		session.Title = cleanTitle
+	}
+	session.Summary = strings.TrimSpace(summary)
+
+	if err := s.store.SaveSession(ctx, session); err != nil {
+		log.Printf("[handleResummarizeSession] Failed to save resummarized session %s: %v", id, err)
+		http.Error(w, "failed to save session", http.StatusInternalServerError)
+		return
+	}
+
+	respondJSON(w, http.StatusOK, &SessionDetail{
+		Session:  *session,
+		Segments: labeledSegments,
+	})
 }
 
 type SaveSegmentsRequest struct {

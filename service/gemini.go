@@ -392,8 +392,7 @@ func (g *GeminiClient) DiarizeAudio(ctx context.Context, audioWavBytes []byte, g
 		synthWg.Add(1)
 		go func() {
 			defer synthWg.Done()
-			titlePrompt := fmt.Sprintf("Read this conversation transcript and return ONLY a concise 3 to 6 word title summarizing the topic. No quotes, no intro.\n\n%s", synthesisSource)
-			t, err := g.generateText(ctx, g.titleModel, titlePrompt, TitleThinkingLevel(g.titleModel))
+			t, err := g.generateText(ctx, g.titleModel, buildTitlePrompt(synthesisSource), TitleThinkingLevel(g.titleModel))
 			if err != nil || t == "" {
 				log.Printf("[GeminiClient] Title generation with %s failed: %v", g.titleModel, err)
 				return
@@ -406,8 +405,7 @@ func (g *GeminiClient) DiarizeAudio(ctx context.Context, audioWavBytes []byte, g
 		synthWg.Add(1)
 		go func() {
 			defer synthWg.Done()
-			summaryPrompt := fmt.Sprintf("Provide a clear, concise 2 to 4 sentence summary of the key discussion points and takeaways from this conversation transcript. Plain text only, no markdown formatting or backticks.\n\n%s", synthesisSource)
-			s, err := g.generateText(ctx, effectiveSummaryModel, summaryPrompt, SummaryThinkingLevel(effectiveSummaryModel))
+			s, err := g.generateText(ctx, effectiveSummaryModel, buildSummaryPrompt(synthesisSource), SummaryThinkingLevel(effectiveSummaryModel))
 			if err != nil || s == "" {
 				log.Printf("[GeminiClient] Summary generation with %s failed: %v", effectiveSummaryModel, err)
 				return
@@ -432,6 +430,92 @@ func (g *GeminiClient) DiarizeAudio(ctx context.Context, audioWavBytes []byte, g
 		SmartTranscript: smartTranscript,
 		Segments:        segments,
 	}, nil
+}
+
+func buildTitlePrompt(transcript string) string {
+	return fmt.Sprintf("Read this conversation transcript and return ONLY a concise 3 to 6 word title summarizing the topic. No quotes, no intro.\n\n%s", transcript)
+}
+
+func buildSummaryPrompt(transcript string) string {
+	return fmt.Sprintf("Provide a clear, concise 2 to 4 sentence summary of the key discussion points and takeaways from this conversation transcript. Plain text only, no markdown formatting or backticks.\n\n%s", transcript)
+}
+
+// SummarizeTranscript performs lightweight text-only title and summary synthesis on an
+// existing transcript without touching audio or Cloud Storage.
+// Title generation falls back to deriveTitleFromTranscript on failure; summary generation
+// failure cancels any in-flight title request and returns an error.
+func (g *GeminiClient) SummarizeTranscript(ctx context.Context, transcript string, summaryModelOverride string) (string, string, error) {
+	if g == nil {
+		return "", "", fmt.Errorf("gemini client is not configured")
+	}
+	if g.vertexAuth == nil {
+		return "", "", fmt.Errorf("vertex auth credentials not initialized")
+	}
+	if g.projectID == "" {
+		return "", "", fmt.Errorf("GOOGLE_CLOUD_PROJECT is not configured")
+	}
+	cleanTranscript := strings.TrimSpace(transcript)
+	if cleanTranscript == "" {
+		return "", "", fmt.Errorf("transcript is empty")
+	}
+
+	effectiveTitleModel := strings.TrimSpace(g.titleModel)
+	if effectiveTitleModel == "" {
+		effectiveTitleModel = DefaultTitleModel
+	}
+	effectiveSummaryModel := ResolveSummaryModel(summaryModelOverride, strings.TrimSpace(g.summaryModel))
+	if effectiveSummaryModel == "" {
+		effectiveSummaryModel = DefaultSummaryModel
+	}
+
+	synthCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		title      string
+		summary    string
+		summaryErr error
+		wg         sync.WaitGroup
+	)
+
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		t, err := g.generateText(synthCtx, effectiveTitleModel, buildTitlePrompt(cleanTranscript), TitleThinkingLevel(effectiveTitleModel))
+		if err != nil || strings.TrimSpace(t) == "" {
+			log.Printf("[GeminiClient] Resummarize title generation with %s failed: %v", effectiveTitleModel, err)
+			return
+		}
+		title = strings.TrimSpace(strings.Trim(strings.TrimSpace(t), `"'`))
+	}()
+
+	go func() {
+		defer wg.Done()
+		s, err := g.generateText(synthCtx, effectiveSummaryModel, buildSummaryPrompt(cleanTranscript), SummaryThinkingLevel(effectiveSummaryModel))
+		if err != nil {
+			log.Printf("[GeminiClient] Resummarize summary generation with %s failed: %v", effectiveSummaryModel, err)
+			summaryErr = err
+			cancel()
+			return
+		}
+		s = strings.TrimSpace(s)
+		if s == "" {
+			summaryErr = fmt.Errorf("empty summary returned by %s", effectiveSummaryModel)
+			cancel()
+			return
+		}
+		summary = s
+	}()
+
+	wg.Wait()
+
+	if summaryErr != nil {
+		return "", "", fmt.Errorf("summary generation with %s failed: %w", effectiveSummaryModel, summaryErr)
+	}
+	if title == "" {
+		title = deriveTitleFromTranscript(cleanTranscript)
+	}
+	return title, summary, nil
 }
 
 // transcribeSmart runs a standalone batch gemini-3.5-transcribe pass in mode=SMART
