@@ -8,6 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-28
+
+### Performance & Reliability
+- **Lazy On-Demand WAV Preloading (`app/`)**: Removed eager `AudioPlayer.setUrl` preloading on `SessionDetailScreen` mount and background refreshes so viewing summaries/transcripts downloads zero audio bytes until the user taps Play, seeks the scrubber, or taps a transcript turn (`omi-pixel-64o`).
+- **Lifecycle-Aware, Non-Overlapping Processing Polling (`app/`)**: Added `WidgetsBindingObserver` pause/resume lifecycle handling and an in-flight guard with post-completion one-shot timers on `SessionDetailScreen` so backgrounded views stop draining Pixel battery and slow responses never stack concurrent polls (`omi-pixel-64o`).
+- **Non-Blocking BLE DIS Metadata Reads (`app/`)**: Moved sequential GATT Device Information Service (`0x180A`) reads and `SharedPreferences` last-device persistence off the critical path of `BleService.connect()`, guarded by connection generation counters (`omi-pixel-64o`).
+- **Parallel Setup Bootstrap & Deduplicated Session Refresh (`app/`)**: Parallelized `/api/health` and `/api/client-config` requests in `AuthService.probeBackend` / `bootstrapFromBackend` via `Future.wait` and added `_refreshInFlight` coalescing + `_cacheGeneration` guards to `SessionManager.refreshSessions()` (`omi-pixel-64o`).
+- **Keystroke-Free Web SPA Search Filtering (`service/web/`)**: Precomputed per-session search/date metadata and toggled the HTML `hidden` attribute on existing `.session-card` DOM nodes instead of rebuilding hundreds of Lit elements per keystroke, with duplicate clear/search event deduplication (`omi-pixel-fom`).
+
+### UX & Accessibility
+- **Server Default Summary Model Option (`app/`)**: Added `'auto'` (**Server Default (Recommended)**) as the default `SettingsService.summaryModel` so `ApiClient` omits `summary_model` unless the user selects an explicit override, respecting self-hosters' Cloud Run `SUMMARY_MODEL` configuration (`omi-pixel-64o`).
+- **Duplicate Compare Modal Keyboard Focus (`service/web/`)**: Rendered `#dup-compare-dialog` content before `showModal()`, preserved focus inside the dialog across loading → loaded/error replacements, and restored focus to the triggering opener button on Close/`Escape` (WCAG 2.2 SC 2.4.3) (`omi-pixel-fom`).
+
 ## [0.6.0] - 2026-12-28
 
 ### Added
@@ -292,7 +305,8 @@ _Initial release._
 - Audio playback cards with turn tap-to-seek synchronization on both mobile and web clients.
 - Infrastructure automation scripts (`infra/`) and top-level `Makefile`.
 
-[Unreleased]: https://github.com/ghchinoy/omi-pixel/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/ghchinoy/omi-pixel/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/ghchinoy/omi-pixel/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/ghchinoy/omi-pixel/compare/v0.5.8...v0.6.0
 [0.5.8]: https://github.com/ghchinoy/omi-pixel/compare/v0.5.7...v0.5.8
 [0.5.7]: https://github.com/ghchinoy/omi-pixel/compare/v0.5.6...v0.5.7
