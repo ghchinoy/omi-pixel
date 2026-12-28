@@ -5,13 +5,13 @@
 #
 # Usage:
 #   ./service/web/vendor-lustrous.sh [version]
-#   make vendor-lustrous [LUSTROUS_VERSION=0.6.1]
+#   make vendor-lustrous [LUSTROUS_VERSION=0.8.0]
 #
 # Requires: npm and npx (Node.js)
 
 set -euo pipefail
 
-VERSION="${1:-0.6.1}"
+VERSION="${1:-0.8.0}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUT_FILE="${SCRIPT_DIR}/static/lustrous-lit-${VERSION}.bundle.js"
 
@@ -20,7 +20,7 @@ trap 'rm -rf "${TMP_DIR}"' EXIT
 
 pushd "${TMP_DIR}" >/dev/null
 npm init -y >/dev/null 2>&1
-npm install --no-audit --no-fund "@ghchinoy/lustrous-lit@${VERSION}" esbuild >/dev/null
+npm install --prefer-online --no-audit --no-fund "@ghchinoy/lustrous-lit@${VERSION}" esbuild >/dev/null
 
 LIT_VERSION="$(node -p "require('./node_modules/lit/package.json').version")"
 ESBUILD_VERSION="$(./node_modules/.bin/esbuild --version)"

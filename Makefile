@@ -265,10 +265,10 @@ icons:
 	@echo "==> Regenerating launcher icons..."
 	cd app && dart run flutter_launcher_icons
 
-## vendor-lustrous: Rebuild vendored @ghchinoy/lustrous-lit ES module bundle (LUSTROUS_VERSION=0.6.1)
+## vendor-lustrous: Rebuild vendored @ghchinoy/lustrous-lit ES module bundle (LUSTROUS_VERSION=0.8.0)
 vendor-lustrous:
-	@echo "==> Vendoring @ghchinoy/lustrous-lit@$(or $(LUSTROUS_VERSION),0.6.1)..."
-	@./service/web/vendor-lustrous.sh $(or $(LUSTROUS_VERSION),0.6.1)
+	@echo "==> Vendoring @ghchinoy/lustrous-lit@$(or $(LUSTROUS_VERSION),0.8.0)..."
+	@./service/web/vendor-lustrous.sh $(or $(LUSTROUS_VERSION),0.8.0)
 
 ## clean: Clean build artifacts
 clean:

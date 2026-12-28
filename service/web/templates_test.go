@@ -492,13 +492,13 @@ func TestLustrousUpgradeAndHeadingSemantics(t *testing.T) {
 		}
 	}
 	for _, want := range []string{
-		`https://cdn.jsdelivr.net/npm/@ghchinoy/lustrous-lit@0.6.1/fonts/lustrous-fonts.css`,
+		`https://cdn.jsdelivr.net/npm/@ghchinoy/lustrous-lit@0.8.0/fonts/lustrous-fonts.css`,
 		`integrity="sha384-u2fpKkvxJ0PEIwzC8X4aOU+1bNwHVcG2qq35K85sjXeSmDCRm6K83MNcYHKNpv5q"`,
-		`https://cdn.jsdelivr.net/npm/@ghchinoy/lustrous-lit@0.6.1/dist/lustrous-theme.css`,
-		`integrity="sha384-lVQbwWfW2gS5g+WngjCDEsAMoAyg6MZz5bhOfe7u3ejxt43RrFDOHO/mIwbuH83y"`,
+		`https://cdn.jsdelivr.net/npm/@ghchinoy/lustrous-lit@0.8.0/dist/lustrous-theme.css`,
+		`integrity="sha384-0UQ4sIAh3RTzRuziCY7tG0xHssKHtZ2AjRRx52GD8JlcXtbdQUQX8iBb0MbNaBiP"`,
 		`href="/static/app.css"`,
 		`<link rel="modulepreload" href="/static/app.js" />`,
-		`<link rel="modulepreload" href="/static/lustrous-lit-0.6.1.bundle.js" />`,
+		`<link rel="modulepreload" href="/static/lustrous-lit-0.8.0.bundle.js" />`,
 		`src="/static/app.js"`,
 		`window.__OMI_CONFIG__`,
 		`<h1 class="brand-heading">`,
@@ -509,8 +509,8 @@ func TestLustrousUpgradeAndHeadingSemantics(t *testing.T) {
 	}
 
 	inlineScript := extractInlineScript(t)
-	if !strings.Contains(inlineScript, `"/static/lustrous-lit-0.6.1.bundle.js"`) {
-		t.Errorf("assets/app.js missing vendored lustrous 0.6.1 bundle reference")
+	if !strings.Contains(inlineScript, `"/static/lustrous-lit-0.8.0.bundle.js"`) {
+		t.Errorf("assets/app.js missing vendored lustrous 0.8.0 bundle reference")
 	}
 	if strings.Contains(inlineScript, "lustrous-lit-0.3.1.bundle.js") {
 		t.Errorf("assets/app.js still references lustrous-lit-0.3.1.bundle.js")
@@ -2300,7 +2300,7 @@ func TestAuthDisabledOmitsFirebaseScripts(t *testing.T) {
 		`<script defer src="https://www.gstatic.com/firebasejs/13.4.0/firebase-auth-compat.js"`,
 		`authDisabled: false`,
 		`<link rel="modulepreload" href="/static/app.js" />`,
-		`<link rel="modulepreload" href="/static/lustrous-lit-0.6.1.bundle.js" />`,
+		`<link rel="modulepreload" href="/static/lustrous-lit-0.8.0.bundle.js" />`,
 	} {
 		if !strings.Contains(enabledNormalized, want) {
 			t.Errorf("AuthDisabled=false HTML missing %q", want)
@@ -3338,9 +3338,9 @@ func TestStaticHandlerETagAndConditionalRequests(t *testing.T) {
 
 	// 2. Versioned vendored bundle retains immutable caching; .html and missing paths return 404 with no ETag.
 	bundleRec := httptest.NewRecorder()
-	handler.ServeHTTP(bundleRec, httptest.NewRequest(http.MethodGet, "/lustrous-lit-0.6.1.bundle.js", nil))
+	handler.ServeHTTP(bundleRec, httptest.NewRequest(http.MethodGet, "/lustrous-lit-0.8.0.bundle.js", nil))
 	if bundleRec.Code != http.StatusOK {
-		t.Fatalf("GET /lustrous-lit-0.6.1.bundle.js status = %d, want %d", bundleRec.Code, http.StatusOK)
+		t.Fatalf("GET /lustrous-lit-0.8.0.bundle.js status = %d, want %d", bundleRec.Code, http.StatusOK)
 	}
 	if got := bundleRec.Header().Get("Cache-Control"); got != "public, max-age=31536000, immutable" {
 		t.Errorf("bundle Cache-Control = %q, want immutable", got)

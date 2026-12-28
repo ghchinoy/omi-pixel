@@ -1,4 +1,4 @@
-const LUSTROUS_BUNDLE_URL = "/static/lustrous-lit-0.6.1.bundle.js";
+const LUSTROUS_BUNDLE_URL = "/static/lustrous-lit-0.8.0.bundle.js";
 
 function fallbackReadLustrousThemePreference(storageKey, fallback = "system") {
   try {

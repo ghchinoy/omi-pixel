@@ -106,7 +106,7 @@ func StaticHandlerWithDevDir(devDir string) http.Handler {
 			return
 		}
 
-		// 1. Check vendored versioned bundles first (e.g. lustrous-lit-0.6.1.bundle.js).
+		// 1. Check vendored versioned bundles first (e.g. lustrous-lit-0.8.0.bundle.js).
 		if info, err := fs.Stat(vendoredSub, cleanPath); err == nil && !info.IsDir() {
 			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 			vendoredServer.ServeHTTP(w, r)

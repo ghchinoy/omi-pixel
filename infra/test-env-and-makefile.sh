@@ -9,7 +9,7 @@ set -euo pipefail
 #      (including PORT=9090 make ... and make ... PORT=9090 over PORT=8080),
 #      handles FIRESTORE_DATABASE=(default) and `#` safely, and never executes subshells.
 #   4. Makefile DART_DEFINES omits Web Firebase keys when FIREBASE_ANDROID_* are blank,
-#      includes Android keys when set, and vendor-lustrous defaults to 0.6.1.
+#      includes Android keys when set, and vendor-lustrous defaults to 0.8.0.
 #   5. bash -n passes for all infra/*.sh scripts and none source ENV_FILE directly.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -251,7 +251,7 @@ EOF
   echo "PASS: Makefile enforces CLI > shell env > infra/.env > defaults and handles (default)/# safely"
 }
 
-# --- Test 4: DART_DEFINES omits Web keys when Android keys are blank + vendor-lustrous 0.6.1 ---
+# --- Test 4: DART_DEFINES omits Web keys when Android keys are blank + vendor-lustrous 0.8.0 ---
 run_test_makefile_dart_defines_and_lustrous() {
   local ws="${TMP_BASE}/mk_dart"
   make_isolated_workspace "${ws}"
@@ -299,14 +299,14 @@ EOF
   assert_not_contains "${dd}" "web-only-api-key" "DART_DEFINES excludes Web API key"
   assert_not_contains "${dd}" "1:111:web:aaa" "DART_DEFINES excludes Web App ID"
 
-  # 4d. vendor-lustrous defaults to 0.6.1
+  # 4d. vendor-lustrous defaults to 0.8.0
   local lustrous_cmd
   lustrous_cmd="$(env -i PATH="${PATH}" make -s -n -C "${ws}" vendor-lustrous)"
-  assert_contains "${lustrous_cmd}" "0.6.1" "vendor-lustrous default version is 0.6.1"
+  assert_contains "${lustrous_cmd}" "0.8.0" "vendor-lustrous default version is 0.8.0"
   assert_not_contains "${lustrous_cmd}" "0.3.1" "vendor-lustrous no longer defaults to 0.3.1"
 
   PASS_COUNT=$((PASS_COUNT + 1))
-  echo "PASS: Makefile DART_DEFINES avoids Web key fallback and vendor-lustrous defaults to 0.6.1"
+  echo "PASS: Makefile DART_DEFINES avoids Web key fallback and vendor-lustrous defaults to 0.8.0"
 }
 
 # --- Test 5: bash -n syntax check for every infra/*.sh and no raw `source "${ENV_FILE}"` ---
