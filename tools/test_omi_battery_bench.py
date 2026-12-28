@@ -124,19 +124,25 @@ class OmiBatteryBenchTest(unittest.TestCase):
         }
         baseline = {
             "captured_at_epoch_s": 10000000.0,
-            "battery": {"charge_counter_uah": 4135000, "level_pct": 86.0},
+            "battery": {"charge_counter_uah": 4135000, "level_pct": 86.0, "is_charging": True},
         }
         report["rates"] = BENCH.compute_rates(report, baseline=baseline)
 
         self.assertAlmostEqual(report["rates"]["battery_window_hours"], 1.0)
         self.assertAlmostEqual(report["rates"]["charge_counter_delta_mah"], 125.0)
-        self.assertAlmostEqual(report["rates"]["phone_discharge_mah_per_hr"], 125.0)
+        # Prefers Android on-battery `dc` counter (110 mAh) over raw charge_counter delta
+        # so brief USB charging around reset/snapshot never skews whole-phone discharge.
+        self.assertEqual(report["rates"]["phone_discharge_source"], "batterystats_dc")
+        self.assertAlmostEqual(report["rates"]["phone_discharge_mah"], 110.0)
+        self.assertAlmostEqual(report["rates"]["screen_off_discharge_mah"], 65.0)
+        self.assertAlmostEqual(report["rates"]["phone_discharge_mah_per_hr"], 110.0)
         self.assertAlmostEqual(report["rates"]["app_mah_per_hr"], 4.25)
         self.assertAlmostEqual(report["rates"]["bluetooth_uid_mah_per_hr"], 12.5)
 
         md = BENCH.format_markdown(report)
         self.assertIn("### Android Battery Benchmark — `com.ghchinoy.omi_pixel` (`live-speech`)", md)
-        self.assertIn("`125.0 mAh/hr`", md)
+        self.assertIn("`110.0 mAh` (screen-off `65.0 mAh`)", md)
+        self.assertIn("`110.0 mAh/hr`", md)
         self.assertIn("`4.250 mAh/hr`", md)
         self.assertIn("`UID 1002`", md)
         self.assertIn("fgs=3.780", md)
@@ -144,6 +150,32 @@ class OmiBatteryBenchTest(unittest.TestCase):
         human = BENCH.format_human(report)
         self.assertIn("Pixel 11 Pro", human)
         self.assertIn("*omi_ble_stream*", human)
+
+    def test_compute_rates_falls_back_to_charge_delta_only_when_unplugged(self):
+        parsed = BENCH.parse_checkin(SAMPLE_CHECKIN, "com.ghchinoy.omi_pixel")
+        parsed["global"]["total_discharge_mah"] = 0.0
+        report = {
+            "captured_at_epoch_s": 10003600.0,
+            "battery": BENCH.parse_battery_service(SAMPLE_BATTERY),
+            "global": parsed["global"],
+            "app": parsed["app"],
+            "bluetooth": parsed["bluetooth"],
+        }
+        unplugged_base = {
+            "captured_at_epoch_s": 10000000.0,
+            "battery": {"charge_counter_uah": 4070000, "level_pct": 85.0, "is_charging": False},
+        }
+        rates = BENCH.compute_rates(report, baseline=unplugged_base)
+        self.assertEqual(rates["phone_discharge_source"], "charge_counter_delta")
+        self.assertAlmostEqual(rates["phone_discharge_mah"], 60.0)
+
+        charging_base = {
+            "captured_at_epoch_s": 10000000.0,
+            "battery": {"charge_counter_uah": 4070000, "level_pct": 85.0, "is_charging": True},
+        }
+        rates_charging = BENCH.compute_rates(report, baseline=charging_base)
+        self.assertEqual(rates_charging["phone_discharge_source"], "batterystats_dc")
+        self.assertAlmostEqual(rates_charging["phone_discharge_mah"], 0.0)
 
 
 if __name__ == "__main__":

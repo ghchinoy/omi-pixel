@@ -335,11 +335,18 @@ def compute_rates(snapshot: dict[str, Any], baseline: dict[str, Any] | None = No
         battery_hours = elapsed_wall_s / 3600.0
 
     capacity = g["estimated_capacity_mah"] or 0.0
-    phone_discharge_mah = (
-        charge_delta_mah
-        if (charge_delta_mah is not None and charge_delta_mah > 0)
-        else g["total_discharge_mah"]
-    )
+    b_charging = bool((baseline or {}).get("battery", {}).get("is_charging", False)) if baseline else False
+    any_charging = b_charging or bool(batt.get("is_charging", False))
+
+    if g["total_discharge_mah"] > 0:
+        phone_discharge_mah = g["total_discharge_mah"]
+        phone_discharge_source = "batterystats_dc"
+    elif charge_delta_mah is not None and charge_delta_mah > 0 and not any_charging:
+        phone_discharge_mah = charge_delta_mah
+        phone_discharge_source = "charge_counter_delta"
+    else:
+        phone_discharge_mah = g["total_discharge_mah"]
+        phone_discharge_source = "batterystats_dc"
 
     def per_hour(val: float | int) -> float:
         return round(val / battery_hours, 3) if battery_hours > 0 else 0.0
@@ -359,6 +366,8 @@ def compute_rates(snapshot: dict[str, Any], baseline: dict[str, Any] | None = No
         "charge_counter_delta_mah": charge_delta_mah,
         "battery_level_delta_pct": level_delta_pct,
         "phone_discharge_mah": round(phone_discharge_mah, 2),
+        "phone_discharge_source": phone_discharge_source,
+        "screen_off_discharge_mah": round(g.get("screen_off_discharge_mah", 0.0), 2),
         "phone_discharge_mah_per_hr": per_hour(phone_discharge_mah),
         "phone_discharge_pct_per_hr": phone_pct_per_hr,
         "app_mah": round(app_mah, 4),
@@ -409,6 +418,12 @@ def format_markdown(report: dict[str, Any]) -> str:
     state = report.get("state") or "unspecified"
     sim_flag = " *(simulated USB unplug via `dumpsys battery unplug`)*" if report.get("simulated_unplug") else ""
 
+    screen_off_note = (
+        f" (screen-off `{rates['screen_off_discharge_mah']:.1f} mAh`)"
+        if rates.get("screen_off_discharge_mah", 0.0) > 0
+        else ""
+    )
+
     lines = [
         f"### Android Battery Benchmark — `{report['package']}` (`{state}`)",
         "",
@@ -419,7 +434,7 @@ def format_markdown(report: dict[str, Any]) -> str:
         "",
         "| Metric | Window Total | Rate (/hr) |",
         "| --- | ---: | ---: |",
-        f"| Whole-phone discharge | `{rates['phone_discharge_mah']:.1f} mAh` | `{rates['phone_discharge_mah_per_hr']:.1f} mAh/hr` (`{rates['phone_discharge_pct_per_hr']:.2f}%/hr`) |",
+        f"| Whole-phone discharge | `{rates['phone_discharge_mah']:.1f} mAh`{screen_off_note} | `{rates['phone_discharge_mah_per_hr']:.1f} mAh/hr` (`{rates['phone_discharge_pct_per_hr']:.2f}%/hr`) |",
     ]
     if app is not None:
         pb = app.get("power_breakdown") or {}
@@ -468,7 +483,7 @@ def format_human(report: dict[str, Any]) -> str:
         f"State:    {report.get('state') or 'unspecified'}",
         f"Window:   {_fmt_duration_ms(g['battery_realtime_ms'])} on battery ({rates['battery_window_hours']:.2f} h), capacity {g['estimated_capacity_mah']:.0f} mAh",
         f"Battery:  {batt['level_pct']:.0f}% ({batt['charge_counter_mah']:.0f} mAh, {batt['voltage_mv']} mV, {batt['temperature_c']:.1f} C, charging={batt['is_charging']})",
-        f"Phone:    {rates['phone_discharge_mah']:.1f} mAh ({rates['phone_discharge_mah_per_hr']:.1f} mAh/hr, {rates['phone_discharge_pct_per_hr']:.2f}%/hr)",
+        f"Phone:    {rates['phone_discharge_mah']:.1f} mAh (screen-off {rates['screen_off_discharge_mah']:.1f} mAh; {rates['phone_discharge_mah_per_hr']:.1f} mAh/hr, {rates['phone_discharge_pct_per_hr']:.2f}%/hr)",
     ]
     if app is not None:
         lines.extend(
