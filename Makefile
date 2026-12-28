@@ -52,7 +52,7 @@ ifneq ($(strip $(FIREBASE_ANDROID_APP_ID)),)
 endif
 endif
 
-.PHONY: help run-local run-local-noauth run-app adb-reverse configure-firebase sync-firebase-env doctor-app check-omi-firmware fetch-omi-firmware authorize deauthorize setup preflight deploy postflight release teardown test test-infra analyze build-docker build-apk install-apk icons vendor-lustrous clean
+.PHONY: help run-local run-local-noauth run-app adb-reverse configure-firebase sync-firebase-env doctor-app check-omi-firmware fetch-omi-firmware bench-battery authorize deauthorize setup preflight deploy postflight release teardown test test-infra analyze build-docker build-apk install-apk icons vendor-lustrous clean
 
 ## help: Display this help message
 help:
@@ -88,6 +88,7 @@ help:
 	@echo "  make doctor-app          Check local Flutter/ADB/Firebase mobile build readiness"
 	@echo "  make check-omi-firmware  Scan nearby Omi over BLE and check upstream firmware updates"
 	@echo "  make fetch-omi-firmware  Download required Omi OTA ZIP(s) and push to Pixel Downloads"
+	@echo "  make bench-battery       Capture Android Pixel battery/energy stats via ADB (MD=1, CMD=run)"
 	@echo "  make build-apk           Build release Android APK (app-release.apk)"
 	@echo "  make install-apk         Build and install release APK onto connected Pixel"
 	@echo "  make icons               Regenerate all Android/iOS app launcher icons"
@@ -192,7 +193,7 @@ test-infra:
 	bash infra/test-sync-firebase-env.sh
 	bash infra/test-env-and-makefile.sh
 	@echo "==> Running Python tools unit tests..."
-	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v tools/test_omi_firmware.py
+	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tools -p 'test_*.py' -v
 
 ## test: Run unit tests across infra/tools, Go backend, and Flutter mobile companion
 test: test-infra
@@ -247,6 +248,11 @@ check-omi-firmware:
 fetch-omi-firmware:
 	@command -v uv >/dev/null 2>&1 || { echo "Error: 'uv' is required for BLE firmware tooling (https://docs.astral.sh/uv/)"; exit 1; }
 	@uv run tools/omi-firmware.py fetch $(if $(FROM),--from $(FROM),) $(if $(MODEL),--model $(MODEL),) $(if $(TARGET),--target $(TARGET),) $(if $(NO_PUSH),--no-push,)
+
+## bench-battery: Capture Android Pixel battery & energy stats via ADB (CMD=snapshot|reset|run, STATE=, DURATION=, PKG=, MD=1, JSON=1, UNPLUG=1, OUT=)
+bench-battery:
+	@command -v adb >/dev/null 2>&1 || { echo "Error: 'adb' is required for Pixel battery benchmarking"; exit 1; }
+	@python3 tools/omi-battery-bench.py $(if $(PKG),--package $(PKG),) $(if $(SERIAL),--serial $(SERIAL),) $(or $(CMD),snapshot) $(if $(STATE),--state $(STATE),) $(if $(DURATION),--duration $(DURATION),) $(if $(SINCE),--since $(SINCE),) $(if $(OUT),--out $(OUT),) $(if $(JSON),--json,) $(if $(MD),--markdown,) $(if $(UNPLUG),--unplug-sim,)
 
 ## build-apk: Build standalone release APK for Google Pixel sideloading
 build-apk:

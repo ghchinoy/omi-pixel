@@ -177,7 +177,7 @@ jobs:
           bash infra/test-env-and-makefile.sh
 
       - name: Run Python tools unit tests
-        run: python3 -m unittest -v tools/test_omi_firmware.py
+        run: python3 -m unittest discover -s tools -p 'test_*.py' -v
 
       - name: Validate Go service Dockerfile build
         run: docker build --file service/Dockerfile service/

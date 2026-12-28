@@ -67,10 +67,60 @@ KEY_VALUE_END -->
 
 ---
 
-## Testing
+## `omi-battery-bench.py` — Android Pixel Battery & Energy Benchmark CLI
 
-Unit tests use only the Python standard library (zero network or BLE hardware required):
+Captures reproducible Android battery, power, CPU, wakelock, alarm wakeup, and network traffic metrics over ADB using `dumpsys battery`, `dumpsys batterystats --checkin`, and `dumpsys batterystats --charged <pkg>`.
+
+Zero external dependencies — runs with plain `python3` (no `uv` or third-party packages needed). Defaults to `com.ghchinoy.omi_pixel`, and accepts `--package` / `PKG=` to benchmark any Android companion app (including upstream Omi builds for [`BasedHardware/omi#19565`](https://github.com/BasedHardware/omi/issues/19565)).
+
+### Quick Usage
 
 ```bash
-python3 -m unittest -v tools/test_omi_firmware.py
+# Read-only snapshot of current batterystats since last charge
+make bench-battery
+
+# GitHub-ready Markdown report with state label
+make bench-battery STATE=baseline MD=1
+
+# JSON output saved to a file
+make bench-battery JSON=1 OUT=.cache/battery-baseline.json
+
+# Benchmark another package (e.g. upstream Omi app)
+make bench-battery PKG=com.friend.ios.dev STATE=connected-silence MD=1
+```
+
+### Clean Unplugged Measurement Workflow (Recommended for `#19565`)
+
+Android only accumulates true on-battery discharge while the phone is **not charging**. Over USB, the host charges the battery, so choose one of two clean workflows:
+
+1. **Best (true unplugged discharge):**
+   ```bash
+   # 1. Reset batterystats while plugged in (saves starting charge counter µAh)
+   python3 tools/omi-battery-bench.py reset --out /tmp/omi-start.json
+
+   # 2. Unplug USB and run the target state for 30+ minutes
+   #    (e.g. disconnected-idle, connected-muted, live-speech,
+   #     connected-silence, offline-catch-up, weak-network)
+
+   # 3. Plug USB back in (or keep wireless ADB attached) and capture delta
+   python3 tools/omi-battery-bench.py snapshot --since /tmp/omi-start.json --state live-speech --markdown
+   ```
+2. **USB-tethered quick smoke test (`--unplug-sim`):**
+   ```bash
+   make bench-battery CMD=run DURATION=300 STATE=live-speech UNPLUG=1 MD=1
+   ```
+   `--unplug-sim` runs `adb shell dumpsys battery unplug` for the timed window and **always restores `dumpsys battery reset`** in a `finally:` block. Note that USB still physically supplies current, so `dumpsys batterystats` estimated mAh / CPU / wakelocks / network bytes are meaningful, while raw coulomb-counter (`Charge counter` µAh) discharge requires physical unplugging.
+
+### Bluetooth Stack Attribution (`UID 1002`)
+
+Android attributes BLE radio and GATT transport overhead to the system Bluetooth UID (`1002`, `com.google.android.bluetooth`) rather than the app UID (`u0aXXX`). `omi-battery-bench.py` reports **both** the target app UID and `UID 1002` so BLE streaming changes (such as CV1 firmware power optimizations) are visible end-to-end.
+
+---
+
+## Testing
+
+Unit tests use only the Python standard library (zero network, ADB, or BLE hardware required):
+
+```bash
+python3 -m unittest discover -s tools -p 'test_*.py' -v
 ```
