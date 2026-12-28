@@ -352,3 +352,124 @@ audio {
   outline-offset: 4px;
   border-radius: var(--lustrous-radius-s, 6px);
 }
+.detail-actions-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--lustrous-space-s, 8px);
+}
+.summary-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--lustrous-space-s, 8px);
+}
+.resummarize-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--lustrous-space-s, 8px);
+}
+.resummarize-hint {
+  padding: var(--lustrous-space-s, 8px) var(--lustrous-space-m, 12px);
+  border-radius: var(--lustrous-radius-m, 10px);
+  border: 1px solid var(--lustrous-color-outline-variant, #334155);
+  background: var(--lustrous-color-surface-container, #0f172a);
+  color: var(--lustrous-color-on-surface, #e2e8f0);
+  font-size: 0.85rem;
+}
+.share-dialog {
+  width: min(540px, calc(100vw - 32px));
+  max-height: calc(100vh - 48px);
+  padding: 0;
+  border: 1px solid var(--lustrous-color-outline-variant, #334155);
+  border-radius: var(--lustrous-radius-xl, 16px);
+  background: var(--lustrous-color-surface-bright, #111827);
+  color: var(--lustrous-color-on-surface, #e2e8f0);
+  overflow-y: auto;
+}
+.share-dialog::backdrop {
+  background: rgba(2, 6, 23, 0.72);
+  backdrop-filter: blur(4px);
+}
+.share-dialog-inner {
+  padding: var(--lustrous-space-xl, 20px);
+  display: flex;
+  flex-direction: column;
+  gap: var(--lustrous-space-l, 16px);
+}
+.share-add-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--lustrous-space-s, 8px);
+}
+.share-email-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--lustrous-space-xs, 4px);
+  flex: 1 1 220px;
+  min-width: 0;
+}
+.share-email-label {
+  color: var(--lustrous-color-on-surface-variant, #9aa9be);
+  font-size: 0.84rem;
+  font-weight: 500;
+}
+.share-email-input {
+  width: 100%;
+  padding: 8px 12px;
+  border-radius: var(--lustrous-radius-s, 6px);
+  border: 1px solid var(--lustrous-color-outline, #8496ae);
+  background: var(--lustrous-color-background, #0b0f17);
+  color: var(--lustrous-color-on-background, #e2e8f0);
+  font: inherit;
+  font-size: 0.9rem;
+}
+.share-email-input::placeholder {
+  color: var(--lustrous-color-on-surface-variant, #9aa9be);
+  opacity: 1;
+}
+.share-email-input:focus {
+  outline: 2px solid var(--lustrous-color-primary, #60a5fa);
+  outline-offset: 1px;
+}
+#share-dialog-error:empty {
+  display: none;
+}
+.share-recipients-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--lustrous-space-s, 8px);
+}
+.share-recipient-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--lustrous-space-s, 8px);
+  padding: var(--lustrous-space-s, 8px) var(--lustrous-space-m, 12px);
+  border-radius: var(--lustrous-radius-m, 10px);
+  background: var(--lustrous-color-surface-container, #0f172a);
+  border: 1px solid var(--lustrous-color-outline-variant, #334155);
+}
+.share-recipient-email {
+  font-size: 0.9rem;
+  word-break: break-all;
+}
+.share-allowlist-note {
+  padding: var(--lustrous-space-m, 12px);
+  border-radius: var(--lustrous-radius-m, 10px);
+  background: var(--lustrous-color-surface-container, #0f172a);
+  border: 1px solid var(--lustrous-color-outline-variant, #334155);
+  color: var(--lustrous-color-on-surface-variant, #94a3b8);
+  font-size: 0.84rem;
+  line-height: 1.45;
+}
+.share-allowlist-note code {
+  font-family: var(--lustrous-font-code, monospace);
+  color: var(--lustrous-color-on-surface, #e2e8f0);
+}

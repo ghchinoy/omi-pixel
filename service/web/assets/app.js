@@ -89,6 +89,10 @@ const liveRegionDebounceTimers = new Map();
 const liveRegionLastByDedupeKey = new Map();
 
 function getActiveLiveRegion() {
+  const shareDialog = document.getElementById("share-session-dialog");
+  if (shareDialog && shareDialog.open) {
+    return document.getElementById("share-live-region") || document.getElementById("app-live-region");
+  }
   const dupDialog = document.getElementById("dup-compare-dialog");
   const inModal = Boolean(dupDialog && dupDialog.open);
   return document.getElementById(inModal ? "dup-live-region" : "app-live-region");
@@ -138,6 +142,18 @@ function clearModalLiveRegion() {
   }
   for (const key of Array.from(liveRegionLastByDedupeKey.keys())) {
     if (key.startsWith("modal-")) {
+      liveRegionLastByDedupeKey.delete(key);
+    }
+  }
+}
+
+function clearShareModalLiveRegion() {
+  const region = document.getElementById("share-live-region");
+  if (region) {
+    region.setAttribute("message", "");
+  }
+  for (const key of Array.from(liveRegionLastByDedupeKey.keys())) {
+    if (key.startsWith("share-modal-")) {
       liveRegionLastByDedupeKey.delete(key);
     }
   }
@@ -481,6 +497,7 @@ const firebaseConfig = Object.assign(
 const SPEAKER_TONES = ["cobalt", "emerald", "amber", "rose", "violet", "teal"];
 let auth = null;
 let currentUser = null;
+let currentCaller = null;
 let currentIdToken = null;
 let activePollTimer = null;
 let navigationToken = 0;
@@ -492,6 +509,11 @@ let activeSessionListSnapshot = "";
 let currentSearchQuery = "";
 let lastSessionStatuses = new Map();
 let lastDetailSessionStatus = { id: null, status: null };
+let resummarizePromptSessionId = null;
+let resummarizeInFlightSessionId = null;
+let shareDialogTriggerEl = null;
+let shareDialogSessionId = null;
+let shareDialogInFlight = false;
 let activeSessionAudio = {
   sessionId: null,
   blobUrl: null,
@@ -502,6 +524,81 @@ let activeSessionAudio = {
 let activeDupBlobUrls = [];
 const activeDupAbortControllers = new Set();
 const activeDupAudioInFlight = new Map();
+
+function normalizeCaller(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const hasKnownField =
+    typeof raw.uid === "string" ||
+    typeof raw.email === "string" ||
+    typeof raw.role === "string" ||
+    typeof raw.is_admin === "boolean" ||
+    typeof raw.auth_disabled === "boolean";
+  if (!hasKnownField) {
+    return null;
+  }
+  const role = raw.role === "admin" ? "admin" : "member";
+  const isAuthDisabled = Boolean(raw.auth_disabled);
+  return {
+    uid: typeof raw.uid === "string" ? raw.uid.trim() : "",
+    email: typeof raw.email === "string" ? raw.email.trim().toLowerCase() : "",
+    role,
+    is_admin: Boolean(raw.is_admin || role === "admin" || isAuthDisabled),
+    auth_disabled: isAuthDisabled,
+  };
+}
+
+function getEffectiveCaller() {
+  if (currentCaller) {
+    return currentCaller;
+  }
+  return {
+    uid: currentUser && typeof currentUser.uid === "string" ? currentUser.uid.trim() : "",
+    email: currentUser && typeof currentUser.email === "string" ? currentUser.email.trim().toLowerCase() : "",
+    role: authDisabled ? "admin" : "member",
+    is_admin: Boolean(authDisabled),
+    auth_disabled: Boolean(authDisabled),
+  };
+}
+
+function canModifySession(session) {
+  if (!session) return false;
+  const caller = getEffectiveCaller();
+  if (authDisabled || caller.auth_disabled) return true;
+  if (caller.is_admin) return true;
+  const ownerUid = typeof session.owner_uid === "string" ? session.owner_uid.trim() : "";
+  if (!ownerUid) return true;
+  if (caller.uid && ownerUid === caller.uid) return true;
+  return false;
+}
+
+function isSharedWithViewer(session) {
+  if (!session) return false;
+  if (!canModifySession(session)) return true;
+  const caller = getEffectiveCaller();
+  const ownerUid = typeof session.owner_uid === "string" ? session.owner_uid.trim() : "";
+  if (ownerUid && caller.uid && ownerUid !== caller.uid) {
+    return true;
+  }
+  return false;
+}
+
+async function fetchCurrentCaller() {
+  if (!currentIdToken) return null;
+  try {
+    const resp = await apiRequest("/api/me");
+    const data = await resp.json();
+    const parsed = normalizeCaller(data);
+    if (parsed) {
+      currentCaller = parsed;
+      return currentCaller;
+    }
+  } catch (_) {
+    // Gracefully fall back to Firebase currentUser / authDisabled when /api/me is unavailable.
+  }
+  return null;
+}
 
 function nextNavigationToken() {
   navigationToken += 1;
@@ -527,7 +624,9 @@ if (authDisabled) {
   currentUser = { email: "dev-user@localhost", displayName: "Local Dev" };
   currentIdToken = "dev-bypass-token";
   renderHeaderUser(currentUser);
-  routeView({ moveFocus: false });
+  void fetchCurrentCaller().finally(() => {
+    routeView({ moveFocus: false });
+  });
 } else if (!firebaseConfig.apiKey) {
   renderConfigMissing();
 } else if (typeof firebase === "undefined") {
@@ -542,9 +641,11 @@ if (authDisabled) {
     const isInitialBoot = !hasBootedAuth;
     hasBootedAuth = true;
     currentUser = user;
+    currentCaller = null;
     if (user) {
       try {
         currentIdToken = await user.getIdToken();
+        await fetchCurrentCaller();
         renderHeaderUser(user);
         routeView({ moveFocus: !isInitialBoot });
       } catch (e) {
@@ -626,6 +727,10 @@ async function signOut() {
   clearPollTimer();
   cleanupSessionAudio();
   cleanupDupBlobUrls();
+  closeShareSessionModal();
+  currentCaller = null;
+  resummarizePromptSessionId = null;
+  resummarizeInFlightSessionId = null;
   if (auth) {
     await auth.signOut();
   }
@@ -698,7 +803,18 @@ async function apiRequest(endpoint, options = {}) {
     throw err;
   }
   if (!resp.ok) {
-    const err = new Error("API error: HTTP " + resp.status);
+    let detail = "";
+    if (typeof resp.text === "function") {
+      try {
+        const raw = (await resp.text()).trim();
+        if (raw && raw.length <= 240 && !raw.startsWith("<")) {
+          detail = raw;
+        }
+      } catch (_) {
+        // Ignore response body read errors.
+      }
+    }
+    const err = new Error(detail ? detail + " (HTTP " + resp.status + ")" : "API error: HTTP " + resp.status);
     err.status = resp.status;
     throw err;
   }
@@ -735,6 +851,7 @@ function routeView(options = {}) {
   clearPollTimer();
   cleanupSessionAudio();
   cleanupDupBlobUrls();
+  closeShareSessionModal();
   syncPrimaryNavState();
   if (!currentUser) return;
   const token = nextNavigationToken();
@@ -789,7 +906,10 @@ async function renderSessionList(silent = false, options = {}) {
       }
     }
     lastSessionStatuses = new Map(nextSessions.map((item) => [item.id, item.status]));
-    const nextDuplicatePairs = findDuplicatePairs(nextSessions);
+    const rawDuplicatePairs = findDuplicatePairs(nextSessions);
+    const nextDuplicatePairs = rawDuplicatePairs.filter(
+      (pair) => canModifySession(pair.a) && canModifySession(pair.b)
+    );
     const nextSnapshot = buildSessionListSnapshot(nextSessions, nextDuplicatePairs);
 
     cachedSessions = nextSessions;
@@ -909,7 +1029,8 @@ function updateSessionCards(options = {}) {
     ? cachedSessions.filter((s) =>
         (s.title || "").toLowerCase().includes(q) ||
         (s.summary || "").toLowerCase().includes(q) ||
-        (s.device_id || "").toLowerCase().includes(q)
+        (s.device_id || "").toLowerCase().includes(q) ||
+        (s.owner_email || "").toLowerCase().includes(q)
       )
     : cachedSessions;
 
@@ -958,12 +1079,14 @@ function updateSessionCards(options = {}) {
       const tone = statusBadgeTone(s.status);
 
       const isSmart = s.transcription_mode === "smart" || Boolean(s.has_smart_transcript) || Boolean(s.smart_transcript);
+      const isShared = isSharedWithViewer(s);
       cardsHtml +=
         '<lustrous-pressable class="session-card" data-session-id="' + escapeHtml(s.id) + '" background="surface-bright" border border-radius="l" padding="l" shadow="1">' +
         '<lustrous-flex direction="column" gap="s">' +
         '<lustrous-flex align="center" justify="space-between" gap="m" wrap="wrap">' +
         '<lustrous-text variant="title-medium" max-lines="1">' + escapeHtml(s.title || "Untitled Conversation") + '</lustrous-text>' +
         '<lustrous-flex align="center" gap="xs" wrap="wrap">' +
+        (isShared ? '<lustrous-badge class="shared-badge" size="compact" tone="violet">SHARED</lustrous-badge>' : "") +
         (cachedDuplicateSessionIds.has(s.id) ? '<lustrous-badge size="compact" tone="warning">DUPLICATE</lustrous-badge>' : "") +
         (isSmart ? '<lustrous-badge size="compact" tone="cobalt">SMART</lustrous-badge>' : "") +
         '<lustrous-badge size="compact" tone="' + tone + '">' + escapeHtml((s.status || "unknown").toUpperCase()) + '</lustrous-badge>' +
@@ -975,6 +1098,7 @@ function updateSessionCards(options = {}) {
         '<div class="meta-row">' +
         '<span class="meta-item"><lustrous-icon name="clock" size="xs"></lustrous-icon>' + escapeHtml(dateStr) + '</span>' +
         (durStr ? '<span class="meta-item">' + escapeHtml(durStr) + '</span>' : "") +
+        (isShared ? '<span class="meta-item shared-by-meta"><lustrous-icon name="person" size="xs"></lustrous-icon><span class="shared-by-text" data-shared-session-id="' + escapeHtml(s.id) + '"></span></span>' : "") +
         (s.device_id ? '<span class="meta-item"><lustrous-icon name="smartphone" size="xs"></lustrous-icon>' + escapeHtml(s.device_id) + '</span>' : "") +
         (s.has_audio ? '<span class="meta-item"><lustrous-icon name="volumeUp" size="xs" tone="primary"></lustrous-icon>16kHz WAV</span>' : "") +
         '</div>' +
@@ -985,6 +1109,13 @@ function updateSessionCards(options = {}) {
 
   const savedFocus = captureFocusDescriptor(container);
   container.innerHTML = cardsHtml;
+  const sessionById = new Map(filtered.map((item) => [item.id, item]));
+  container.querySelectorAll(".shared-by-text").forEach((el) => {
+    const sid = el.getAttribute("data-shared-session-id");
+    const item = sid ? sessionById.get(sid) : null;
+    const ownerEmail = item && typeof item.owner_email === "string" ? item.owner_email.trim() : "";
+    el.textContent = ownerEmail ? "Shared by " + ownerEmail : "Shared conversation";
+  });
   container.querySelectorAll(".session-card").forEach((card) => {
     card.addEventListener("click", () => {
       const sid = card.getAttribute("data-session-id");
@@ -1131,11 +1262,12 @@ function renderSpeakerRosterPanel(session, segs, preserveOpenState = false) {
     return;
   }
 
+  const canModify = canModifySession(session);
   const unlabeledCount = roster.filter((sp) => !sp.customLabel).length;
   const existingDetails = document.getElementById("speaker-roster-details");
   const shouldBeOpen = preserveOpenState && existingDetails
     ? existingDetails.open
-    : unlabeledCount > 0;
+    : (canModify ? unlabeledCount > 0 : false);
 
   let rowsHtml = "";
   for (const sp of roster) {
@@ -1144,28 +1276,31 @@ function renderSpeakerRosterPanel(session, segs, preserveOpenState = false) {
       (sp.talkSeconds > 0 ? " · " + formatDurationShort(sp.talkSeconds) : "");
     const defaultName = "Speaker " + (sp.speakerId + 1);
     const inputId = "speaker-name-input-" + sp.speakerId;
+    const controlsHtml = canModify
+      ? '<div class="speaker-row-controls">' +
+        '<label class="speaker-name-label" for="' + inputId + '">Name</label>' +
+        '<input type="text" id="' + inputId + '" class="speaker-name-input" data-speaker-input="' + sp.speakerId + '" ' +
+        'value="' + escapeHtml(sp.customLabel) + '" placeholder="' + escapeHtml(defaultName) + '" ' +
+        'aria-label="Name for ' + escapeHtml(defaultName) + '" maxlength="80" />' +
+        '<lustrous-button class="speaker-save-btn" data-speaker-id="' + sp.speakerId + '" variant="outline" size="s" aria-label="Save name for ' + escapeHtml(sp.displayName) + '">Save</lustrous-button>' +
+        '<lustrous-togglable-button class="speaker-me-btn" data-speaker-id="' + sp.speakerId + '" size="s"' + (sp.isUser ? ' selected' : '') + ' aria-label="Me for ' + escapeHtml(sp.displayName) + '">' +
+        'Me' + (sp.isUser ? '<span aria-hidden="true"> ✓</span>' : '') +
+        '</lustrous-togglable-button>' +
+        '</div>'
+      : "";
     rowsHtml +=
       '<div class="speaker-row" data-roster-speaker-id="' + sp.speakerId + '">' +
       '<div class="speaker-row-left">' +
       '<lustrous-badge tone="' + tone + '">' + escapeHtml(sp.displayName) + (sp.isUser ? ' (Me)' : '') + '</lustrous-badge>' +
       '<lustrous-text variant="body-small" muted>' + escapeHtml(talkLabel) + '</lustrous-text>' +
       '</div>' +
-      '<div class="speaker-row-controls">' +
-      '<label class="speaker-name-label" for="' + inputId + '">Name</label>' +
-      '<input type="text" id="' + inputId + '" class="speaker-name-input" data-speaker-input="' + sp.speakerId + '" ' +
-      'value="' + escapeHtml(sp.customLabel) + '" placeholder="' + escapeHtml(defaultName) + '" ' +
-      'aria-label="Name for ' + escapeHtml(defaultName) + '" maxlength="80" />' +
-      '<lustrous-button class="speaker-save-btn" data-speaker-id="' + sp.speakerId + '" variant="outline" size="s" aria-label="Save name for ' + escapeHtml(sp.displayName) + '">Save</lustrous-button>' +
-      '<lustrous-togglable-button class="speaker-me-btn" data-speaker-id="' + sp.speakerId + '" size="s"' + (sp.isUser ? ' selected' : '') + ' aria-label="Me for ' + escapeHtml(sp.displayName) + '">' +
-      'Me' + (sp.isUser ? '<span aria-hidden="true"> ✓</span>' : '') +
-      '</lustrous-togglable-button>' +
-      '</div>' +
+      controlsHtml +
       '</div>';
   }
 
-  const summarySubtitle = unlabeledCount > 0
-    ? unlabeledCount + " unlabeled — click to rename or collapse"
-    : "All labeled — click to edit";
+  const summarySubtitle = canModify
+    ? (unlabeledCount > 0 ? unlabeledCount + " unlabeled — click to rename or collapse" : "All labeled — click to edit")
+    : "Read-only speaker list";
 
   container.innerHTML =
     '<lustrous-box background="surface-container" border border-radius="l" padding="l">' +
@@ -1174,15 +1309,19 @@ function renderSpeakerRosterPanel(session, segs, preserveOpenState = false) {
     '<lustrous-flex align="center" gap="s">' +
     '<span class="speaker-roster-chevron" aria-hidden="true">▶</span>' +
     '<lustrous-text variant="title-small" heading="3">Speakers (' + roster.length + ')</lustrous-text>' +
-    (unlabeledCount === 0
-      ? '<lustrous-badge tone="success">All labeled</lustrous-badge>'
-      : '<lustrous-badge tone="warning">' + unlabeledCount + ' unlabeled</lustrous-badge>') +
+    (canModify
+      ? (unlabeledCount === 0
+          ? '<lustrous-badge tone="success">All labeled</lustrous-badge>'
+          : '<lustrous-badge tone="warning">' + unlabeledCount + ' unlabeled</lustrous-badge>')
+      : "") +
     '</lustrous-flex>' +
     '<lustrous-text variant="body-small" muted>' + escapeHtml(summarySubtitle) + '</lustrous-text>' +
     '</summary>' +
     '<div class="speakers-roster">' + rowsHtml + '</div>' +
     '</details>' +
     '</lustrous-box>';
+
+  if (!canModify) return;
 
   container.querySelectorAll(".speaker-save-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -1265,6 +1404,7 @@ async function saveSpeakerLabel(sessionId, speakerId, newName, focusSelector = n
     const detail = await resp.json();
     const shouldRestoreFocus = Boolean(focusSelector) && document.activeElement === activeBeforeSave;
     applyUpdatedSpeakerDetail(detail, shouldRestoreFocus ? focusSelector : null);
+    highlightResummarizeAction(sessionId);
     const msg = labels[String(speakerId)] ? "Speaker renamed to " + labels[String(speakerId)] : "Speaker name cleared";
     showSnack(msg, { variant: "positive" });
   } catch (e) {
@@ -1282,10 +1422,171 @@ async function toggleUserSpeaker(sessionId, speakerId, markAsMe) {
     });
     const detail = await resp.json();
     applyUpdatedSpeakerDetail(detail, '.speaker-me-btn[data-speaker-id="' + speakerId + '"]');
+    highlightResummarizeAction(sessionId);
     const msg = markAsMe ? "Marked speaker as Me" : "Cleared Me assignment";
     showSnack(msg, { variant: "positive" });
   } catch (e) {
     showSnack("Failed to update speaker: " + e.message, { variant: "error" });
+  }
+}
+
+function renderSummarySectionHtml(session, segs, canModify) {
+  const hasSmartTranscript = Boolean(session && session.smart_transcript && session.smart_transcript.trim());
+  const hasTranscript = (Array.isArray(segs) && segs.length > 0) || hasSmartTranscript;
+  const canResummarize = Boolean(canModify && session && session.status === "completed" && hasTranscript);
+  const summaryBannerHtml = session && session.summary
+    ? '<lustrous-banner id="session-summary-banner" variant="info" icon="chatSpark2" heading="AI Summary"><span id="session-summary-text"></span></lustrous-banner>'
+    : "";
+  if (!summaryBannerHtml && !canResummarize) {
+    return "";
+  }
+  const isHighlighted = Boolean(canResummarize && resummarizePromptSessionId === session.id);
+  const resummarizeBarHtml = canResummarize
+    ? '<div id="resummarize-bar" class="resummarize-bar">' +
+      '<div id="resummarize-hint" class="resummarize-hint"' + (isHighlighted ? "" : " hidden") + '></div>' +
+      '<lustrous-button id="resummarize-btn" variant="' + (isHighlighted ? "accent" : "outline") + '" size="s" icon="chatSpark2">Refresh Summary with Names</lustrous-button>' +
+      '</div>'
+    : "";
+  return (
+    '<div id="summary-section" class="summary-section">' +
+    '<div id="summary-banner-slot">' + summaryBannerHtml + '</div>' +
+    resummarizeBarHtml +
+    '</div>'
+  );
+}
+
+function syncSummarySectionText(session) {
+  const summaryTextEl = document.getElementById("session-summary-text");
+  if (summaryTextEl && session && typeof session.summary === "string") {
+    summaryTextEl.textContent = session.summary;
+  }
+  const hintEl = document.getElementById("resummarize-hint");
+  if (hintEl && session && resummarizePromptSessionId === session.id) {
+    hintEl.textContent = "Speaker names updated. Refresh the title and summary to use the new names.";
+    hintEl.hidden = false;
+  }
+}
+
+function highlightResummarizeAction(sessionId) {
+  resummarizePromptSessionId = sessionId;
+  const btn = document.getElementById("resummarize-btn");
+  if (btn) {
+    btn.setAttribute("variant", "accent");
+  }
+  const hintEl = document.getElementById("resummarize-hint");
+  if (hintEl) {
+    hintEl.textContent = "Speaker names updated. Refresh the title and summary to use the new names.";
+    hintEl.hidden = false;
+  }
+}
+
+async function resummarizeSession(sessionId) {
+  const btn = document.getElementById("resummarize-btn");
+  if (isButtonLoading(btn) || resummarizeInFlightSessionId === sessionId) {
+    return;
+  }
+  const reqToken = navigationToken;
+  resummarizeInFlightSessionId = sessionId;
+  setButtonLoading(btn, true);
+  announceStatus("Refreshing summary with assigned speaker names…", {
+    dedupeKey: "resummarize:" + sessionId,
+  });
+
+  try {
+    const resp = await apiRequest("/api/sessions/" + sessionId + "/resummarize", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    const detail = await resp.json();
+    const updated = detail.Session || detail;
+    const updatedSegs = Array.isArray(detail.segments) ? detail.segments : activeDetailSegments;
+
+    // Keep cached session list in sync for title & summary.
+    let updatedCache = false;
+    cachedSessions = cachedSessions.map((item) => {
+      if (item && item.id === sessionId) {
+        updatedCache = true;
+        return Object.assign({}, item, {
+          title: updated.title !== undefined ? updated.title : item.title,
+          summary: updated.summary !== undefined ? updated.summary : item.summary,
+          updated_at: updated.updated_at !== undefined ? updated.updated_at : item.updated_at,
+        });
+      }
+      return item;
+    });
+    if (updatedCache) {
+      activeSessionListSnapshot = "";
+    }
+
+    if (resummarizePromptSessionId === sessionId) {
+      resummarizePromptSessionId = null;
+    }
+
+    if (!isCurrentNavigation(reqToken)) {
+      return;
+    }
+
+    if (activeDetailSession && activeDetailSession.id === sessionId) {
+      activeDetailSession = Object.assign({}, activeDetailSession, updated);
+      activeDetailSegments = updatedSegs;
+      activeDetailSnapshot = JSON.stringify({ session: activeDetailSession, segments: activeDetailSegments });
+    }
+
+    // Update title & summary in place without tearing down the rest of the view.
+    const nextTitle = (updated.title || "").trim() || "Conversation Session";
+    const titleEl = document.getElementById("detail-session-title");
+    if (titleEl) {
+      titleEl.textContent = nextTitle;
+    }
+    activateView(nextTitle, { moveFocus: false, announce: false });
+
+    const summarySlot = document.getElementById("summary-banner-slot");
+    if (summarySlot) {
+      const nextSummary = typeof updated.summary === "string" ? updated.summary.trim() : "";
+      if (nextSummary) {
+        if (!document.getElementById("session-summary-text")) {
+          summarySlot.innerHTML =
+            '<lustrous-banner id="session-summary-banner" variant="info" icon="chatSpark2" heading="AI Summary"><span id="session-summary-text"></span></lustrous-banner>';
+        }
+        const summaryTextEl = document.getElementById("session-summary-text");
+        if (summaryTextEl) {
+          summaryTextEl.textContent = nextSummary;
+        }
+      } else {
+        summarySlot.innerHTML = "";
+      }
+    }
+
+    const currentBtn = document.getElementById("resummarize-btn");
+    if (currentBtn) {
+      currentBtn.setAttribute("variant", "outline");
+    }
+    const hintEl = document.getElementById("resummarize-hint");
+    if (hintEl) {
+      hintEl.textContent = "";
+      hintEl.hidden = true;
+    }
+
+    showSnack("Summary refreshed with speaker names", { variant: "positive" });
+    announceStatus("Summary refreshed with speaker names.", {
+      dedupeKey: "resummarize:" + sessionId,
+    });
+  } catch (e) {
+    if (!isCurrentNavigation(reqToken)) {
+      return;
+    }
+    showSnack("Failed to refresh summary: " + e.message, { variant: "error" });
+    announceStatus("Failed to refresh summary: " + e.message, {
+      dedupeKey: "resummarize:" + sessionId,
+    });
+  } finally {
+    if (resummarizeInFlightSessionId === sessionId) {
+      resummarizeInFlightSessionId = null;
+    }
+    if (isCurrentNavigation(reqToken)) {
+      setButtonLoading(document.getElementById("resummarize-btn"), false);
+    }
   }
 }
 
@@ -1377,8 +1678,12 @@ async function renderSessionDetail(sessionId, silent = false, options = {}) {
     const durStr = s.duration_seconds > 0 ? s.duration_seconds.toFixed(1) + "s" : "";
     const isSmart = s.transcription_mode === "smart" || Boolean(s.smart_transcript);
     const hasSmartTranscript = Boolean(s.smart_transcript && s.smart_transcript.trim());
+    const canModify = canModifySession(s);
+    const isShared = isSharedWithViewer(s);
+    const isCompleted = s.status === "completed";
 
     let statusBannerHtml = "";
+    let failedBannerMessage = "";
     if (s.status === "processing") {
       statusBannerHtml = renderStatusBanner({
         variant: "warning",
@@ -1392,14 +1697,21 @@ async function renderSessionDetail(sessionId, silent = false, options = {}) {
         announce: shouldAnnounceStatus,
         dedupeKey: "session-detail-status:" + sessionId,
       });
-    } else if (s.status === "failed" && s.has_audio) {
+    } else if (s.status === "failed") {
+      const trimmedErr = typeof s.error_message === "string" ? s.error_message.trim() : "";
+      failedBannerMessage = trimmedErr || (
+        s.has_audio
+          ? "Diarization did not complete. Audio is safely stored in Cloud Storage — reprocess whenever ready."
+          : "Diarization did not complete. No stored audio is available to reprocess."
+      );
       statusBannerHtml = renderStatusBanner({
-        id: "retry-diarize-banner",
+        id: "session-failed-banner",
         variant: "error",
         icon: "warning",
         heading: "Diarization Failed",
-        primaryAction: "Retry Diarization",
-        message: "Audio is safely stored in Cloud Storage. Retry diarization whenever ready.",
+        primaryAction: (canModify && s.has_audio) ? "Reprocess" : undefined,
+        bodyHtml: '<span id="session-failed-message"></span>',
+        announceText: "Diarization Failed. " + failedBannerMessage,
         announce: shouldAnnounceStatus,
         dedupeKey: "session-detail-status:" + sessionId,
       });
@@ -1409,9 +1721,7 @@ async function renderSessionDetail(sessionId, silent = false, options = {}) {
       });
     }
 
-    const summaryHtml = s.summary
-      ? '<lustrous-banner variant="info" icon="chatSpark2" heading="AI Summary">' + escapeHtml(s.summary) + '</lustrous-banner>'
-      : "";
+    const summaryHtml = renderSummarySectionHtml(s, segs, canModify);
 
     let turnsHtml = "";
     if (segs.length === 0) {
@@ -1436,13 +1746,16 @@ async function renderSessionDetail(sessionId, silent = false, options = {}) {
         const startLabel = startSec.toFixed(1) + "s";
         const endLabel = endSec.toFixed(1) + "s";
         const timeRange = startLabel + " – " + endLabel;
+        const speakerControlHtml = canModify
+          ? '<button type="button" class="turn-speaker-btn" data-turn-key="' + escapeHtml(turnKey) + '" data-speaker-id="' + (seg.speaker_id || 0) + '" aria-label="' + escapeHtml(speakerLabel + ", rename speaker") + '" title="Click to rename speaker">' +
+            '<lustrous-badge class="turn-speaker-badge" tone="' + tone + '">' + escapeHtml(speakerLabel) + '</lustrous-badge>' +
+            '</button>'
+          : '<lustrous-badge class="turn-speaker-badge" tone="' + tone + '">' + escapeHtml(speakerLabel) + '</lustrous-badge>';
         turnsHtml +=
           '<lustrous-box class="turn-card" data-turn-key="' + escapeHtml(turnKey) + '" data-start="' + seg.start + '" background="' + turnBg + '" border border-radius="l" padding="l">' +
           '<lustrous-flex direction="column" gap="s">' +
           '<lustrous-flex align="center" justify="space-between" gap="m">' +
-          '<button type="button" class="turn-speaker-btn" data-turn-key="' + escapeHtml(turnKey) + '" data-speaker-id="' + (seg.speaker_id || 0) + '" aria-label="' + escapeHtml(speakerLabel + ", rename speaker") + '" title="Click to rename speaker">' +
-          '<lustrous-badge class="turn-speaker-badge" tone="' + tone + '">' + escapeHtml(speakerLabel) + '</lustrous-badge>' +
-          '</button>' +
+          speakerControlHtml +
           '<button type="button" class="turn-play-btn" data-turn-key="' + escapeHtml(turnKey) + '" data-start="' + seg.start + '" aria-label="Play ' + timeRange + '">' +
           '<lustrous-icon name="playArrow" size="xs" aria-hidden="true"></lustrous-icon>' +
           '<span>' + timeRange + '</span>' +
@@ -1500,24 +1813,35 @@ async function renderSessionDetail(sessionId, silent = false, options = {}) {
         '</lustrous-box>'
       : "";
 
+    const exportButtonsHtml = isCompleted
+      ? '<lustrous-button id="copy-markdown-btn" variant="outline" size="s" icon="copy">Copy Markdown</lustrous-button>' +
+        '<lustrous-button id="download-markdown-btn" variant="outline" size="s" icon="download">Download .md</lustrous-button>'
+      : "";
+    const ownerActionButtonsHtml = canModify
+      ? '<lustrous-button id="share-session-btn" variant="outline" size="s" icon="share">Share</lustrous-button>' +
+        '<lustrous-dialog id="delete-dialog" modal dismissible heading="Delete Conversation?" primary-action="Delete" secondary-action="Cancel">' +
+        '<lustrous-button id="delete-session-btn" slot="trigger" variant="tonal" size="s" icon="delete">Delete</lustrous-button>' +
+        'This permanently deletes the recording transcript, speaker turns, and stored 16kHz WAV audio.' +
+        '</lustrous-dialog>'
+      : "";
+
     main.innerHTML =
       '<lustrous-flex direction="column" gap="l">' +
       '<lustrous-flex align="center" justify="space-between" gap="m" wrap="wrap">' +
       '<lustrous-button id="back-sessions-btn" variant="on-surface-variant" size="s" icon="arrowBack">Back to Sessions</lustrous-button>' +
-      '<lustrous-flex align="center" gap="s">' +
+      '<div class="detail-actions-row">' +
       '<lustrous-button id="copy-transcript-btn" variant="outline" size="s" icon="copy">Copy</lustrous-button>' +
-      '<lustrous-dialog id="delete-dialog" modal dismissible heading="Delete Conversation?" primary-action="Delete" secondary-action="Cancel">' +
-      '<lustrous-button id="delete-session-btn" slot="trigger" variant="tonal" size="s" icon="delete">Delete</lustrous-button>' +
-      'This permanently deletes the recording transcript, speaker turns, and stored 16kHz WAV audio.' +
-      '</lustrous-dialog>' +
-      '</lustrous-flex>' +
+      exportButtonsHtml +
+      ownerActionButtonsHtml +
+      '</div>' +
       '</lustrous-flex>' +
 
       '<lustrous-box background="surface-bright" border border-radius="xl" padding="xl" shadow="1">' +
       '<lustrous-flex direction="column" gap="s">' +
       '<lustrous-flex align="center" justify="space-between" gap="m" wrap="wrap">' +
-      '<lustrous-text variant="headline-medium" heading="2" tabindex="-1">' + escapeHtml(sessionTitle) + '</lustrous-text>' +
-      '<lustrous-flex align="center" gap="xs">' +
+      '<lustrous-text id="detail-session-title" variant="headline-medium" heading="2" tabindex="-1">' + escapeHtml(sessionTitle) + '</lustrous-text>' +
+      '<lustrous-flex align="center" gap="xs" wrap="wrap">' +
+      (isShared ? '<lustrous-badge id="detail-shared-badge" class="shared-badge" tone="violet">SHARED</lustrous-badge>' : "") +
       (isSmart ? '<lustrous-badge tone="cobalt">SMART</lustrous-badge>' : "") +
       '<lustrous-badge tone="' + statusBadgeTone(s.status) + '">' + escapeHtml((s.status || "unknown").toUpperCase()) + '</lustrous-badge>' +
       '</lustrous-flex>' +
@@ -1526,6 +1850,7 @@ async function renderSessionDetail(sessionId, silent = false, options = {}) {
       '<span class="meta-item"><lustrous-icon name="clock" size="xs"></lustrous-icon>' + escapeHtml(dateStr) + '</span>' +
       (durStr ? '<span class="meta-item">Duration: ' + escapeHtml(durStr) + '</span>' : "") +
       (s.language ? '<span class="meta-item">Language: ' + escapeHtml(s.language) + '</span>' : "") +
+      (isShared ? '<span class="meta-item shared-by-meta"><lustrous-icon name="person" size="xs"></lustrous-icon><span id="detail-shared-by-text"></span></span>' : "") +
       '</div>' +
       '</lustrous-flex>' +
       '</lustrous-box>' +
@@ -1552,6 +1877,22 @@ async function renderSessionDetail(sessionId, silent = false, options = {}) {
       '>' + turnsHtml + '</lustrous-flex>' +
       '</lustrous-flex>';
 
+    // Populate untrusted text strictly via textContent (never innerHTML).
+    if (isShared) {
+      const sharedByEl = document.getElementById("detail-shared-by-text");
+      if (sharedByEl) {
+        const ownerEmail = typeof s.owner_email === "string" ? s.owner_email.trim() : "";
+        sharedByEl.textContent = ownerEmail ? "Shared by " + ownerEmail : "Shared conversation";
+      }
+    }
+    if (failedBannerMessage) {
+      const failedMsgEl = document.getElementById("session-failed-message");
+      if (failedMsgEl) {
+        failedMsgEl.textContent = failedBannerMessage;
+      }
+    }
+    syncSummarySectionText(s);
+
     // Wire Smart vs Diarized view switcher when Smart transcript is present
     if (hasSmartTranscript) {
       const switcher = document.getElementById("transcript-view-switcher");
@@ -1577,22 +1918,36 @@ async function renderSessionDetail(sessionId, silent = false, options = {}) {
     document.getElementById("copy-transcript-btn")?.addEventListener("click", () => {
       copyTranscriptToClipboard(activeDetailSession || s, activeDetailSegments || segs);
     });
-    document.getElementById("retry-diarize-banner")?.addEventListener("lustrous-action", (e) => {
-      if (e.detail?.action === "primary") {
+    document.getElementById("copy-markdown-btn")?.addEventListener("click", () => {
+      copyMarkdownToClipboard(activeDetailSession || s, activeDetailSegments || segs);
+    });
+    document.getElementById("download-markdown-btn")?.addEventListener("click", () => {
+      downloadSessionMarkdown(activeDetailSession || s, activeDetailSegments || segs);
+    });
+    document.getElementById("share-session-btn")?.addEventListener("click", () => {
+      openShareSessionModal(activeDetailSession || s);
+    });
+    document.getElementById("resummarize-btn")?.addEventListener("click", () => {
+      resummarizeSession(sessionId);
+    });
+    document.getElementById("session-failed-banner")?.addEventListener("lustrous-action", (e) => {
+      if (e.detail?.action === "primary" && canModify) {
         reprocessSession(sessionId);
       }
     });
     document.getElementById("delete-dialog")?.addEventListener("lustrous-action", async (e) => {
-      if (e.detail?.action === "primary") {
+      if (e.detail?.action === "primary" && canModify) {
         await deleteSession(sessionId);
       }
     });
-    main.querySelectorAll(".turn-speaker-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const sid = Number(btn.getAttribute("data-speaker-id") || "0");
-        focusSpeakerEditor(sid);
+    if (canModify) {
+      main.querySelectorAll(".turn-speaker-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const sid = Number(btn.getAttribute("data-speaker-id") || "0");
+          focusSpeakerEditor(sid);
+        });
       });
-    });
+    }
     main.querySelectorAll(".turn-play-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
         const start = parseFloat(btn.getAttribute("data-start") || "0");
@@ -1670,6 +2025,431 @@ async function copyTranscriptToClipboard(session, segs) {
     showSnack("Transcript copied to clipboard", { variant: "positive" });
   } catch (e) {
     showSnack("Failed to copy transcript", { variant: "error" });
+  }
+}
+
+function formatTimestampMmSs(seconds) {
+  const total = Math.max(0, Math.floor(Number(seconds) || 0));
+  const hrs = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  const pad = (n) => String(n).padStart(2, "0");
+  if (hrs > 0) {
+    return hrs + ":" + pad(mins) + ":" + pad(secs);
+  }
+  return mins + ":" + pad(secs);
+}
+
+function resolveSegmentSpeaker(session, seg) {
+  const sid = typeof seg?.speaker_id === "number" ? seg.speaker_id : 0;
+  const labels = session && session.speaker_labels && typeof session.speaker_labels === "object"
+    ? session.speaker_labels
+    : {};
+  const custom = typeof labels[String(sid)] === "string" ? labels[String(sid)].trim() : "";
+  const baseName = custom || (typeof seg?.speaker === "string" && seg.speaker.trim()) || ("Speaker " + (sid + 1));
+  const userId = session && typeof session.user_speaker_id === "number" ? session.user_speaker_id : null;
+  const isUser = userId !== null ? sid === userId : Boolean(seg?.is_user);
+  if (isUser && !baseName.endsWith(" (Me)")) {
+    return baseName + " (Me)";
+  }
+  return baseName;
+}
+
+function formatSessionMarkdown(session, segmentsArg) {
+  const s = (session && session.Session) ? session.Session : (session || {});
+  const segs = Array.isArray(segmentsArg)
+    ? segmentsArg
+    : (Array.isArray(session && session.segments) ? session.segments : []);
+
+  const rawTitle = typeof s.title === "string" ? s.title.replace(/[\r\n]+/g, " ").trim() : "";
+  const title = rawTitle || "Untitled Conversation";
+  const isSmart = s.transcription_mode === "smart" ||
+    Boolean(s.has_smart_transcript) ||
+    Boolean(s.smart_transcript && String(s.smart_transcript).trim());
+  const modeLabel = isSmart ? "Smart" : "Verbatim";
+
+  const lines = ["# " + title, ""];
+
+  const metaLines = [];
+  const ts = s.started_at || s.created_at;
+  if (ts) {
+    metaLines.push("- **Date:** " + String(ts).trim());
+  }
+  if (typeof s.duration_seconds === "number" && s.duration_seconds > 0) {
+    metaLines.push("- **Duration:** " + formatDurationShort(s.duration_seconds));
+  }
+  metaLines.push("- **Mode:** " + modeLabel);
+  if (typeof s.language === "string" && s.language.trim()) {
+    metaLines.push("- **Language:** " + s.language.trim());
+  }
+  const ownerEmail = typeof s.owner_email === "string" ? s.owner_email.trim() : "";
+  if (ownerEmail && isSharedWithViewer(s)) {
+    metaLines.push("- **Shared by:** " + ownerEmail);
+  }
+  lines.push(...metaLines);
+
+  const summary = typeof s.summary === "string" ? s.summary.trim() : "";
+  if (summary) {
+    lines.push("", "## Summary", "", summary);
+  }
+
+  const smartText = typeof s.smart_transcript === "string" ? s.smart_transcript.trim() : "";
+  if (smartText) {
+    lines.push("", "## Smart Transcript", "", smartText);
+  }
+
+  if (segs.length > 0) {
+    lines.push("", "## Transcript", "");
+    for (const seg of segs) {
+      const speaker = resolveSegmentSpeaker(s, seg);
+      const startStr = formatTimestampMmSs(seg?.start);
+      const endStr = formatTimestampMmSs(seg?.end);
+      const text = typeof seg?.text === "string" ? seg.text.trim() : "";
+      lines.push("**" + speaker + "** _(" + startStr + " – " + endStr + ")_: " + text);
+    }
+  }
+
+  return lines.join("\n") + "\n";
+}
+
+function slugifyFilenamePart(str) {
+  const slug = String(str || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 50)
+    .replace(/-+$/g, "");
+  return slug || "conversation";
+}
+
+function buildMarkdownFilename(session) {
+  const s = (session && session.Session) ? session.Session : (session || {});
+  const slug = slugifyFilenamePart(s.title);
+  const safeId = String(s.id || "session").replace(/[^a-zA-Z0-9_-]/g, "") || "session";
+  return slug + "-" + safeId + ".md";
+}
+
+async function copyMarkdownToClipboard(session, segs) {
+  const md = formatSessionMarkdown(session, segs);
+  try {
+    await navigator.clipboard.writeText(md);
+    showSnack("Markdown copied to clipboard", { variant: "positive" });
+  } catch (e) {
+    showSnack("Failed to copy Markdown", { variant: "error" });
+  }
+}
+
+function downloadSessionMarkdown(session, segs) {
+  const md = formatSessionMarkdown(session, segs);
+  const filename = buildMarkdownFilename(session);
+  const blob = new Blob([md], { type: "text/markdown;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  try {
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    if (document.body && typeof document.body.appendChild === "function") {
+      document.body.appendChild(a);
+    }
+    if (typeof a.click === "function") {
+      a.click();
+    }
+    if (a.parentElement && typeof a.parentElement.removeChild === "function") {
+      a.parentElement.removeChild(a);
+    } else if (typeof a.remove === "function") {
+      a.remove();
+    }
+    showSnack("Downloaded " + filename, { variant: "positive" });
+  } catch (e) {
+    showSnack("Failed to download Markdown", { variant: "error" });
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+// 6b. Session Sharing Modal (Owner Only)
+function normalizeShareEmail(raw) {
+  return String(raw || "").trim().toLowerCase();
+}
+
+function isValidShareEmail(email) {
+  if (!email || email.length > 254 || /\s/.test(email)) return false;
+  const parts = email.split("@");
+  if (parts.length !== 2) return false;
+  const [local, domain] = parts;
+  if (!local || !domain || local.length > 64) return false;
+  if (!domain.includes(".") || domain.startsWith(".") || domain.endsWith(".") || domain.includes("..")) {
+    return false;
+  }
+  return true;
+}
+
+function setShareDialogError(message) {
+  const errorEl = document.getElementById("share-dialog-error");
+  if (!errorEl) return;
+  if (!message) {
+    errorEl.innerHTML = "";
+    return;
+  }
+  errorEl.innerHTML = renderStatusBanner({
+    variant: "error",
+    icon: "warning",
+    bodyHtml: '<span id="share-dialog-error-text"></span>',
+    announceText: message,
+    dedupeKey: "share-modal-error",
+  });
+  const textEl = document.getElementById("share-dialog-error-text");
+  if (textEl) {
+    textEl.textContent = message;
+  }
+}
+
+function getShareSessionRecipients(session) {
+  if (!session || !Array.isArray(session.shared_with)) return [];
+  return session.shared_with
+    .map((entry) => String(entry || "").trim())
+    .filter(Boolean);
+}
+
+function closeShareSessionModal() {
+  const dialog = document.getElementById("share-session-dialog");
+  if (dialog && dialog.open && typeof dialog.close === "function") {
+    dialog.close();
+  }
+}
+
+function renderShareDialogContent(session, options = {}) {
+  const content = document.getElementById("share-dialog-content");
+  if (!content || !session) return;
+
+  const recipients = getShareSessionRecipients(session);
+  const recipientsHtml = recipients.length === 0
+    ? '<lustrous-text id="share-empty-state" variant="body-small" muted>Not shared with anyone yet.</lustrous-text>'
+    : '<ul id="share-recipients-list" class="share-recipients-list">' +
+      recipients.map((_, idx) =>
+        '<li class="share-recipient-row" data-recipient-idx="' + idx + '">' +
+        '<span class="share-recipient-email" data-recipient-idx="' + idx + '"></span>' +
+        '<lustrous-button class="share-remove-btn" data-recipient-idx="' + idx + '" variant="outline" size="xs" icon="close">Remove</lustrous-button>' +
+        '</li>'
+      ).join("") +
+      '</ul>';
+
+  content.innerHTML =
+    '<div class="share-dialog-inner">' +
+    '<lustrous-flex align="center" justify="space-between" gap="s" wrap="wrap">' +
+    '<lustrous-flex direction="column" gap="xs">' +
+    '<lustrous-text id="share-dialog-title" variant="title-large" heading="2">Share Conversation</lustrous-text>' +
+    '<lustrous-text id="share-dialog-subtitle" variant="body-small" muted></lustrous-text>' +
+    '</lustrous-flex>' +
+    '<lustrous-button id="share-close-btn" variant="on-surface-variant" size="s">Close</lustrous-button>' +
+    '</lustrous-flex>' +
+
+    '<form id="share-add-form" class="share-add-form" novalidate>' +
+    '<div class="share-email-field">' +
+    '<label class="share-email-label" for="share-email-input">Recipient email</label>' +
+    '<input type="email" id="share-email-input" class="share-email-input" placeholder="colleague@example.com" autocomplete="email" maxlength="254" />' +
+    '</div>' +
+    '<lustrous-button id="share-add-btn" type="button" variant="accent" size="s" icon="add">Add</lustrous-button>' +
+    '</form>' +
+
+    '<div id="share-dialog-error"></div>' +
+
+    '<lustrous-flex direction="column" gap="s">' +
+    '<lustrous-text variant="title-small" heading="3">Shared with (' + recipients.length + ')</lustrous-text>' +
+    recipientsHtml +
+    '</lustrous-flex>' +
+
+    '<div id="share-allowlist-note" class="share-allowlist-note">' +
+    'Recipients must also be on your deployment\'s authorized users allowlist (<code>make authorize EMAIL=...</code>).' +
+    '</div>' +
+    '</div>';
+
+  const subtitleEl = document.getElementById("share-dialog-subtitle");
+  if (subtitleEl) {
+    subtitleEl.textContent = (session.title || "").trim() || "Untitled Conversation";
+  }
+
+  content.querySelectorAll(".share-recipient-email").forEach((el) => {
+    const idx = Number(el.getAttribute("data-recipient-idx"));
+    if (Number.isInteger(idx) && recipients[idx] !== undefined) {
+      el.textContent = recipients[idx];
+    }
+  });
+  content.querySelectorAll(".share-remove-btn").forEach((btn) => {
+    const idx = Number(btn.getAttribute("data-recipient-idx"));
+    if (Number.isInteger(idx) && recipients[idx] !== undefined) {
+      const email = recipients[idx];
+      btn.setAttribute("aria-label", "Remove " + email + " from shared list");
+      btn.addEventListener("click", () => {
+        if (shareDialogInFlight || isButtonLoading(btn)) return;
+        const nextList = recipients.filter((_, i) => i !== idx);
+        updateSessionSharing(session.id, nextList, {
+          action: "remove",
+          targetEmail: email,
+          nextFocusIdx: idx,
+        });
+      });
+    }
+  });
+
+  document.getElementById("share-close-btn")?.addEventListener("click", () => {
+    closeShareSessionModal();
+  });
+
+  const handleAddRecipient = () => {
+    if (shareDialogInFlight) return;
+    const input = document.getElementById("share-email-input");
+    const email = normalizeShareEmail(input ? input.value : "");
+    if (!isValidShareEmail(email)) {
+      setShareDialogError("Enter a valid email address.");
+      focusElementSafe(input, { preventScroll: true });
+      return;
+    }
+    const existingLower = recipients.map((r) => r.toLowerCase());
+    if (existingLower.includes(email)) {
+      setShareDialogError(email + " is already in the shared list.");
+      focusElementSafe(input, { preventScroll: true });
+      return;
+    }
+    const caller = getEffectiveCaller();
+    const ownerEmail = normalizeShareEmail(session.owner_email || caller.email || "");
+    if (ownerEmail && email === ownerEmail) {
+      setShareDialogError("You already own this conversation.");
+      focusElementSafe(input, { preventScroll: true });
+      return;
+    }
+    setShareDialogError("");
+    updateSessionSharing(session.id, [...recipients, email], {
+      action: "add",
+      targetEmail: email,
+    });
+  };
+
+  document.getElementById("share-add-btn")?.addEventListener("click", handleAddRecipient);
+  document.getElementById("share-add-form")?.addEventListener("submit", (e) => {
+    if (e && typeof e.preventDefault === "function") e.preventDefault();
+    handleAddRecipient();
+  });
+  document.getElementById("share-email-input")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      if (e && typeof e.preventDefault === "function") e.preventDefault();
+      handleAddRecipient();
+    }
+  });
+
+  if (options.focusTarget === "input") {
+    requestAnimationFrame(() => {
+      const input = document.getElementById("share-email-input");
+      focusElementSafe(input, { preventScroll: true });
+    });
+  } else if (typeof options.focusRemoveIdx === "number") {
+    requestAnimationFrame(() => {
+      const currentContent = document.getElementById("share-dialog-content");
+      const removeBtns = currentContent ? Array.from(currentContent.querySelectorAll(".share-remove-btn")) : [];
+      if (removeBtns.length > 0) {
+        const clamped = Math.min(Math.max(0, options.focusRemoveIdx), removeBtns.length - 1);
+        focusElementSafe(removeBtns[clamped], { preventScroll: true });
+      } else {
+        const input = document.getElementById("share-email-input");
+        focusElementSafe(input, { preventScroll: true });
+      }
+    });
+  }
+}
+
+function openShareSessionModal(session) {
+  if (!session || !canModifySession(session)) return;
+  const dialog = document.getElementById("share-session-dialog");
+  const content = document.getElementById("share-dialog-content");
+  if (!dialog || !content) return;
+
+  shareDialogSessionId = session.id;
+  shareDialogTriggerEl = document.activeElement || document.getElementById("share-session-btn");
+  clearShareModalLiveRegion();
+
+  dialog.onclose = () => {
+    clearShareModalLiveRegion();
+    shareDialogSessionId = null;
+    const trigger = shareDialogTriggerEl;
+    shareDialogTriggerEl = null;
+    const fallbackBtn = document.getElementById("share-session-btn");
+    const target = (trigger && trigger !== document.body) ? trigger : fallbackBtn;
+    if (target) {
+      focusElementSafe(target, { preventScroll: true });
+    }
+  };
+
+  if (!dialog.__shareEscapeBound) {
+    dialog.__shareEscapeBound = true;
+    dialog.addEventListener("keydown", (e) => {
+      if (e && e.key === "Escape" && dialog.open) {
+        if (typeof e.preventDefault === "function") e.preventDefault();
+        dialog.close();
+      }
+    });
+  }
+
+  if (!dialog.open && typeof dialog.showModal === "function") {
+    dialog.showModal();
+  }
+  renderShareDialogContent(session, { focusTarget: "input" });
+}
+
+async function updateSessionSharing(sessionId, nextSharedWith, meta = {}) {
+  const addBtn = document.getElementById("share-add-btn");
+  const content = document.getElementById("share-dialog-content");
+  shareDialogInFlight = true;
+  setButtonLoading(addBtn, true);
+  if (content) {
+    content.querySelectorAll(".share-remove-btn").forEach((b) => setButtonLoading(b, true));
+  }
+
+  try {
+    const resp = await apiRequest("/api/sessions/" + sessionId + "/sharing", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ shared_with: nextSharedWith }),
+    });
+    const updated = await resp.json();
+    const updatedRecipients = Array.isArray(updated.shared_with) ? updated.shared_with : [];
+
+    if (activeDetailSession && activeDetailSession.id === sessionId) {
+      activeDetailSession = Object.assign({}, activeDetailSession, updated, {
+        shared_with: updatedRecipients,
+      });
+      activeDetailSnapshot = JSON.stringify({ session: activeDetailSession, segments: activeDetailSegments });
+    }
+    cachedSessions = cachedSessions.map((item) =>
+      item && item.id === sessionId
+        ? Object.assign({}, item, { shared_with: updatedRecipients })
+        : item
+    );
+
+    const statusMsg = meta.action === "remove"
+      ? "Removed " + meta.targetEmail + " from shared list"
+      : "Shared with " + meta.targetEmail;
+
+    if (shareDialogSessionId === sessionId) {
+      const targetSession = (activeDetailSession && activeDetailSession.id === sessionId)
+        ? activeDetailSession
+        : Object.assign({ id: sessionId }, updated, { shared_with: updatedRecipients });
+      renderShareDialogContent(targetSession, meta.action === "remove"
+        ? { focusRemoveIdx: meta.nextFocusIdx }
+        : { focusTarget: "input" }
+      );
+    }
+
+    announceStatus(statusMsg, { dedupeKey: "share-modal-status" });
+    showSnack(statusMsg, { variant: "positive" });
+  } catch (e) {
+    setShareDialogError("Failed to update sharing: " + e.message);
+  } finally {
+    shareDialogInFlight = false;
+    setButtonLoading(document.getElementById("share-add-btn"), false);
+    const currentContent = document.getElementById("share-dialog-content");
+    if (currentContent) {
+      currentContent.querySelectorAll(".share-remove-btn").forEach((b) => setButtonLoading(b, false));
+    }
   }
 }
 
@@ -2204,6 +2984,14 @@ function renderDuplicateCompareContent(dialog, a, b, reason) {
       ? '<lustrous-badge tone="cobalt">Identical audio (SHA-256 match)</lustrous-badge>'
       : '<lustrous-badge tone="neutral">Different audio payloads</lustrous-badge>') +
     '</lustrous-flex>';
+  const canResolveDup = canModifySession(a) && canModifySession(b);
+  const dupActionsHtml = canResolveDup
+    ? '<div class="dup-actions">' +
+      '<lustrous-button id="dup-keep-both-btn" variant="outline" size="s">Keep Both</lustrous-button>' +
+      '<lustrous-button id="dup-keep-a-btn" variant="primary" size="s">Keep A (Delete B)</lustrous-button>' +
+      '<lustrous-button id="dup-keep-b-btn" variant="primary" size="s">Keep B (Delete A)</lustrous-button>' +
+      '</div>'
+    : "";
   content.innerHTML =
     '<div class="dup-dialog-inner">' +
     renderDuplicateDialogHeader(badgesHtml) +
@@ -2212,11 +3000,7 @@ function renderDuplicateCompareContent(dialog, a, b, reason) {
     renderCol(b, durA, "Recording B", "dup-audio-b", "dup-audio-status-b", "dup-load-audio-b") +
     '</div>' +
     '<div id="dup-dialog-error"></div>' +
-    '<div class="dup-actions">' +
-    '<lustrous-button id="dup-keep-both-btn" variant="outline" size="s">Keep Both</lustrous-button>' +
-    '<lustrous-button id="dup-keep-a-btn" variant="primary" size="s">Keep A (Delete B)</lustrous-button>' +
-    '<lustrous-button id="dup-keep-b-btn" variant="primary" size="s">Keep B (Delete A)</lustrous-button>' +
-    '</div>' +
+    dupActionsHtml +
     '</div>';
 
   const sharedTargets = (sameHash && a.has_audio && b.has_audio)
@@ -2320,4 +3104,14 @@ function escapeHtml(str) {
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#039;");
+}
+
+if (typeof window !== "undefined") {
+  window.__OMI_SPA__ = {
+    formatSessionMarkdown,
+    buildMarkdownFilename,
+    canModifySession,
+    isSharedWithViewer,
+    fetchCurrentCaller,
+  };
 }

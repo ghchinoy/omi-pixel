@@ -818,7 +818,7 @@ function createDomSpaContext(options = {}) {
     return parent.children;
   }
 
-  const dupDialogNode = makeNode("dialog", new Map([["id", "dup-compare-dialog"]]));
+  const dupDialogNode = makeNode("dialog", new Map([["id", "dup-compare-dialog"], ["aria-labelledby", "dup-dialog-title"]]));
   const dupContentNode = makeNode("div", new Map([["id", "dup-dialog-content"]]), dupDialogNode);
   dupDialogNode.children.push(dupContentNode);
   dupDialogNode.showModal = function () {
@@ -829,22 +829,79 @@ function createDomSpaContext(options = {}) {
     if (typeof this.onclose === "function") this.onclose();
   };
 
+  const shareDialogNode = makeNode("dialog", new Map([["id", "share-session-dialog"], ["aria-labelledby", "share-dialog-title"]]));
+  const shareContentNode = makeNode("div", new Map([["id", "share-dialog-content"]]), shareDialogNode);
+  const shareLiveRegionNode = makeNode("div", new Map([["id", "share-live-region"]]), shareDialogNode);
+  shareDialogNode.children.push(shareContentNode, shareLiveRegionNode);
+  shareDialogNode.showModal = function () {
+    this.open = true;
+  };
+  shareDialogNode.close = function () {
+    this.open = false;
+    if (typeof this.onclose === "function") this.onclose();
+  };
+
+  const downloadedAnchors = [];
+  body.children = [];
+  body.appendChild = function (el) {
+    el.parentElement = body;
+    body.children.push(el);
+    return el;
+  };
+  body.removeChild = function (el) {
+    const idx = body.children.indexOf(el);
+    if (idx >= 0) body.children.splice(idx, 1);
+    el.parentElement = null;
+    return el;
+  };
+  doc.createElement = function (tag) {
+    const el = makeNode(tag);
+    el.href = "";
+    el.download = "";
+    el.clicked = false;
+    el.click = function () {
+      el.clicked = true;
+      downloadedAnchors.push({ href: el.href, download: el.download });
+    };
+    el.remove = function () {
+      if (el.parentElement && typeof el.parentElement.removeChild === "function") {
+        el.parentElement.removeChild(el);
+      }
+    };
+    return el;
+  };
+
   const rootNodes = [
     makeNode("a", new Map([["href", "#app-view"], ["class", "skip-link"]])),
     makeNode("main", new Map([["id", "app-view"], ["tabindex", "-1"]])),
     makeNode("div", new Map([["id", "app-live-region"]])),
     makeNode("div", new Map([["id", "dup-live-region"]])),
     dupDialogNode,
+    shareDialogNode,
     makeNode("div", new Map([["id", "header-actions"]])),
     makeNode("div", new Map([["id", "theme-switcher"]])),
     makeNode("button", new Map([["id", "brand-home-btn"]])),
   ];
 
   let blobCounter = 0;
+  const createdBlobs = [];
   const createdBlobUrls = [];
   const revokedBlobUrls = [];
+  const snackCalls = [];
+  const clipboardWrites = [];
+  let clipboardError = null;
   let customFetch = null;
   const windowListeners = new Map();
+
+  class MockBlob {
+    constructor(parts, opts = {}) {
+      this.parts = Array.isArray(parts) ? parts.slice() : [parts];
+      this.type = opts.type || "";
+      this.textContent = this.parts.map((p) => String(p ?? "")).join("");
+      this.size = this.textContent.length;
+      createdBlobs.push(this);
+    }
+  }
 
   const sandbox = {
     console,
@@ -860,6 +917,7 @@ function createDomSpaContext(options = {}) {
     Promise,
     Error,
     JSON,
+    Blob: MockBlob,
     AbortController,
     URL: {
       createObjectURL: () => {
@@ -883,7 +941,9 @@ function createDomSpaContext(options = {}) {
     },
     readLustrousThemePreference: () => "system",
     setLustrousTheme: () => {},
-    showSnack: () => {},
+    showSnack: (msg, opts) => {
+      snackCalls.push({ message: msg, opts: opts || null });
+    },
     fetch: async (url, options) => {
       if (typeof customFetch === "function") {
         return customFetch(url, options);
@@ -927,7 +987,14 @@ function createDomSpaContext(options = {}) {
         }
       },
     },
-    navigator: { clipboard: { writeText: async () => {} } },
+    navigator: {
+      clipboard: {
+        writeText: async (text) => {
+          if (clipboardError) throw clipboardError;
+          clipboardWrites.push(text);
+        },
+      },
+    },
   };
 
   vm.createContext(sandbox);
@@ -956,6 +1023,20 @@ function createDomSpaContext(options = {}) {
         currentUser = customUser || { email: "test@localhost", displayName: "Test User" };
         currentIdToken = "test-token";
       },
+      setCaller(caller) {
+        currentCaller = caller ? normalizeCaller(caller) : null;
+      },
+      fetchCurrentCaller,
+      canModifySession,
+      isSharedWithViewer,
+      formatSessionMarkdown,
+      buildMarkdownFilename,
+      copyMarkdownToClipboard,
+      downloadSessionMarkdown,
+      openShareSessionModal,
+      resummarizeSession,
+      saveSpeakerLabel,
+      getCachedSessions: () => cachedSessions.slice(),
       renderSessionList,
       renderSessionDetail,
       applyUpdatedSpeakerDetail,
@@ -998,6 +1079,12 @@ function createDomSpaContext(options = {}) {
     setApiDetail(id, detail) { apiDetails[id] = detail; },
     setFetchError(status) { fetchError = status; },
     setFetchImpl(fn) { customFetch = fn; },
+    setClipboardError(err) { clipboardError = err; },
+    getClipboardWrites() { return clipboardWrites.slice(); },
+    getSnackCalls() { return snackCalls.slice(); },
+    resetSnackCalls() { snackCalls.length = 0; },
+    getCreatedBlobs() { return createdBlobs.slice(); },
+    getDownloadedAnchors() { return downloadedAnchors.slice(); },
     getCreatedBlobUrls() { return createdBlobUrls.slice(); },
     getRevokedBlobUrls() { return revokedBlobUrls.slice(); },
     setDeferredRaf(val) { deferredRaf = val; },
@@ -3565,6 +3652,665 @@ func TestDeferredAudioLoadFocusPreservation(t *testing.T) {
   assert.equal(diffBtnB.getAttribute("aria-busy"), null);
   assert.equal(ctx.document.activeElement, diffBtnB, "modal network error must keep focus on #dup-load-audio-b");
   assert.equal(ctx.document.getElementById("dup-live-region").getAttribute("message"), "Recording B: Audio load error");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+	runNodeScript(t, harness)
+}
+
+func TestFormatSessionMarkdownAndExportActions(t *testing.T) {
+	inlineScript := extractInlineScript(t)
+	harness := buildDomHarnessPrefix(inlineScript) + `
+(async () => {
+  const flush = () => new Promise((r) => setImmediate(r));
+  const ctx = createDomSpaContext();
+  ctx.spa.setCaller({ uid: "viewer-1", email: "viewer@example.com", role: "member", is_admin: false, auth_disabled: false });
+
+  // 1. Verbatim session with speaker_labels, user_speaker_id, summary, and shared owner
+  const verbatimSession = {
+    id: "sess_abc123",
+    owner_uid: "owner-9",
+    owner_email: "alice@example.com",
+    title: "Q4 Roadmap & <Launch> \"v2\"\nFollow-up",
+    started_at: "2026-06-01T15:30:00Z",
+    duration_seconds: 95,
+    transcription_mode: "verbatim",
+    language: "en-US",
+    status: "completed",
+    summary: "Discussed Q4 milestones & owners.",
+    speaker_labels: { "0": "Dr. O'Connor", "1": "Bob" },
+    user_speaker_id: 1,
+    segments: [
+      { speaker_id: 0, speaker: "Speaker 1", start: 0, end: 14.4, text: "Let's review <Q4> & targets." },
+      { speaker_id: 1, speaker: "Speaker 2", start: 14.8, end: 75.2, text: "Sounds good — ship it!" },
+    ],
+  };
+
+  const md1 = ctx.spa.formatSessionMarkdown(verbatimSession);
+  assert.ok(md1.startsWith('# Q4 Roadmap & <Launch> "v2" Follow-up\n\n'), "title should normalize newlines without HTML-escaping: " + md1);
+  assert.ok(md1.includes("- **Date:** 2026-06-01T15:30:00Z\n"));
+  assert.ok(md1.includes("- **Duration:** 1m 35s\n"));
+  assert.ok(md1.includes("- **Mode:** Verbatim\n"));
+  assert.ok(md1.includes("- **Language:** en-US\n"));
+  assert.ok(md1.includes("- **Shared by:** alice@example.com\n"));
+  assert.ok(md1.includes("## Summary\n\nDiscussed Q4 milestones & owners.\n"));
+  assert.ok(!md1.includes("## Smart Transcript"));
+  assert.ok(md1.includes("## Transcript\n\n**Dr. O'Connor** _(0:00 – 0:14)_: Let's review <Q4> & targets.\n"));
+  assert.ok(md1.includes("**Bob (Me)** _(0:14 – 1:15)_: Sounds good — ship it!\n"));
+
+  // Verify exposed window.__OMI_SPA__.formatSessionMarkdown matches
+  assert.equal(ctx.window.__OMI_SPA__.formatSessionMarkdown(verbatimSession), md1);
+
+  // 2. Smart mode session with missing summary
+  ctx.spa.setCaller({ uid: "owner-9", email: "alice@example.com", role: "member", is_admin: false, auth_disabled: false });
+  const smartSession = {
+    id: "smart-77",
+    owner_uid: "owner-9",
+    owner_email: "alice@example.com",
+    title: "   ",
+    created_at: "2026-06-02T10:00:00Z",
+    duration_seconds: 42,
+    transcription_mode: "smart",
+    status: "completed",
+    summary: "   ",
+    smart_transcript: "Clean corrected monologue with zero filler words.",
+    segments: [],
+  };
+  const md2 = ctx.spa.formatSessionMarkdown(smartSession);
+  assert.ok(md2.startsWith("# Untitled Conversation\n\n"));
+  assert.ok(md2.includes("- **Mode:** Smart\n"));
+  assert.ok(!md2.includes("- **Shared by:**"), "owner export must not include Shared by line");
+  assert.ok(!md2.includes("## Summary"), "missing summary must omit ## Summary");
+  assert.ok(md2.includes("## Smart Transcript\n\nClean corrected monologue with zero filler words.\n"));
+  assert.ok(!md2.includes("## Transcript\n"), "empty segments must omit ## Transcript");
+
+  // 3. Slugified filename safety
+  assert.equal(ctx.spa.buildMarkdownFilename(verbatimSession), "q4-roadmap-launch-v2-follow-up-sess_abc123.md");
+  assert.equal(ctx.spa.buildMarkdownFilename({ id: "../bad/id", title: "!!!" }), "conversation-badid.md");
+
+  // 4. Copy Markdown & Download .md buttons on Session Detail
+  ctx.setApiDetail("sess_abc123", {
+    Session: verbatimSession,
+    segments: verbatimSession.segments,
+  });
+  await ctx.spa.renderSessionDetail("sess_abc123", false);
+
+  const copyMdBtn = ctx.document.getElementById("copy-markdown-btn");
+  const dlMdBtn = ctx.document.getElementById("download-markdown-btn");
+  assert.ok(copyMdBtn, "expected #copy-markdown-btn on completed session detail");
+  assert.ok(dlMdBtn, "expected #download-markdown-btn on completed session detail");
+
+  ctx.resetSnackCalls();
+  copyMdBtn.dispatchEvent("click", {});
+  await flush();
+  assert.equal(ctx.getClipboardWrites().length, 1);
+  assert.ok(ctx.getClipboardWrites()[0].includes("**Dr. O'Connor** _(0:00 – 0:14)_:"));
+  assert.equal(ctx.getSnackCalls()[0].message, "Markdown copied to clipboard");
+  assert.equal(ctx.getSnackCalls()[0].opts?.variant, "positive");
+
+  // Copy Markdown clipboard failure -> error snackbar
+  ctx.resetSnackCalls();
+  ctx.setClipboardError(new Error("permission denied"));
+  copyMdBtn.dispatchEvent("click", {});
+  await flush();
+  assert.equal(ctx.getSnackCalls()[0].message, "Failed to copy Markdown");
+  assert.equal(ctx.getSnackCalls()[0].opts?.variant, "error");
+  ctx.setClipboardError(null);
+
+  // Download .md -> text/markdown;charset=utf-8 Blob, safe filename, revokeObjectURL called
+  ctx.resetSnackCalls();
+  dlMdBtn.dispatchEvent("click", {});
+  const blobs = ctx.getCreatedBlobs();
+  assert.equal(blobs.length, 1, "expected 1 Blob created for download");
+  assert.equal(blobs[0].type, "text/markdown;charset=utf-8");
+  assert.ok(blobs[0].textContent.includes("# Q4 Roadmap"));
+
+  const downloads = ctx.getDownloadedAnchors();
+  assert.equal(downloads.length, 1, "expected 1 anchor click for download");
+  assert.equal(downloads[0].download, "q4-roadmap-launch-v2-follow-up-sess_abc123.md");
+  assert.equal(ctx.getCreatedBlobUrls().length, 1);
+  assert.deepEqual(ctx.getRevokedBlobUrls(), ctx.getCreatedBlobUrls(), "download object URL must be revoked immediately after click");
+  assert.equal(ctx.getSnackCalls()[0].opts?.variant, "positive");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+	runNodeScript(t, harness)
+}
+
+func TestShareSessionDialogAndCallerIdentity(t *testing.T) {
+	// Verify rendered index.html contains #share-session-dialog with aria-labelledby
+	tmpl, err := ParseTemplates()
+	if err != nil {
+		t.Fatalf("ParseTemplates() error = %v", err)
+	}
+	var buf bytes.Buffer
+	if err := tmpl.Execute(&buf, WebConfig{AuthDisabled: true}); err != nil {
+		t.Fatalf("tmpl.Execute() error = %v", err)
+	}
+	html := buf.String()
+	for _, want := range []string{
+		`<dialog id="share-session-dialog" class="share-dialog" aria-labelledby="share-dialog-title">`,
+		`<div id="share-dialog-content"></div>`,
+		`<lustrous-live-region id="share-live-region" region-role="status"></lustrous-live-region>`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("index.html missing %q", want)
+		}
+	}
+
+	inlineScript := extractInlineScript(t)
+	harness := buildDomHarnessPrefix(inlineScript) + `
+(async () => {
+  const flush = () => new Promise((r) => setImmediate(r));
+  const ctx = createDomSpaContext();
+
+  // 1. GET /api/me populates caller identity and ACL helpers
+  ctx.setFetchImpl(async (url) => {
+    if (url === "/api/me") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          uid: "owner-uid-1",
+          email: "owner@example.com",
+          role: "member",
+          is_admin: false,
+          auth_disabled: false,
+        }),
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  });
+  const caller = await ctx.spa.fetchCurrentCaller();
+  assert.equal(caller.uid, "owner-uid-1");
+  assert.equal(caller.email, "owner@example.com");
+  assert.equal(caller.is_admin, false);
+  assert.equal(ctx.spa.canModifySession({ owner_uid: "owner-uid-1" }), true);
+  assert.equal(ctx.spa.canModifySession({ owner_uid: "" }), true);
+  assert.equal(ctx.spa.canModifySession({ owner_uid: "other-uid" }), false);
+  assert.equal(ctx.spa.isSharedWithViewer({ owner_uid: "other-uid" }), true);
+  assert.equal(ctx.spa.isSharedWithViewer({ owner_uid: "owner-uid-1" }), false);
+
+  // Graceful fallback when /api/me fails (404)
+  ctx.spa.setCaller(null);
+  ctx.spa.setAuth({ uid: "fallback-uid", email: "fb@example.com", displayName: "Fallback" });
+  ctx.setFetchImpl(async () => ({ ok: false, status: 404, text: async () => "not found" }));
+  assert.equal(await ctx.spa.fetchCurrentCaller(), null);
+  assert.equal(ctx.spa.canModifySession({ owner_uid: "fallback-uid" }), true);
+  assert.equal(ctx.spa.canModifySession({ owner_uid: "someone-else" }), false);
+  assert.equal(ctx.spa.canModifySession({ owner_uid: "" }), true);
+
+  // 2. Owner Share UI flow: open dialog, validate, duplicate guard, PATCH add, PATCH remove, error, Escape close + focus restore
+  ctx.spa.setCaller({ uid: "owner-uid-1", email: "owner@example.com", role: "member", is_admin: false, auth_disabled: false });
+  const detailSession = {
+    id: "share-sess-1",
+    owner_uid: "owner-uid-1",
+    owner_email: "owner@example.com",
+    shared_with: ["existing@example.com"],
+    title: "Architecture Review",
+    status: "completed",
+    has_audio: true,
+  };
+  const patchRequests = [];
+  let patchFailStatus = null;
+
+  ctx.setFetchImpl(async (url, opts = {}) => {
+    if (url === "/api/sessions/share-sess-1") {
+      return { ok: true, status: 200, json: async () => ({ Session: detailSession, segments: [] }) };
+    }
+    if (url === "/api/sessions/share-sess-1/sharing" && opts.method === "PATCH") {
+      const body = JSON.parse(opts.body);
+      patchRequests.push(body);
+      if (patchFailStatus) {
+        return { ok: false, status: patchFailStatus, text: async () => "invalid recipient in shared_with" };
+      }
+      detailSession.shared_with = body.shared_with;
+      return { ok: true, status: 200, json: async () => ({ ...detailSession }) };
+    }
+    return { ok: true, status: 200, json: async () => [] };
+  });
+
+  await ctx.spa.renderSessionDetail("share-sess-1", false);
+  const shareBtn = ctx.document.getElementById("share-session-btn");
+  assert.ok(shareBtn, "owner must see #share-session-btn");
+  shareBtn.focus();
+  assert.equal(ctx.document.activeElement, shareBtn);
+
+  shareBtn.dispatchEvent("click", {});
+  const dialog = ctx.document.getElementById("share-session-dialog");
+  assert.equal(dialog.open, true, "clicking Share must open #share-session-dialog");
+  assert.equal(dialog.getAttribute("aria-labelledby"), "share-dialog-title");
+  assert.equal(ctx.document.activeElement.id, "share-email-input", "opening Share dialog must move focus to #share-email-input");
+
+  // Verify label and allowlist helper note
+  const content = ctx.document.getElementById("share-dialog-content");
+  const labelEl = content.querySelector('label[for="share-email-input"]');
+  assert.ok(labelEl, "expected <label for=\"share-email-input\">");
+  assert.ok(content.innerHTML.includes("make authorize EMAIL=..."), "expected allowlist helper note in Share dialog");
+
+  // Verify existing recipient rendered via textContent with accessible Remove aria-label
+  const emailSpans = content.querySelectorAll(".share-recipient-email");
+  assert.equal(emailSpans.length, 1);
+  assert.equal(emailSpans[0].textContent, "existing@example.com");
+  const removeBtns = content.querySelectorAll(".share-remove-btn");
+  assert.equal(removeBtns[0].getAttribute("aria-label"), "Remove existing@example.com from shared list");
+
+  // Client-side invalid email rejected without API call
+  const input = ctx.document.getElementById("share-email-input");
+  const addBtn = ctx.document.getElementById("share-add-btn");
+  input.value = "not-an-email";
+  addBtn.dispatchEvent("click", {});
+  assert.equal(patchRequests.length, 0, "invalid email must not call PATCH /sharing");
+  assert.equal(ctx.document.getElementById("share-dialog-error-text").textContent, "Enter a valid email address.");
+
+  // Duplicate email (mixed case + whitespace) rejected without API call
+  input.value = "  EXISTING@Example.com ";
+  addBtn.dispatchEvent("click", {});
+  assert.equal(patchRequests.length, 0, "duplicate email must not call PATCH /sharing");
+  assert.match(ctx.document.getElementById("share-dialog-error-text").textContent, /already in the shared list/);
+
+  // Owner self-share rejected without API call
+  input.value = "OWNER@example.com";
+  addBtn.dispatchEvent("click", {});
+  assert.equal(patchRequests.length, 0, "owner email must not call PATCH /sharing");
+
+  // Valid new recipient triggers PATCH with trimmed lowercase email
+  ctx.resetSnackCalls();
+  input.value = "  Colleague@Example.COM  ";
+  addBtn.dispatchEvent("click", {});
+  await flush();
+  await flush();
+
+  assert.equal(patchRequests.length, 1);
+  assert.deepEqual(patchRequests[0], { shared_with: ["existing@example.com", "colleague@example.com"] });
+  const updatedEmails = ctx.document.getElementById("share-dialog-content").querySelectorAll(".share-recipient-email");
+  assert.equal(updatedEmails.length, 2);
+  assert.equal(updatedEmails[1].textContent, "colleague@example.com");
+  assert.equal(ctx.document.getElementById("share-live-region").getAttribute("message"), "Shared with colleague@example.com");
+  assert.equal(ctx.getSnackCalls()[0].message, "Shared with colleague@example.com");
+  assert.equal(ctx.document.activeElement.id, "share-email-input", "focus should return to #share-email-input after add");
+
+  // Remove first recipient triggers PATCH without it
+  ctx.resetSnackCalls();
+  const removeBtn0 = ctx.document.getElementById("share-dialog-content").querySelectorAll(".share-remove-btn")[0];
+  removeBtn0.dispatchEvent("click", {});
+  await flush();
+  await flush();
+
+  assert.equal(patchRequests.length, 2);
+  assert.deepEqual(patchRequests[1], { shared_with: ["colleague@example.com"] });
+  const afterRemove = ctx.document.getElementById("share-dialog-content").querySelectorAll(".share-recipient-email");
+  assert.equal(afterRemove.length, 1);
+  assert.equal(afterRemove[0].textContent, "colleague@example.com");
+  assert.equal(ctx.getSnackCalls()[0].message, "Removed existing@example.com from shared list");
+
+  // Server error renders inline error and keeps dialog open
+  patchFailStatus = 400;
+  const input2 = ctx.document.getElementById("share-email-input");
+  input2.value = "bad-server@example.com";
+  ctx.document.getElementById("share-add-btn").dispatchEvent("click", {});
+  await flush();
+  await flush();
+  assert.equal(dialog.open, true, "dialog must stay open on PATCH error");
+  assert.match(ctx.document.getElementById("share-dialog-error-text").textContent, /Failed to update sharing/);
+  patchFailStatus = null;
+
+  // Escape closes dialog and restores focus to #share-session-btn
+  dialog.dispatchEvent("keydown", { key: "Escape", preventDefault() {} });
+  assert.equal(dialog.open, false, "Escape must close #share-session-dialog");
+  assert.equal(ctx.document.activeElement.id, "share-session-btn", "closing Share dialog must restore focus to #share-session-btn");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+	runNodeScript(t, harness)
+}
+
+func TestReadOnlyViewerModeListAndDetail(t *testing.T) {
+	inlineScript := extractInlineScript(t)
+	harness := buildDomHarnessPrefix(inlineScript) + `
+(async () => {
+  const flush = () => new Promise((r) => setImmediate(r));
+  const unsafeOwnerEmail = 'alice+<b>xss</b>@example.com';
+  const sharedSessions = [
+    {
+      id: "shared-1",
+      owner_uid: "owner-1",
+      owner_email: unsafeOwnerEmail,
+      shared_with: ["viewer@example.com"],
+      title: "Shared Product Sync",
+      status: "completed",
+      started_at: "2026-06-01T09:00:00Z",
+      duration_seconds: 120,
+      audio_sha256: "dup-shared-hash",
+      has_audio: true,
+    },
+    {
+      id: "shared-2",
+      owner_uid: "owner-1",
+      owner_email: unsafeOwnerEmail,
+      shared_with: ["viewer@example.com"],
+      title: "Shared Product Sync Duplicate",
+      status: "completed",
+      started_at: "2026-06-01T09:00:03Z",
+      duration_seconds: 120,
+      audio_sha256: "dup-shared-hash",
+      has_audio: true,
+    },
+  ];
+
+  const ctx = createDomSpaContext({ sessions: sharedSessions });
+  ctx.spa.setCaller({ uid: "viewer-2", email: "viewer@example.com", role: "member", is_admin: false, auth_disabled: false });
+
+  // 1. Session List renders SHARED badge & safe textContent "Shared by ..." and hides duplicate resolve banner for read-only pairs
+  await ctx.spa.renderSessionList(false);
+  const cardsEl = ctx.document.getElementById("sessions-cards");
+  assert.ok(cardsEl.querySelector(".shared-badge"), "shared session list card must render SHARED badge");
+  const sharedMeta = cardsEl.querySelector('.shared-by-text[data-shared-session-id="shared-1"]');
+  assert.ok(sharedMeta, "shared session list card must render .shared-by-text");
+  assert.equal(sharedMeta.textContent, "Shared by " + unsafeOwnerEmail, "owner_email must be set via safe textContent");
+  assert.equal(cardsEl.innerHTML.includes("<b>xss</b>"), false, "owner_email must never be injected into innerHTML");
+  assert.equal(ctx.document.getElementById("duplicates-banner").innerHTML, "", "read-only viewer must not see duplicate resolve banner");
+
+  // 2. Session Detail in read-only viewer mode
+  let audioFetched = false;
+  ctx.setFetchImpl(async (url) => {
+    if (url === "/api/sessions/shared-1") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          Session: {
+            ...sharedSessions[0],
+            summary: "Key takeaways.",
+            speaker_labels: { "0": "Alice" },
+          },
+          segments: [
+            { speaker_id: 0, speaker: "Alice", start: 0, end: 12.5, text: "Welcome everyone." },
+          ],
+        }),
+      };
+    }
+    if (url === "/api/sessions/shared-1/audio") {
+      audioFetched = true;
+      return { ok: true, status: 200, blob: async () => ({ size: 512 * 1024 }) };
+    }
+    return { ok: true, status: 200, json: async () => [] };
+  });
+
+  await ctx.spa.renderSessionDetail("shared-1", false);
+
+  // Shared header badge & safe textContent
+  assert.ok(ctx.document.getElementById("detail-shared-badge"), "detail header must show SHARED badge");
+  const detailSharedBy = ctx.document.getElementById("detail-shared-by-text");
+  assert.ok(detailSharedBy);
+  assert.equal(detailSharedBy.textContent, "Shared by " + unsafeOwnerEmail);
+  assert.equal(ctx.document.getElementById("app-view").innerHTML.includes("<b>xss</b>"), false);
+
+  // Owner-only write controls MUST be absent
+  assert.equal(ctx.document.getElementById("share-session-btn"), null, "viewer must not see #share-session-btn");
+  assert.equal(ctx.document.getElementById("delete-dialog"), null, "viewer must not see #delete-dialog");
+  assert.equal(ctx.document.getElementById("delete-session-btn"), null, "viewer must not see #delete-session-btn");
+  assert.equal(ctx.document.getElementById("resummarize-btn"), null, "viewer must not see #resummarize-btn");
+  assert.equal(ctx.document.getElementById("speaker-roster-container").querySelectorAll(".speaker-name-input").length, 0, "viewer must not see speaker edit inputs");
+  assert.equal(ctx.document.getElementById("speaker-roster-container").querySelectorAll(".speaker-save-btn").length, 0, "viewer must not see speaker Save buttons");
+  assert.equal(ctx.document.getElementById("speaker-roster-container").querySelectorAll(".speaker-me-btn").length, 0, "viewer must not see speaker Me buttons");
+  assert.equal(ctx.document.getElementById("transcript-turns").querySelectorAll(".turn-speaker-btn").length, 0, "viewer must not see clickable rename speaker buttons on turns");
+
+  // Read-only actions MUST be preserved
+  assert.ok(ctx.document.getElementById("copy-transcript-btn"), "viewer must keep #copy-transcript-btn");
+  assert.ok(ctx.document.getElementById("copy-markdown-btn"), "viewer must keep #copy-markdown-btn");
+  assert.ok(ctx.document.getElementById("download-markdown-btn"), "viewer must keep #download-markdown-btn");
+  assert.ok(ctx.document.getElementById("audio-player-container"), "viewer must keep audio player");
+  const playBtn = ctx.document.getElementById("transcript-turns").querySelector(".turn-play-btn");
+  assert.ok(playBtn, "viewer must keep .turn-play-btn");
+  playBtn.dispatchEvent("click", {});
+  await flush();
+  await flush();
+  assert.equal(audioFetched, true, "viewer clicking turn play button must load and play audio");
+  assert.equal(ctx.document.getElementById("session-audio-player").playCalls, 1);
+
+  // Duplicate compare modal omits resolve buttons for read-only pairs
+  ctx.spa.renderDuplicateCompareContent(
+    ctx.document.getElementById("dup-compare-dialog"),
+    { ...sharedSessions[0], segments: [] },
+    { ...sharedSessions[1], segments: [] },
+    "Exact duplicate audio"
+  );
+  assert.equal(ctx.document.getElementById("dup-keep-a-btn"), null, "viewer must not see duplicate resolve actions");
+  assert.equal(ctx.document.getElementById("dup-keep-both-btn"), null, "viewer must not see Keep Both action");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+	runNodeScript(t, harness)
+}
+
+func TestResummarizeWithSpeakerNamesInPlace(t *testing.T) {
+	inlineScript := extractInlineScript(t)
+	harness := buildDomHarnessPrefix(inlineScript) + `
+(async () => {
+  const flush = () => new Promise((r) => setImmediate(r));
+  const initialSession = {
+    id: "resum-1",
+    owner_uid: "owner-1",
+    title: "Speaker 1 and Speaker 2 Sync",
+    summary: "Speaker 1 asked Speaker 2 about the release.",
+    status: "completed",
+    has_audio: true,
+    speaker_labels: {},
+  };
+  const initialSegments = [
+    { speaker_id: 0, speaker: "Speaker 1", start: 0, end: 5, text: "When is the release?" },
+    { speaker_id: 1, speaker: "Speaker 2", start: 5, end: 10, text: "Next Tuesday." },
+  ];
+
+  const ctx = createDomSpaContext({ sessions: [initialSession] });
+  ctx.spa.setCaller({ uid: "owner-1", email: "owner@example.com", role: "member", is_admin: false, auth_disabled: false });
+
+  let resolveResummarize = null;
+  let resummarizeCalls = 0;
+  let lastResummarizeBody = null;
+  let resummarizeFail = false;
+
+  ctx.setFetchImpl(async (url, opts = {}) => {
+    if (url === "/api/sessions") {
+      return { ok: true, status: 200, json: async () => [initialSession] };
+    }
+    if (url === "/api/sessions/resum-1") {
+      return { ok: true, status: 200, json: async () => ({ Session: initialSession, segments: initialSegments }) };
+    }
+    if (url === "/api/sessions/resum-1/speakers" && opts.method === "PATCH") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          Session: { ...initialSession, speaker_labels: { "0": "Alice" } },
+          segments: [
+            { ...initialSegments[0], speaker: "Alice" },
+            initialSegments[1],
+          ],
+        }),
+      };
+    }
+    if (url === "/api/sessions/resum-1/resummarize" && opts.method === "POST") {
+      resummarizeCalls += 1;
+      lastResummarizeBody = opts.body;
+      if (resummarizeFail) {
+        return { ok: false, status: 500, text: async () => "vertex quota exceeded" };
+      }
+      return new Promise((resolve) => {
+        resolveResummarize = resolve;
+      });
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  });
+
+  // Load list first so cachedSessions contains resum-1
+  await ctx.spa.renderSessionList(false);
+  await ctx.spa.renderSessionDetail("resum-1", false);
+
+  const btn = ctx.document.getElementById("resummarize-btn");
+  assert.ok(btn, "owner on completed session with segments must see #resummarize-btn");
+  assert.equal(btn.getAttribute("variant"), "outline");
+  assert.equal(ctx.document.getElementById("resummarize-hint").hidden, true);
+
+  // Saving speaker label highlights #resummarize-btn and reveals #resummarize-hint
+  await ctx.spa.saveSpeakerLabel("resum-1", 0, "Alice");
+  assert.equal(btn.getAttribute("variant"), "accent", "saving speaker name must highlight #resummarize-btn");
+  assert.equal(ctx.document.getElementById("resummarize-hint").hidden, false);
+  assert.match(ctx.document.getElementById("resummarize-hint").textContent, /Speaker names updated/);
+
+  // Click #resummarize-btn: sets aria-busy + aria-disabled while in-flight and prevents double-submits
+  ctx.resetSnackCalls();
+  btn.dispatchEvent("click", {});
+  await flush();
+
+  assert.equal(resummarizeCalls, 1);
+  assert.equal(lastResummarizeBody, "{}");
+  assert.equal(btn.getAttribute("aria-busy"), "true");
+  assert.equal(btn.getAttribute("aria-disabled"), "true");
+
+  // Re-entry click while in-flight must be ignored
+  btn.dispatchEvent("click", {});
+  await flush();
+  assert.equal(resummarizeCalls, 1, "double-submit while in-flight must be blocked");
+
+  // Resolve 200 OK -> updates title & summary in place + cachedSessions + snackbar
+  resolveResummarize({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      id: "resum-1",
+      title: "Alice Release Sync",
+      summary: "Alice confirmed the release ships next Tuesday.",
+      status: "completed",
+      segments: [
+        { ...initialSegments[0], speaker: "Alice" },
+        initialSegments[1],
+      ],
+    }),
+  });
+  await flush();
+  await flush();
+
+  assert.equal(btn.getAttribute("aria-busy"), null);
+  assert.equal(btn.getAttribute("aria-disabled"), null);
+  assert.equal(btn.getAttribute("variant"), "outline");
+  assert.equal(ctx.document.getElementById("resummarize-hint").hidden, true);
+  assert.equal(ctx.document.getElementById("detail-session-title").textContent, "Alice Release Sync");
+  assert.equal(ctx.document.title, "Alice Release Sync - Omi-Pixel Review");
+  assert.equal(ctx.document.getElementById("session-summary-text").textContent, "Alice confirmed the release ships next Tuesday.");
+  assert.equal(ctx.spa.getCachedSessions()[0].title, "Alice Release Sync");
+  assert.equal(ctx.spa.getCachedSessions()[0].summary, "Alice confirmed the release ships next Tuesday.");
+  assert.equal(ctx.getSnackCalls()[0].message, "Summary refreshed with speaker names");
+  assert.equal(ctx.getSnackCalls()[0].opts?.variant, "positive");
+
+  // Error case surfaces error snackbar and clears aria-busy
+  resummarizeFail = true;
+  ctx.resetSnackCalls();
+  btn.dispatchEvent("click", {});
+  await flush();
+  await flush();
+  assert.equal(btn.getAttribute("aria-busy"), null);
+  assert.equal(ctx.getSnackCalls()[0].opts?.variant, "error");
+  assert.match(ctx.getSnackCalls()[0].message, /vertex quota exceeded/);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+	runNodeScript(t, harness)
+}
+
+func TestFailedDiarizationCauseBannerAndSanitization(t *testing.T) {
+	inlineScript := extractInlineScript(t)
+	harness := buildDomHarnessPrefix(inlineScript) + `
+(async () => {
+  const flush = () => new Promise((r) => setImmediate(r));
+  const ctx = createDomSpaContext();
+  ctx.spa.setCaller({ uid: "owner-1", email: "owner@example.com", role: "member", is_admin: false, auth_disabled: false });
+
+  let reprocessCalls = 0;
+  const xssErr = '   Vertex AI returned <img src=x onerror=alert(1)> timeout   ';
+
+  ctx.setFetchImpl(async (url, opts = {}) => {
+    if (url === "/api/sessions/fail-with-msg") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          Session: {
+            id: "fail-with-msg",
+            owner_uid: "owner-1",
+            title: "Failed Sync",
+            status: "failed",
+            has_audio: true,
+            error_message: xssErr,
+          },
+          segments: [],
+        }),
+      };
+    }
+    if (url === "/api/sessions/fail-empty-msg") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          Session: {
+            id: "fail-empty-msg",
+            owner_uid: "owner-1",
+            title: "Failed Sync No Cause",
+            status: "failed",
+            has_audio: true,
+            error_message: "   ",
+          },
+          segments: [],
+        }),
+      };
+    }
+    if (url === "/api/sessions/fail-with-msg/reprocess?async=true" && opts.method === "POST") {
+      reprocessCalls += 1;
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  });
+
+  // 1. Failed session with error_message renders trimmed textContent (never raw HTML) + Reprocess button for owner
+  await ctx.spa.renderSessionDetail("fail-with-msg", false);
+  const banner1 = ctx.document.getElementById("session-failed-banner");
+  const msg1 = ctx.document.getElementById("session-failed-message");
+  assert.ok(banner1, "expected #session-failed-banner for failed session");
+  assert.equal(banner1.getAttribute("variant"), "error");
+  assert.equal(banner1.getAttribute("primary-action"), "Reprocess");
+  assert.equal(msg1.textContent, "Vertex AI returned <img src=x onerror=alert(1)> timeout");
+  assert.equal(ctx.document.getElementById("app-view").innerHTML.includes("<img src=x"), false, "error_message must never be interpolated into innerHTML");
+
+  // Triggering Reprocess action calls POST /reprocess?async=true
+  banner1.dispatchEvent("lustrous-action", { detail: { action: "primary" } });
+  await flush();
+  await flush();
+  assert.equal(reprocessCalls, 1, "Reprocess banner action must invoke /reprocess?async=true");
+
+  // 2. Failed session with empty error_message falls back to clear generic message
+  await ctx.spa.renderSessionDetail("fail-empty-msg", false);
+  const msg2 = ctx.document.getElementById("session-failed-message");
+  assert.ok(msg2.textContent.length > 0, "empty error_message must show generic fallback copy");
+  assert.match(msg2.textContent, /Diarization did not complete/);
+
+  // 3. Read-only viewer viewing a failed session sees error_message WITHOUT Reprocess action
+  ctx.spa.setCaller({ uid: "viewer-9", email: "viewer@example.com", role: "member", is_admin: false, auth_disabled: false });
+  await ctx.spa.renderSessionDetail("fail-with-msg", false);
+  const viewerBanner = ctx.document.getElementById("session-failed-banner");
+  assert.ok(viewerBanner, "viewer should still see failure cause banner");
+  assert.equal(viewerBanner.getAttribute("primary-action"), null, "read-only viewer must not see Reprocess button");
+  assert.equal(ctx.document.getElementById("session-failed-message").textContent, "Vertex AI returned <img src=x onerror=alert(1)> timeout");
 })().catch((err) => {
   console.error(err);
   process.exit(1);
