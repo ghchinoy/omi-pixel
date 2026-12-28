@@ -636,9 +636,28 @@ class ApiClient {
           statusCode: resp.statusCode,
         );
       }
+      final detail = BackendAccessStatus.extractErrorMessage(resp.body);
+      final String errorMessage;
+      if (resp.statusCode == 429) {
+        errorMessage = detail != null
+            ? 'Too many retry requests (HTTP 429): $detail'
+            : 'Too many retry requests (HTTP 429). Please wait a moment and try again.';
+      } else if (resp.statusCode == 401) {
+        errorMessage = detail != null
+            ? 'Authentication required (HTTP 401): $detail'
+            : 'Authentication required (HTTP 401). Please sign in again.';
+      } else if (resp.statusCode == 403) {
+        errorMessage = detail != null
+            ? 'Access denied (HTTP 403): $detail'
+            : 'Access denied (HTTP 403). Your account is not authorized to retry this session.';
+      } else {
+        errorMessage = detail != null
+            ? 'Reprocess failed (HTTP ${resp.statusCode}): $detail'
+            : 'Reprocess failed (HTTP ${resp.statusCode})';
+      }
       return AudioUploadResult(
         statusCode: resp.statusCode,
-        error: 'Reprocess failed (HTTP ${resp.statusCode})',
+        error: errorMessage,
       );
     } catch (e) {
       return AudioUploadResult(error: 'Reprocess error: $e');

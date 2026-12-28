@@ -15,6 +15,7 @@ class Session {
   final String audioUrl;
   final bool hasAudio;
   final SessionStatus status;
+  final String errorMessage;
   final String language;
   final String transcriptionMode;
   final String smartTranscript;
@@ -33,6 +34,7 @@ class Session {
     this.audioUrl = '',
     this.hasAudio = false,
     this.status = SessionStatus.recording,
+    this.errorMessage = '',
     this.language = 'en',
     this.transcriptionMode = 'verbatim',
     this.smartTranscript = '',
@@ -69,6 +71,7 @@ class Session {
       audioUrl: audioUrl,
       hasAudio: hasAudio,
       status: _parseStatus(json['status'] as String?),
+      errorMessage: json['error_message'] as String? ?? '',
       language: json['language'] as String? ?? 'en',
       transcriptionMode: json['transcription_mode'] as String? ?? 'verbatim',
       smartTranscript: smartTranscript,
@@ -109,6 +112,7 @@ class Session {
     'audio_url': audioUrl,
     'has_audio': hasAudio,
     'status': status.name,
+    if (errorMessage.isNotEmpty) 'error_message': errorMessage,
     'language': language,
     'transcription_mode': transcriptionMode,
     'has_smart_transcript': hasSmartTranscript || smartTranscript.trim().isNotEmpty,
@@ -135,6 +139,7 @@ class Session {
         audioUrl == other.audioUrl &&
         hasAudio == other.hasAudio &&
         status == other.status &&
+        errorMessage == other.errorMessage &&
         language == other.language &&
         transcriptionMode == other.transcriptionMode &&
         thisHasSmart == otherHasSmart &&
@@ -167,6 +172,7 @@ class Session {
     String? audioUrl,
     bool? hasAudio,
     SessionStatus? status,
+    String? errorMessage,
     String? transcriptionMode,
     String? smartTranscript,
     bool? hasSmartTranscript,
@@ -182,6 +188,7 @@ class Session {
       audioUrl: audioUrl ?? this.audioUrl,
       hasAudio: hasAudio ?? this.hasAudio,
       status: status ?? this.status,
+      errorMessage: errorMessage ?? this.errorMessage,
       language: language,
       transcriptionMode: transcriptionMode ?? this.transcriptionMode,
       smartTranscript: smartTranscript ?? this.smartTranscript,

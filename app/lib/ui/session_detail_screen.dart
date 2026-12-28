@@ -13,7 +13,9 @@ import '../services/diagnostic_log_service.dart';
 import '../services/recording_file_store.dart';
 import '../services/session_manager.dart';
 import '../services/settings_service.dart';
+import '../services/share_service.dart';
 import '../theme/lustrous_theme.dart';
+import '../utils/transcript_exporter.dart';
 import 'widgets/accessible_audio_scrubber.dart';
 import 'widgets/accessible_status_banner.dart';
 import 'widgets/semantic_section_heading.dart';
@@ -49,6 +51,12 @@ class SessionDetailScreen extends StatefulWidget {
   @visibleForTesting
   final Future<Session?> Function(String sessionId)? sessionDetailFetcher;
 
+  @visibleForTesting
+  final ShareTextCallback? shareHandler;
+
+  @visibleForTesting
+  final Future<AudioUploadResult> Function(String sessionId)? reprocessSessionFn;
+
   const SessionDetailScreen({
     super.key,
     required this.session,
@@ -61,6 +69,8 @@ class SessionDetailScreen extends StatefulWidget {
     this.tokenProvider,
     this.baseUrlOverride,
     this.sessionDetailFetcher,
+    this.shareHandler,
+    this.reprocessSessionFn,
   });
 
   @override
@@ -69,7 +79,6 @@ class SessionDetailScreen extends StatefulWidget {
 
 class _SessionDetailScreenState extends State<SessionDetailScreen> {
   static final DateFormat _headerDateFormat = DateFormat('MMM dd, yyyy • HH:mm');
-  static final DateFormat _copyDateFormat = DateFormat('yyyy-MM-dd HH:mm');
 
   late Session _session;
   final AudioPlayer _audioPlayer = AudioPlayer();
@@ -79,6 +88,7 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
   bool _detailLoading = false;
   bool _fetchedFromRemote = false;
   bool _retryingUpload = false;
+  bool _retryingDiarization = false;
   final ValueNotifier<double> _positionSecNotifier = ValueNotifier<double>(0.0);
   final ValueNotifier<Set<int>> _activeSegmentIndicesNotifier =
       ValueNotifier<Set<int>>(const <int>{});
@@ -139,6 +149,10 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
               ? _session.segments
               : s.segments;
           final merged = s.copyWith(
+            errorMessage: (s.status == SessionStatus.processing ||
+                    s.status == SessionStatus.completed)
+                ? ''
+                : s.errorMessage,
             smartTranscript: preservedSmart,
             hasSmartTranscript: s.hasSmartTranscript || preservedSmart.trim().isNotEmpty,
             segments: preservedSegments,
@@ -192,6 +206,11 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
           ? cached.audioUrl
           : _session.audioUrl,
       hasAudio: _session.hasAudio || cached.hasAudio,
+      errorMessage: _session.status == SessionStatus.failed &&
+              _session.errorMessage.isEmpty &&
+              cached.errorMessage.isNotEmpty
+          ? cached.errorMessage
+          : _session.errorMessage,
       smartTranscript: hadNoSmart && cached.smartTranscript.trim().isNotEmpty
           ? cached.smartTranscript
           : _session.smartTranscript,
@@ -409,26 +428,236 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
   }
 
   void _copyTranscript(BuildContext context) {
-    final buffer = StringBuffer();
-    buffer.writeln('Title: ${_session.title}');
-    buffer.writeln('Date: ${_copyDateFormat.format(_session.startedAt.toLocal())}');
-    if (_session.summary.isNotEmpty) {
-      buffer.writeln('\nSummary:\n${_session.summary}');
+    Clipboard.setData(
+      ClipboardData(text: TranscriptExporter.toPlainText(_session)),
+    );
+    showLustrousSnackBar(
+      context,
+      message: 'Transcript copied to clipboard',
+      severity: LustrousSnackBarSeverity.positive,
+      clearExisting: true,
+    );
+  }
+
+  Future<void> _copyMarkdownTranscript() async {
+    await Clipboard.setData(
+      ClipboardData(text: TranscriptExporter.toMarkdown(_session)),
+    );
+    if (!mounted) return;
+    showLustrousSnackBar(
+      context,
+      message: 'Markdown transcript copied to clipboard',
+      severity: LustrousSnackBarSeverity.positive,
+      clearExisting: true,
+    );
+  }
+
+  Future<void> _copyPlainTextTranscript() async {
+    await Clipboard.setData(
+      ClipboardData(text: TranscriptExporter.toPlainText(_session)),
+    );
+    if (!mounted) return;
+    showLustrousSnackBar(
+      context,
+      message: 'Plain-text transcript copied to clipboard',
+      severity: LustrousSnackBarSeverity.positive,
+      clearExisting: true,
+    );
+  }
+
+  Future<void> _shareMarkdownTranscript() async {
+    final markdown = TranscriptExporter.toMarkdown(_session);
+    final subject = _session.title.trim().isNotEmpty
+        ? _session.title.trim()
+        : 'Untitled Conversation';
+    final shareFn = widget.shareHandler ?? ShareService.instance.shareText;
+    final outcome = await shareFn(text: markdown, subject: subject);
+    if (!mounted) return;
+    if (outcome == ShareOutcome.copiedToClipboard) {
+      showLustrousSnackBar(
+        context,
+        message: 'Share sheet unavailable — Markdown copied to clipboard',
+        severity: LustrousSnackBarSeverity.positive,
+        clearExisting: true,
+      );
     }
-    if (_session.smartTranscript.trim().isNotEmpty) {
-      buffer.writeln('\nSmart Corrected Transcript:\n${_session.smartTranscript.trim()}');
+  }
+
+  void _showExportShareSheet(BuildContext context) {
+    final theme = Theme.of(context);
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      showDragHandle: true,
+      builder: (sheetContext) {
+        return SafeArea(
+          top: false,
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(16, 4, 16, 20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const SemanticSectionHeading.titleMedium('Export or Share'),
+                if (_session.title.trim().isNotEmpty) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    _session.title.trim(),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 12),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 48),
+                  child: ListTile(
+                    key: const Key('export_share_markdown_action'),
+                    minTileHeight: 56,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    leading: const ExcludeSemantics(
+                      child: Icon(Icons.share_outlined),
+                    ),
+                    title: const Text('Share as Markdown'),
+                    subtitle: const Text('Open share sheet with formatted Markdown'),
+                    onTap: () {
+                      Navigator.pop(sheetContext);
+                      unawaited(_shareMarkdownTranscript());
+                    },
+                  ),
+                ),
+                const SizedBox(height: 4),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 48),
+                  child: ListTile(
+                    key: const Key('export_copy_markdown_action'),
+                    minTileHeight: 56,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    leading: const ExcludeSemantics(
+                      child: Icon(Icons.description_outlined),
+                    ),
+                    title: const Text('Copy Markdown'),
+                    subtitle: const Text('Headings, metadata, summary, and speaker turns'),
+                    onTap: () {
+                      Navigator.pop(sheetContext);
+                      unawaited(_copyMarkdownTranscript());
+                    },
+                  ),
+                ),
+                const SizedBox(height: 4),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 48),
+                  child: ListTile(
+                    key: const Key('export_copy_plain_text_action'),
+                    minTileHeight: 56,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    leading: const ExcludeSemantics(
+                      child: Icon(Icons.notes_outlined),
+                    ),
+                    title: const Text('Copy Plain Text'),
+                    subtitle: const Text('Clean text without Markdown formatting'),
+                    onTap: () {
+                      Navigator.pop(sheetContext);
+                      unawaited(_copyPlainTextTranscript());
+                    },
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  String _formatRetryDiarizationError(AudioUploadResult result) {
+    final raw = result.error?.trim();
+    if (raw != null && raw.isNotEmpty) {
+      return raw;
     }
-    if (_session.segments.isNotEmpty) {
-      buffer.writeln('\nDiarized Transcript:');
-      for (final seg in _session.segments) {
-        buffer.writeln('[${_formatDuration(seg.start)}] ${seg.speaker}: ${seg.text}');
+    switch (result.statusCode) {
+      case 429:
+        return 'Too many retry requests (HTTP 429). Please wait a moment and try again.';
+      case 401:
+        return 'Authentication required (HTTP 401). Please sign in again.';
+      case 403:
+        return 'Access denied (HTTP 403). Your account is not authorized to retry this session.';
+      default:
+        return 'Failed to retry diarization. Check your connection and try again.';
+    }
+  }
+
+  Future<void> _retryDiarization() async {
+    if (_retryingDiarization) return;
+    setState(() => _retryingDiarization = true);
+    try {
+      final reprocessFn =
+          widget.reprocessSessionFn ?? ApiClient.instance.reprocessSession;
+      final result = await reprocessFn(_session.id);
+      if (!mounted) return;
+
+      if (result.isSuccess && result.session != null) {
+        final returned = result.session!;
+        final nextStatus = returned.status == SessionStatus.completed
+            ? SessionStatus.completed
+            : SessionStatus.processing;
+        final updated = nextStatus == SessionStatus.completed
+            ? returned.copyWith(errorMessage: '')
+            : _session.copyWith(
+                status: SessionStatus.processing,
+                errorMessage: '',
+                hasAudio: returned.hasAudio || _session.hasAudio,
+                audioUrl: returned.audioUrl.isNotEmpty
+                    ? returned.audioUrl
+                    : _session.audioUrl,
+              );
+
+        setState(() {
+          _session = updated;
+          _retryingDiarization = false;
+        });
+        _syncActiveSegmentIndices();
+        SessionManager.instance.updateCachedSession(updated);
+        _startProcessingPollIfNeeded();
+
+        showLustrousSnackBar(
+          context,
+          message: updated.status == SessionStatus.completed
+              ? 'Diarization completed.'
+              : 'Diarization retry started.',
+          severity: LustrousSnackBarSeverity.positive,
+          clearExisting: true,
+        );
+      } else {
+        showLustrousSnackBar(
+          context,
+          message: _formatRetryDiarizationError(result),
+          severity: LustrousSnackBarSeverity.danger,
+          clearExisting: true,
+        );
+      }
+    } catch (e) {
+      if (!mounted) return;
+      showLustrousSnackBar(
+        context,
+        message: 'Failed to retry diarization: $e',
+        severity: LustrousSnackBarSeverity.danger,
+        clearExisting: true,
+      );
+    } finally {
+      if (mounted && _retryingDiarization) {
+        setState(() => _retryingDiarization = false);
       }
     }
-
-    Clipboard.setData(ClipboardData(text: buffer.toString()));
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Transcript copied to clipboard')),
-    );
   }
 
   Future<void> _retrySessionUpload() async {
@@ -515,6 +744,14 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
       appBar: AppBar(
         title: Text(session.title.isNotEmpty ? session.title : 'Conversation'),
         actions: [
+          if (TranscriptExporter.hasExportableContent(session))
+            IconButton(
+              key: const Key('export_share_button'),
+              icon: const Icon(Icons.share),
+              tooltip: 'Export or share transcript',
+              constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+              onPressed: () => _showExportShareSheet(context),
+            ),
           IconButton(
             icon: const Icon(Icons.copy_all),
             tooltip: 'Copy Transcript',
@@ -558,9 +795,11 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
                         children: [
                           Icon(Icons.calendar_today, size: 14, color: theme.colorScheme.onSurfaceVariant),
                           const SizedBox(width: 4),
-                          Text(
-                            _headerDateFormat.format(session.startedAt.toLocal()),
-                            style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+                          Flexible(
+                            child: Text(
+                              _headerDateFormat.format(session.startedAt.toLocal()),
+                              style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+                            ),
                           ),
                         ],
                       ),
@@ -637,6 +876,68 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
                 initialData: SessionManager.instance.pendingUploads,
                 builder: (context, snapshot) {
                   final pendingItem = SessionManager.instance.pendingUploadFor(session.id);
+                  if (session.status == SessionStatus.failed) {
+                    final dangerColors = AccessibleStatusBanner.resolveColors(
+                      context,
+                      AccessibleStatusTone.danger,
+                    );
+                    final failureMessage = session.errorMessage.trim().isNotEmpty
+                        ? session.errorMessage.trim()
+                        : 'Server-side audio processing failed. Check your connection or retry.';
+                    final actions = <Widget>[
+                      if (session.hasAudio)
+                        FilledButton.icon(
+                          key: const Key('retry_diarization_button'),
+                          onPressed: _retryingDiarization ? null : _retryDiarization,
+                          icon: _retryingDiarization
+                              ? const SizedBox(
+                                  width: 16,
+                                  height: 16,
+                                  child: CircularProgressIndicator(strokeWidth: 2),
+                                )
+                              : const Icon(Icons.refresh, size: 18),
+                          label: Text(
+                            _retryingDiarization ? 'Retrying...' : 'Retry Diarization',
+                          ),
+                        ),
+                      if (!session.hasAudio && pendingItem != null)
+                        FilledButton.tonalIcon(
+                          key: const Key('failed_retry_upload_button'),
+                          onPressed: _retryingUpload ? null : _retrySessionUpload,
+                          icon: _retryingUpload
+                              ? const SizedBox(
+                                  width: 14,
+                                  height: 14,
+                                  child: CircularProgressIndicator(strokeWidth: 2),
+                                )
+                              : const Icon(Icons.cloud_upload_outlined, size: 16),
+                          label: Text(_retryingUpload ? 'Uploading...' : 'Retry Upload'),
+                        ),
+                    ];
+
+                    return Padding(
+                      padding: const EdgeInsets.only(top: 12.0),
+                      child: AccessibleStatusBanner(
+                        key: const Key('failed_diarization_banner'),
+                        tone: AccessibleStatusTone.danger,
+                        padding: const EdgeInsets.all(14.0),
+                        icon: Icons.error_outline,
+                        title: 'Diarization failed',
+                        message: failureMessage,
+                        body: !session.hasAudio
+                            ? Text(
+                                pendingItem != null
+                                    ? 'No server audio is stored yet. Retry uploading your saved on-device recording below.'
+                                    : 'No server audio recording is stored for this conversation, so diarization cannot be retried.',
+                                style: theme.textTheme.bodySmall?.copyWith(
+                                  color: dangerColors.foreground,
+                                ),
+                              )
+                            : null,
+                        actions: actions.isNotEmpty ? actions : null,
+                      ),
+                    );
+                  }
                   if (pendingItem == null) return const SizedBox.shrink();
                   return Padding(
                     padding: const EdgeInsets.only(top: 12.0),
@@ -843,9 +1144,11 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
                         child: Icon(Icons.auto_awesome, size: 18, color: theme.colorScheme.primary),
                       ),
                       const SizedBox(width: 8),
-                      SemanticSectionHeading.titleSmall(
-                        'AI Summary',
-                        color: theme.colorScheme.primary,
+                      Expanded(
+                        child: SemanticSectionHeading.titleSmall(
+                          'AI Summary',
+                          color: theme.colorScheme.primary,
+                        ),
                       ),
                     ],
                   ),
@@ -885,13 +1188,19 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
             ),
             const SizedBox(height: 14),
           ] else ...[
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            Wrap(
+              spacing: 12,
+              runSpacing: 4,
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
               children: [
                 Row(
+                  mainAxisSize: MainAxisSize.min,
                   children: [
-                    SemanticSectionHeading.titleMedium(
-                      'Diarized Turns (${session.segments.length})',
+                    Flexible(
+                      child: SemanticSectionHeading.titleMedium(
+                        'Diarized Turns (${session.segments.length})',
+                      ),
                     ),
                     if (_detailLoading) ...[
                       const SizedBox(width: 8),

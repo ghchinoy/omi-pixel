@@ -1149,6 +1149,7 @@ class SessionManager with WidgetsBindingObserver {
 
     Session updatedSession = session.copyWith(
       status: SessionStatus.processing,
+      errorMessage: '',
       finishedAt: finishTime,
       durationSeconds: durationSec,
     );
@@ -1225,6 +1226,7 @@ class SessionManager with WidgetsBindingObserver {
       );
       updatedSession = updatedSession.copyWith(
         status: SessionStatus.completed,
+        errorMessage: '',
         segments: [seg],
       );
       _saveSessionLocally(updatedSession);
@@ -1561,19 +1563,24 @@ class SessionManager with WidgetsBindingObserver {
   }
 
   void _saveSessionLocally(Session session) {
-    final idx = _cachedSessions.indexWhere((s) => s.id == session.id);
+    final normalized = (session.status == SessionStatus.processing ||
+            session.status == SessionStatus.completed) &&
+        session.errorMessage.isNotEmpty
+        ? session.copyWith(errorMessage: '')
+        : session;
+    final idx = _cachedSessions.indexWhere((s) => s.id == normalized.id);
     final Session? existing = idx >= 0 ? _cachedSessions[idx] : null;
-    if (existing != null && existing.deepEquals(session)) {
+    if (existing != null && existing.deepEquals(normalized)) {
       return;
     }
-    final indexChanged = existing == null || !existing.metadataEquals(session);
+    final indexChanged = existing == null || !existing.metadataEquals(normalized);
     if (idx >= 0) {
-      _cachedSessions[idx] = session;
+      _cachedSessions[idx] = normalized;
     } else {
-      _cachedSessions.insert(0, session);
+      _cachedSessions.insert(0, normalized);
     }
     _sessionsController.add(_cachedSessions);
-    unawaited(_cacheStore.saveDetail(session));
+    unawaited(_cacheStore.saveDetail(normalized));
     if (indexChanged) {
       unawaited(_cacheStore.saveIndex(_cachedSessions));
     }
