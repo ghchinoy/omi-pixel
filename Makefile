@@ -52,7 +52,7 @@ ifneq ($(strip $(FIREBASE_ANDROID_APP_ID)),)
 endif
 endif
 
-.PHONY: help run-local run-local-noauth run-app adb-reverse configure-firebase sync-firebase-env doctor-app check-omi-firmware fetch-omi-firmware authorize deauthorize setup preflight deploy postflight release teardown test analyze build-apk install-apk icons vendor-lustrous clean
+.PHONY: help run-local run-local-noauth run-app adb-reverse configure-firebase sync-firebase-env doctor-app check-omi-firmware fetch-omi-firmware authorize deauthorize setup preflight deploy postflight release teardown test test-infra analyze build-docker build-apk install-apk icons vendor-lustrous clean
 
 ## help: Display this help message
 help:
@@ -81,8 +81,10 @@ help:
 	@echo "  make teardown          Preview or delete Omi-Pixel GCP resources (dry-run by default)"
 	@echo ""
 	@echo "Quality & Testing:"
-	@echo "  make test              Run unit tests for Go backend and Flutter app"
+	@echo "  make test              Run unit tests for Go backend, Flutter app, and infra/tools"
+	@echo "  make test-infra        Run bash syntax checks, infra tests, and Python tools tests"
 	@echo "  make analyze           Run linter and static analysis on Go and Flutter"
+	@echo "  make build-docker      Build local Go service container image (omi-pixel-service:local)"
 	@echo "  make doctor-app          Check local Flutter/ADB/Firebase mobile build readiness"
 	@echo "  make check-omi-firmware  Scan nearby Omi over BLE and check upstream firmware updates"
 	@echo "  make fetch-omi-firmware  Download required Omi OTA ZIP(s) and push to Pixel Downloads"
@@ -182,13 +184,29 @@ release: preflight deploy postflight
 teardown:
 	@./infra/teardown.sh $(if $(filter true,$(EXECUTE)),--execute,) $(if $(filter true,$(DELETE_DATA)),--delete-data,) $(if $(CONFIRM_PROJECT),--confirm-project "$(CONFIRM_PROJECT)",) $(TEARDOWN_ARGS)
 
-## test: Run unit tests across Go backend and Flutter mobile companion
-test:
+## test-infra: Validate shell scripts and run infra & Python tools unit tests
+test-infra:
+	@echo "==> Checking shell script syntax..."
+	bash -n infra/*.sh service/web/vendor-lustrous.sh
+	@echo "==> Running infra script unit tests..."
+	bash infra/test-sync-firebase-env.sh
+	bash infra/test-env-and-makefile.sh
+	@echo "==> Running Python tools unit tests..."
+	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v tools/test_omi_firmware.py
+
+## test: Run unit tests across infra/tools, Go backend, and Flutter mobile companion
+test: test-infra
+	@echo ""
 	@echo "==> Running Go backend unit tests..."
 	cd service && go test -v ./...
 	@echo ""
 	@echo "==> Running Flutter app unit tests..."
 	cd app && flutter test
+
+## build-docker: Build local Go service container image from service/Dockerfile
+build-docker:
+	@echo "==> Building omi-pixel-service:local container image..."
+	docker build -t omi-pixel-service:local -f service/Dockerfile service/
 
 ## analyze: Run static analysis and linting checks
 analyze:

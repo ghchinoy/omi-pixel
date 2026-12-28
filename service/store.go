@@ -85,12 +85,58 @@ type Session struct {
 	Language              string            `json:"language" firestore:"language"`
 	TranscriptionMode     string            `json:"transcription_mode,omitempty" firestore:"transcription_mode,omitempty"`
 	SmartTranscript       string            `json:"smart_transcript,omitempty" firestore:"smart_transcript,omitempty"`
-	HasSmartTranscript    bool              `json:"has_smart_transcript" firestore:"-"`
+	HasSmartTranscript    bool              `json:"has_smart_transcript" firestore:"has_smart_transcript,omitempty"`
 	DurationSeconds       float64           `json:"duration_seconds" firestore:"duration_seconds"`
 	StartedAt             time.Time         `json:"started_at" firestore:"started_at"`
 	FinishedAt            *time.Time        `json:"finished_at,omitempty" firestore:"finished_at,omitempty"`
 	CreatedAt             time.Time         `json:"created_at" firestore:"created_at"`
 	UpdatedAt             time.Time         `json:"updated_at" firestore:"updated_at"`
+}
+
+// sessionListProjectionFields is the canonical Firestore field mask applied to all
+// ListSessions queries so multi-megabyte smart_transcript blobs are never transferred
+// over the wire or deserialized during frequent list polling.
+// Keep in sync with Session's persisted firestore tags (enforced by unit test).
+var sessionListProjectionFields = []string{
+	"id",
+	"owner_uid",
+	"owner_email",
+	"shared_with",
+	"device_id",
+	"title",
+	"summary",
+	"audio_url",
+	"audio_sha256",
+	"audio_bytes",
+	"duplicate_of",
+	"duplicate_dismissed_ids",
+	"speaker_labels",
+	"user_speaker_id",
+	"status",
+	"error_message",
+	"language",
+	"transcription_mode",
+	"has_smart_transcript",
+	"duration_seconds",
+	"started_at",
+	"finished_at",
+	"created_at",
+	"updated_at",
+}
+
+// populateListSessionFlags computes derived list-view flags for a projected session
+// and clears SmartTranscript so list callers match Firestore projection semantics.
+// Legacy Firestore documents written before has_smart_transcript was persisted still
+// infer true when transcription_mode == "smart" and status == completed.
+func populateListSessionFlags(s *Session) {
+	if s == nil {
+		return
+	}
+	s.HasAudio = s.AudioURL != ""
+	s.HasSmartTranscript = s.HasSmartTranscript ||
+		strings.TrimSpace(s.SmartTranscript) != "" ||
+		(strings.EqualFold(s.TranscriptionMode, "smart") && s.Status == StatusCompleted)
+	s.SmartTranscript = ""
 }
 
 type SessionDetail struct {
@@ -254,6 +300,7 @@ func (m *MemoryStore) SaveSession(_ context.Context, s *Session) error {
 		s.CreatedAt = now
 	}
 	s.UpdatedAt = now
+	s.HasSmartTranscript = strings.TrimSpace(s.SmartTranscript) != ""
 	m.sessions[s.ID] = cloneSession(s)
 	return nil
 }
@@ -283,8 +330,7 @@ func (m *MemoryStore) ListSessions(_ context.Context, filter SessionFilter, limi
 			continue
 		}
 		clone := cloneSession(s)
-		clone.HasAudio = clone.AudioURL != ""
-		clone.HasSmartTranscript = strings.TrimSpace(clone.SmartTranscript) != ""
+		populateListSessionFlags(clone)
 		list = append(list, clone)
 	}
 	// Sort newest first
@@ -421,6 +467,7 @@ func (f *FirestoreStore) SaveSession(ctx context.Context, s *Session) error {
 		s.CreatedAt = now
 	}
 	s.UpdatedAt = now
+	s.HasSmartTranscript = strings.TrimSpace(s.SmartTranscript) != ""
 	_, err := f.client.Collection("omi_sessions").Doc(s.ID).Set(ctx, s)
 	if err != nil {
 		return fmt.Errorf("failed to save session to firestore: %w", err)
@@ -574,8 +621,7 @@ func listSessionsParallel(
 				}
 				seen[s.ID] = struct{}{}
 			}
-			s.HasAudio = s.AudioURL != ""
-			s.HasSmartTranscript = strings.TrimSpace(s.SmartTranscript) != ""
+			populateListSessionFlags(s)
 			merged = append(merged, s)
 		}
 	}
@@ -629,6 +675,7 @@ func (f *FirestoreStore) listSessionsFallbackScan(ctx context.Context, filter Se
 	scanLimit := fallbackScanLimit(limit)
 	iter := f.client.Collection("omi_sessions").
 		OrderBy("created_at", firestore.Desc).
+		Select(sessionListProjectionFields...).
 		Limit(scanLimit).
 		Documents(ctx)
 	defer iter.Stop()
@@ -652,8 +699,7 @@ func (f *FirestoreStore) listSessionsFallbackScan(ctx context.Context, filter Se
 		if !canReadSession(&s, filter.CallerUID, filter.CallerEmail, filter.IsAdmin) {
 			continue
 		}
-		s.HasAudio = s.AudioURL != ""
-		s.HasSmartTranscript = strings.TrimSpace(s.SmartTranscript) != ""
+		populateListSessionFlags(&s)
 		sessions = append(sessions, &s)
 		if len(sessions) >= limit {
 			break
@@ -677,6 +723,7 @@ func (f *FirestoreStore) ListSessions(ctx context.Context, filter SessionFilter,
 	// Owned sessions: uses (owner_uid ASC, created_at DESC) composite index.
 	ownedQuery := col.Where("owner_uid", "==", normUID).
 		OrderBy("created_at", firestore.Desc).
+		Select(sessionListProjectionFields...).
 		Limit(limit)
 	branches = append(branches, func(ctx context.Context) ([]*Session, error) {
 		return f.fetchSessionQuery(ctx, ownedQuery)
@@ -686,6 +733,7 @@ func (f *FirestoreStore) ListSessions(ctx context.Context, filter SessionFilter,
 	if shareKeys := buildSessionShareKeys(normUID, filter.CallerEmail); len(shareKeys) > 0 {
 		sharedQuery := col.Where("shared_with", "array-contains-any", shareKeys).
 			OrderBy("created_at", firestore.Desc).
+			Select(sessionListProjectionFields...).
 			Limit(limit)
 		branches = append(branches, func(ctx context.Context) ([]*Session, error) {
 			return f.fetchSessionQuery(ctx, sharedQuery)
@@ -697,6 +745,7 @@ func (f *FirestoreStore) ListSessions(ctx context.Context, filter SessionFilter,
 	if filter.IsAdmin {
 		legacyQuery := col.Where("owner_uid", "==", "").
 			OrderBy("created_at", firestore.Desc).
+			Select(sessionListProjectionFields...).
 			Limit(limit)
 		branches = append(branches, func(ctx context.Context) ([]*Session, error) {
 			return f.fetchSessionQuery(ctx, legacyQuery)
