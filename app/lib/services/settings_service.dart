@@ -18,12 +18,19 @@ class SettingsService {
   static const String _keyHardwareButtonEnabled = 'hardware_button_enabled';
   static const String _keyOnboardingSkipped = 'onboarding_skipped';
 
-  static const String defaultSummaryModel = 'gemini-helium';
+  static const String serverDefaultSummaryModel = 'auto';
+  static const String defaultSummaryModel = serverDefaultSummaryModel;
   static const List<String> supportedSummaryModels = [
+    serverDefaultSummaryModel,
     'gemini-helium',
     'gemini-4-hydrogen',
     'gemini-3.8-flash',
   ];
+
+  static bool isServerDefaultModelValue(String? value) {
+    final clean = value?.trim() ?? '';
+    return clean.isEmpty || clean == serverDefaultSummaryModel;
+  }
 
   final ValueNotifier<ThemeMode> themeModeNotifier = ValueNotifier<ThemeMode>(ThemeMode.system);
   final ValueNotifier<String> liveModeNotifier = ValueNotifier<String>('verbatim');
@@ -108,6 +115,9 @@ class SettingsService {
     }
     return defaultSummaryModel;
   }
+
+  bool get isServerDefaultSummaryModel =>
+      isServerDefaultModelValue(summaryModel);
 
   set summaryModel(String value) {
     final clean = value.trim();

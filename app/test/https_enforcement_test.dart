@@ -484,6 +484,15 @@ void main() {
       );
       await tester.pumpAndSettle();
 
+      // Mounting the screen alone must perform zero audio network/token calls
+      expect(tokenCalled, isFalse);
+      expect(audioLoaderCalled, isFalse);
+      expect(find.byIcon(Icons.play_circle_fill), findsOneWidget);
+
+      // Tapping Play triggers on-demand _initAudio, which must refuse cleartext URL
+      await tester.tap(find.byIcon(Icons.play_circle_fill));
+      await tester.pumpAndSettle();
+
       expect(tokenCalled, isFalse);
       expect(audioLoaderCalled, isFalse);
       expect(find.textContaining('Remote backend URLs must use https://'), findsOneWidget);

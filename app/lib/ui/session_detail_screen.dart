@@ -57,6 +57,15 @@ class SessionDetailScreen extends StatefulWidget {
   @visibleForTesting
   final Future<AudioUploadResult> Function(String sessionId)? reprocessSessionFn;
 
+  @visibleForTesting
+  final VoidCallback? onAudioPlayForTesting;
+
+  @visibleForTesting
+  final VoidCallback? onAudioPauseForTesting;
+
+  @visibleForTesting
+  final ValueChanged<Duration>? onAudioSeekForTesting;
+
   const SessionDetailScreen({
     super.key,
     required this.session,
@@ -71,21 +80,29 @@ class SessionDetailScreen extends StatefulWidget {
     this.sessionDetailFetcher,
     this.shareHandler,
     this.reprocessSessionFn,
+    this.onAudioPlayForTesting,
+    this.onAudioPauseForTesting,
+    this.onAudioSeekForTesting,
   });
 
   @override
   State<SessionDetailScreen> createState() => _SessionDetailScreenState();
 }
 
-class _SessionDetailScreenState extends State<SessionDetailScreen> {
+class _SessionDetailScreenState extends State<SessionDetailScreen>
+    with WidgetsBindingObserver {
   static final DateFormat _headerDateFormat = DateFormat('MMM dd, yyyy • HH:mm');
 
   late Session _session;
   final AudioPlayer _audioPlayer = AudioPlayer();
-  bool _audioAvailable = false;
+  bool _audioLoaded = false;
   bool _audioLoading = false;
   String? _audioError;
+  Duration? _pendingSeek;
+  bool _pendingAutoPlay = false;
   bool _detailLoading = false;
+  bool _isDetailFetchInFlight = false;
+  bool _isAppForeground = true;
   bool _fetchedFromRemote = false;
   bool _retryingUpload = false;
   bool _retryingDiarization = false;
@@ -98,8 +115,20 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
   StreamSubscription<List<Session>>? _sessionsSub;
   Timer? _processingPollTimer;
 
+  bool get _hasTestingAudioStream =>
+      widget.playerStateStreamForTesting != null ||
+      (widget.positionStreamForTesting != null && widget.audioLoader == null);
+
+  String get _effectiveBaseUrl =>
+      (widget.baseUrlOverride ?? SettingsService.instance.cloudRunUrl).trim();
+
+  bool get _canPlayAudio =>
+      _hasTestingAudioStream ||
+      (_effectiveBaseUrl.isNotEmpty &&
+          (_session.hasAudio || _session.audioUrl.isNotEmpty));
+
   Set<int> _computeActiveSegmentIndices(double posSec) {
-    if (!_audioAvailable) return const <int>{};
+    if (!_audioLoaded) return const <int>{};
     final active = <int>{};
     final segments = _session.segments;
     for (int i = 0; i < segments.length; i++) {
@@ -132,6 +161,10 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    final initialLifecycle = WidgetsBinding.instance.lifecycleState;
+    _isAppForeground =
+        initialLifecycle == null || initialLifecycle == AppLifecycleState.resumed;
     _session = widget.session;
     if (_session.smartTranscript.trim().isNotEmpty) {
       _transcriptView = 'smart';
@@ -140,7 +173,6 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
       if (!mounted) return;
       for (final s in sessions) {
         if (s.id == _session.id) {
-          final hadNoAudio = !_session.hasAudio && _session.audioUrl.isEmpty;
           final hadNoSmart = _session.smartTranscript.trim().isEmpty;
           final preservedSmart = (s.smartTranscript.trim().isEmpty && !hadNoSmart)
               ? _session.smartTranscript
@@ -164,12 +196,10 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
             }
           });
           _syncActiveSegmentIndices();
-          if (hadNoAudio && (s.hasAudio || s.audioUrl.isNotEmpty)) {
-            _initAudio();
-          }
-          if (s.status != SessionStatus.processing) {
-            _processingPollTimer?.cancel();
-            _processingPollTimer = null;
+          if (merged.status != SessionStatus.processing) {
+            _cancelProcessingPoll();
+          } else if (_processingPollTimer == null && !_isDetailFetchInFlight) {
+            _startProcessingPollIfNeeded();
           }
           break;
         }
@@ -177,17 +207,59 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
     });
     _loadCachedDetailIfNeeded();
     _fetchFullSessionDetail();
-    if (widget.playerStateStreamForTesting != null ||
-        (widget.positionStreamForTesting != null && widget.audioLoader == null)) {
-      _audioAvailable = true;
+    if (_hasTestingAudioStream) {
+      _audioLoaded = true;
       _syncActiveSegmentIndices();
       if (widget.positionStreamForTesting != null) {
         _subscribePositionStream(widget.positionStreamForTesting!);
       }
-    } else {
-      _initAudio();
     }
     _startProcessingPollIfNeeded();
+  }
+
+  @override
+  void didUpdateWidget(covariant SessionDetailScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.session.id != widget.session.id) {
+      _cancelProcessingPoll();
+      _posSub?.cancel();
+      _posSub = null;
+      _session = widget.session;
+      _transcriptView =
+          _session.smartTranscript.trim().isNotEmpty ? 'smart' : 'diarized';
+      _audioLoaded = _hasTestingAudioStream;
+      _audioLoading = false;
+      _audioError = null;
+      _pendingSeek = null;
+      _pendingAutoPlay = false;
+      _fetchedFromRemote = false;
+      _positionSecNotifier.value = 0.0;
+      _syncActiveSegmentIndices(0.0);
+      if (_hasTestingAudioStream && widget.positionStreamForTesting != null) {
+        _subscribePositionStream(widget.positionStreamForTesting!);
+      }
+      _loadCachedDetailIfNeeded();
+      _fetchFullSessionDetail();
+      _startProcessingPollIfNeeded();
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final nowForeground = state == AppLifecycleState.resumed;
+    if (!nowForeground) {
+      _isAppForeground = false;
+      _cancelProcessingPoll();
+      return;
+    }
+    final wasBackground = !_isAppForeground;
+    _isAppForeground = true;
+    if (wasBackground && _shouldPollProcessing) {
+      _cancelProcessingPoll();
+      if (!_isDetailFetchInFlight) {
+        unawaited(_pollProcessingSession());
+      }
+    }
   }
 
   Future<void> _loadCachedDetailIfNeeded() async {
@@ -196,7 +268,6 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
     }
     final cached = await SessionManager.instance.loadCachedSessionDetail(_session.id);
     if (!mounted || cached == null || _fetchedFromRemote) return;
-    final hadNoAudio = !_session.hasAudio && _session.audioUrl.isEmpty;
     final hadNoSmart = _session.smartTranscript.trim().isEmpty;
     final merged = _session.copyWith(
       summary: _session.summary.isEmpty && cached.summary.isNotEmpty
@@ -229,34 +300,52 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
         }
       });
       _syncActiveSegmentIndices();
-      if (hadNoAudio && (merged.hasAudio || merged.audioUrl.isNotEmpty)) {
-        _initAudio();
-      }
     }
   }
 
   bool get _canFetchDetail =>
       widget.sessionDetailFetcher != null || ApiClient.instance.isConfigured;
 
-  void _startProcessingPollIfNeeded() {
-    if (_session.status != SessionStatus.processing || !_canFetchDetail) {
-      _processingPollTimer?.cancel();
-      _processingPollTimer = null;
-      return;
-    }
+  bool get _shouldPollProcessing =>
+      mounted &&
+      _isAppForeground &&
+      _session.status == SessionStatus.processing &&
+      _canFetchDetail;
+
+  void _cancelProcessingPoll() {
     _processingPollTimer?.cancel();
-    _processingPollTimer = Timer.periodic(const Duration(seconds: 4), (_) async {
-      if (!mounted || _session.status != SessionStatus.processing) {
-        _processingPollTimer?.cancel();
-        _processingPollTimer = null;
-        return;
-      }
-      await _fetchFullSessionDetail(silent: true);
+    _processingPollTimer = null;
+  }
+
+  void _scheduleNextProcessingPoll() {
+    _cancelProcessingPoll();
+    if (!_shouldPollProcessing) return;
+    _processingPollTimer = Timer(const Duration(seconds: 4), () {
+      _processingPollTimer = null;
+      if (!_shouldPollProcessing) return;
+      unawaited(_pollProcessingSession());
     });
   }
 
+  Future<void> _pollProcessingSession() async {
+    if (!_shouldPollProcessing || _isDetailFetchInFlight) return;
+    await _fetchFullSessionDetail(silent: true);
+  }
+
+  void _startProcessingPollIfNeeded() {
+    if (!_shouldPollProcessing) {
+      _cancelProcessingPoll();
+      return;
+    }
+    if (_isDetailFetchInFlight) {
+      return;
+    }
+    _scheduleNextProcessingPoll();
+  }
+
   Future<void> _fetchFullSessionDetail({bool silent = false}) async {
-    if (!_canFetchDetail) return;
+    if (!_canFetchDetail || _isDetailFetchInFlight) return;
+    _isDetailFetchInFlight = true;
 
     // If segments or summary are missing, fetch the full SessionDetail from backend
     if (!silent && (_session.segments.isEmpty || _session.summary.isEmpty || !_session.hasAudio)) {
@@ -271,7 +360,6 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
       if (detailed != null && mounted) {
         _fetchedFromRemote = true;
         final changed = !_session.deepEquals(detailed);
-        final hadNoAudio = !_session.hasAudio && _session.audioUrl.isEmpty;
         final hadNoSmart = _session.smartTranscript.trim().isEmpty;
         if (changed || _detailLoading) {
           setState(() {
@@ -287,24 +375,24 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
           SessionManager.instance.updateCachedSession(detailed);
         }
 
-        // If audio became available from detail fetch, initialize audio player
-        if (hadNoAudio && (detailed.hasAudio || detailed.audioUrl.isNotEmpty)) {
-          _initAudio();
-        }
         if (detailed.status != SessionStatus.processing) {
-          _processingPollTimer?.cancel();
-          _processingPollTimer = null;
+          _cancelProcessingPoll();
         }
-      } else if (mounted) {
+      } else if (mounted && _detailLoading) {
         setState(() {
           _detailLoading = false;
         });
       }
     } catch (_) {
-      if (mounted) {
+      if (mounted && _detailLoading) {
         setState(() {
           _detailLoading = false;
         });
+      }
+    } finally {
+      _isDetailFetchInFlight = false;
+      if (_shouldPollProcessing && _processingPollTimer == null) {
+        _scheduleNextProcessingPoll();
       }
     }
   }
@@ -324,9 +412,29 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
     return 'Unable to load audio: $detail';
   }
 
-  Future<void> _initAudio({bool forceRefreshToken = false}) async {
-    if (_audioLoading) return;
-    final baseUrl = widget.baseUrlOverride ?? SettingsService.instance.cloudRunUrl;
+  Future<void> _initAudio({
+    bool forceRefreshToken = false,
+    bool autoPlay = false,
+    Duration? initialSeek,
+  }) async {
+    if (_audioLoading) {
+      if (initialSeek != null) {
+        _pendingSeek = initialSeek;
+      }
+      if (autoPlay) {
+        _pendingAutoPlay = true;
+      }
+      return;
+    }
+    if (_audioLoaded && !forceRefreshToken) {
+      if (initialSeek != null) {
+        _seekTo(initialSeek.inMilliseconds / 1000.0, autoPlay: autoPlay);
+      } else if (autoPlay) {
+        _handlePlayPressed();
+      }
+      return;
+    }
+    final baseUrl = _effectiveBaseUrl;
     if (baseUrl.isEmpty || (!_session.hasAudio && _session.audioUrl.isEmpty)) {
       return;
     }
@@ -341,7 +449,7 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
       if (mounted) {
         setState(() {
           _audioLoading = false;
-          _audioAvailable = false;
+          _audioLoaded = false;
           _audioError = errMsg;
         });
         _syncActiveSegmentIndices();
@@ -349,6 +457,8 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
       return;
     }
 
+    _pendingSeek = initialSeek;
+    _pendingAutoPlay = autoPlay;
     setState(() {
       _audioLoading = true;
       _audioError = null;
@@ -369,7 +479,7 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
       if (widget.audioLoader != null) {
         await widget.audioLoader!(audioUrl, headers: headers);
       } else {
-        await _audioPlayer.setUrl(audioUrl, headers: headers);
+        await _audioPlayer.setUrl(audioUrl, headers: headers, preload: true);
       }
       if (!mounted) return;
 
@@ -381,13 +491,36 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
         widget.positionStreamForTesting ?? _audioPlayer.positionStream,
       );
 
+      final effectiveSeek = _pendingSeek;
+      final effectiveAutoPlay = _pendingAutoPlay;
+      _pendingSeek = null;
+      _pendingAutoPlay = false;
+
       setState(() {
-        _audioAvailable = true;
+        _audioLoaded = true;
         _audioLoading = false;
         _audioError = null;
       });
+
+      if (effectiveSeek != null) {
+        _positionSecNotifier.value = effectiveSeek.inMilliseconds / 1000.0;
+        if (widget.audioLoader != null) {
+          widget.onAudioSeekForTesting?.call(effectiveSeek);
+        } else {
+          await _audioPlayer.seek(effectiveSeek);
+        }
+      }
       _syncActiveSegmentIndices();
+      if (effectiveAutoPlay) {
+        if (widget.audioLoader != null) {
+          widget.onAudioPlayForTesting?.call();
+        } else {
+          unawaited(_audioPlayer.play());
+        }
+      }
     } catch (e, st) {
+      _pendingSeek = null;
+      _pendingAutoPlay = false;
       DiagnosticLogService.instance.error(
         'SessionDetail',
         'Failed to load session audio ($audioUrl)',
@@ -397,7 +530,7 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
       if (mounted) {
         setState(() {
           _audioLoading = false;
-          _audioAvailable = false;
+          _audioLoaded = false;
           _audioError = _formatAudioError(e);
         });
         _syncActiveSegmentIndices();
@@ -407,7 +540,8 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
 
   @override
   void dispose() {
-    _processingPollTimer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    _cancelProcessingPoll();
     _sessionsSub?.cancel();
     _posSub?.cancel();
     _positionSecNotifier.dispose();
@@ -671,7 +805,6 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
           _session = result.session!;
         });
         _syncActiveSegmentIndices();
-        _initAudio();
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('Audio uploaded and diarized.')),
         );
@@ -726,10 +859,55 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
     }
   }
 
-  void _seekTo(double startSeconds) {
-    if (_audioAvailable) {
-      _audioPlayer.seek(Duration(milliseconds: (startSeconds * 1000).toInt()));
-      _audioPlayer.play();
+  void _handlePlayPressed() {
+    if (!_audioLoaded) {
+      final posSec = _positionSecNotifier.value;
+      final seek = posSec > 0
+          ? Duration(milliseconds: (posSec * 1000).toInt())
+          : null;
+      unawaited(_initAudio(autoPlay: true, initialSeek: seek));
+      return;
+    }
+    if (widget.audioLoader != null) {
+      widget.onAudioPlayForTesting?.call();
+    } else {
+      unawaited(_audioPlayer.play());
+    }
+  }
+
+  void _handlePausePressed() {
+    if (!_audioLoaded) return;
+    if (widget.audioLoader != null) {
+      widget.onAudioPauseForTesting?.call();
+    } else {
+      unawaited(_audioPlayer.pause());
+    }
+  }
+
+  void _handleReplayPressed() {
+    _seekTo(0.0, autoPlay: true);
+  }
+
+  void _seekTo(double startSeconds, {bool autoPlay = true}) {
+    if (!_canPlayAudio) return;
+    final clampedSeconds = startSeconds < 0 ? 0.0 : startSeconds;
+    final target = Duration(milliseconds: (clampedSeconds * 1000).toInt());
+    _positionSecNotifier.value = clampedSeconds;
+    if (!_audioLoaded) {
+      unawaited(_initAudio(autoPlay: autoPlay, initialSeek: target));
+      return;
+    }
+    _syncActiveSegmentIndices(clampedSeconds);
+    if (widget.audioLoader != null) {
+      widget.onAudioSeekForTesting?.call(target);
+      if (autoPlay) {
+        widget.onAudioPlayForTesting?.call();
+      }
+    } else {
+      unawaited(_audioPlayer.seek(target));
+      if (autoPlay) {
+        unawaited(_audioPlayer.play());
+      }
     }
   }
 
@@ -970,7 +1148,7 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
           ),
 
           // Audio Playback Player Card
-          if (_audioAvailable || _audioLoading || _audioError != null) ...[
+          if (_canPlayAudio || _audioLoading || _audioError != null) ...[
             const SizedBox(height: 12),
             Card(
               color: _audioError != null && !_audioLoading
@@ -1027,57 +1205,77 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
                         trailing: FilledButton.tonalIcon(
                           onPressed: _audioLoading
                               ? null
-                              : () => _initAudio(forceRefreshToken: true),
+                              : () => _initAudio(
+                                    forceRefreshToken: true,
+                                    autoPlay: true,
+                                  ),
                           icon: const Icon(Icons.refresh, size: 16),
                           label: const Text('Retry'),
                         ),
                       ),
                     ],
-                    if (_audioAvailable) ...[
+                    if (_canPlayAudio && _audioError == null) ...[
                       const SizedBox(height: 8),
                       Row(
                         children: [
-                          StreamBuilder<PlayerState>(
-                            stream: widget.playerStateStreamForTesting ?? _audioPlayer.playerStateStream,
-                            builder: (context, snapshot) {
-                              final playerState = snapshot.data;
-                              final processingState = playerState?.processingState;
-                              final playing = playerState?.playing ?? false;
+                          if (_audioLoading)
+                            const SizedBox(
+                              width: 40,
+                              height: 40,
+                              child: Padding(
+                                padding: EdgeInsets.all(8.0),
+                                child: CircularProgressIndicator(strokeWidth: 2),
+                              ),
+                            )
+                          else if (!_audioLoaded)
+                            IconButton(
+                              icon: const Icon(Icons.play_circle_fill, size: 36),
+                              tooltip: 'Play audio',
+                              color: theme.colorScheme.primary,
+                              onPressed: _handlePlayPressed,
+                            )
+                          else
+                            StreamBuilder<PlayerState>(
+                              stream: widget.playerStateStreamForTesting ?? _audioPlayer.playerStateStream,
+                              builder: (context, snapshot) {
+                                final playerState = snapshot.data;
+                                final processingState = playerState?.processingState;
+                                final playing = playerState?.playing ?? false;
 
-                              if (processingState == ProcessingState.loading ||
-                                  processingState == ProcessingState.buffering) {
-                                return const SizedBox(
-                                  width: 40,
-                                  height: 40,
-                                  child: CircularProgressIndicator(strokeWidth: 2),
-                                );
-                              } else if (!playing) {
-                                return IconButton(
-                                  icon: const Icon(Icons.play_circle_fill, size: 36),
-                                  tooltip: 'Play audio',
-                                  color: theme.colorScheme.primary,
-                                  onPressed: _audioPlayer.play,
-                                );
-                              } else if (processingState != ProcessingState.completed) {
-                                return IconButton(
-                                  icon: const Icon(Icons.pause_circle_filled, size: 36),
-                                  tooltip: 'Pause audio',
-                                  color: theme.colorScheme.primary,
-                                  onPressed: _audioPlayer.pause,
-                                );
-                              } else {
-                                return IconButton(
-                                  icon: const Icon(Icons.replay_circle_filled, size: 36),
-                                  tooltip: 'Replay audio',
-                                  color: theme.colorScheme.primary,
-                                  onPressed: () => _audioPlayer.seek(Duration.zero),
-                                );
-                              }
-                            },
-                          ),
+                                if (processingState == ProcessingState.loading ||
+                                    processingState == ProcessingState.buffering) {
+                                  return const SizedBox(
+                                    width: 40,
+                                    height: 40,
+                                    child: CircularProgressIndicator(strokeWidth: 2),
+                                  );
+                                } else if (!playing) {
+                                  return IconButton(
+                                    icon: const Icon(Icons.play_circle_fill, size: 36),
+                                    tooltip: 'Play audio',
+                                    color: theme.colorScheme.primary,
+                                    onPressed: _handlePlayPressed,
+                                  );
+                                } else if (processingState != ProcessingState.completed) {
+                                  return IconButton(
+                                    icon: const Icon(Icons.pause_circle_filled, size: 36),
+                                    tooltip: 'Pause audio',
+                                    color: theme.colorScheme.primary,
+                                    onPressed: _handlePausePressed,
+                                  );
+                                } else {
+                                  return IconButton(
+                                    icon: const Icon(Icons.replay_circle_filled, size: 36),
+                                    tooltip: 'Replay audio',
+                                    color: theme.colorScheme.primary,
+                                    onPressed: _handleReplayPressed,
+                                  );
+                                }
+                              },
+                            ),
                           Expanded(
                             child: StreamBuilder<Duration?>(
-                              stream: _audioPlayer.durationStream,
+                              stream: _audioLoaded ? _audioPlayer.durationStream : null,
                               builder: (context, durSnapshot) {
                                 final totalDur = durSnapshot.data ??
                                     Duration(seconds: session.durationSeconds.toInt());
@@ -1097,9 +1295,7 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
                                             max: maxSec,
                                             activeColor: theme.colorScheme.primary,
                                             onChanged: (val) {
-                                              _audioPlayer.seek(
-                                                Duration(milliseconds: (val * 1000).toInt()),
-                                              );
+                                              _seekTo(val, autoPlay: !_audioLoaded);
                                             },
                                           ),
                                         ),
@@ -1216,7 +1412,7 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
                     ],
                   ],
                 ),
-                if (_audioAvailable)
+                if (_canPlayAudio && _audioError == null)
                   Text(
                     'Tap turn to listen',
                     style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.primary),
@@ -1312,17 +1508,18 @@ class _SessionDetailScreenState extends State<SessionDetailScreen> {
 
   Widget _buildSegmentBubble(BuildContext context, int index, Segment seg) {
     final speakerPalette = _getSpeakerCategory(context, seg.speakerId);
-    final onTap = _audioAvailable ? () => _seekTo(seg.start) : null;
+    final canTapToListen = _canPlayAudio && _audioError == null;
+    final onTap = canTapToListen ? () => _seekTo(seg.start, autoPlay: true) : null;
 
     return ValueListenableBuilder<Set<int>>(
       valueListenable: _activeSegmentIndicesNotifier,
       builder: (context, activeIndices, _) {
-        final isPlayingThisSegment = _audioAvailable && activeIndices.contains(index);
+        final isPlayingThisSegment = _audioLoaded && activeIndices.contains(index);
         widget.onSegmentBuild?.call(index);
         return TranscriptSegmentTile(
           segment: seg,
           speakerPalette: speakerPalette,
-          audioAvailable: _audioAvailable,
+          audioAvailable: canTapToListen,
           isPlaying: isPlayingThisSegment,
           onTap: onTap,
         );

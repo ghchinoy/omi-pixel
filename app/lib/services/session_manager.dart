@@ -210,6 +210,9 @@ class SessionManager with WidgetsBindingObserver {
   final Map<String, Future<AudioUploadResult>> _inFlightUploads = {};
   bool isUploadInFlight(String sessionId) => _inFlightUploads.containsKey(sessionId);
 
+  Future<BackendAccessStatus>? _refreshInFlight;
+  int _cacheGeneration = 0;
+
   bool isDiarizing(String sessionId) => _activeDiarizingSessions.contains(sessionId);
 
   List<PendingAudioUpload> _pendingUploads = [];
@@ -1464,12 +1467,45 @@ class SessionManager with WidgetsBindingObserver {
     @visibleForTesting BackendAuthMode? authModeOverride,
     @visibleForTesting bool? isSignedInOverride,
     @visibleForTesting String? emailOverride,
+  }) {
+    final existing = _refreshInFlight;
+    if (existing != null) {
+      return existing;
+    }
+
+    final generation = _cacheGeneration;
+    late final Future<BackendAccessStatus> future;
+    future = _executeRefreshSessions(
+      generation: generation,
+      listSessionsDetailed: listSessionsDetailed,
+      isApiConfigured: isApiConfigured,
+      authModeOverride: authModeOverride,
+      isSignedInOverride: isSignedInOverride,
+      emailOverride: emailOverride,
+    ).whenComplete(() {
+      if (identical(_refreshInFlight, future)) {
+        _refreshInFlight = null;
+      }
+    });
+    _refreshInFlight = future;
+    return future;
+  }
+
+  Future<BackendAccessStatus> _executeRefreshSessions({
+    required int generation,
+    Future<ApiResult<List<Session>>> Function()? listSessionsDetailed,
+    bool? isApiConfigured,
+    BackendAuthMode? authModeOverride,
+    bool? isSignedInOverride,
+    String? emailOverride,
   }) async {
     final configured = isApiConfigured ?? ApiClient.instance.isConfigured;
     if (!configured) {
       const status = BackendAccessStatus.unknown();
-      _setBackendAccessStatus(status);
-      _sessionsController.add(_cachedSessions);
+      if (_cacheGeneration == generation) {
+        _setBackendAccessStatus(status);
+        _sessionsController.add(_cachedSessions);
+      }
       return status;
     }
 
@@ -1482,21 +1518,32 @@ class SessionManager with WidgetsBindingObserver {
         email: emailOverride,
         message: 'Sign in with your Google account to sync conversations.',
       );
-      _setBackendAccessStatus(status);
-      _sessionsController.add(_cachedSessions);
+      if (_cacheGeneration == generation) {
+        _setBackendAccessStatus(status);
+        _sessionsController.add(_cachedSessions);
+      }
       return status;
     }
 
     try {
       final result = await (listSessionsDetailed ?? ApiClient.instance.listSessionsDetailed)();
+      if (_cacheGeneration != generation) {
+        return _backendAccessStatus;
+      }
       final status = result.accessStatus;
       if (status.isAuthorized) {
         _cachedSessions = result.data ?? [];
         _sessionsController.add(_cachedSessions);
         await _cacheStore.saveIndex(_cachedSessions);
+        if (_cacheGeneration != generation) {
+          return _backendAccessStatus;
+        }
         await _cacheStore.pruneDetails(
           _cachedSessions.map((s) => s.id).toSet(),
         );
+        if (_cacheGeneration != generation) {
+          return _backendAccessStatus;
+        }
         _setBackendAccessStatus(status);
         return status;
       }
@@ -1505,6 +1552,9 @@ class SessionManager with WidgetsBindingObserver {
       _sessionsController.add(_cachedSessions);
       return status;
     } catch (e) {
+      if (_cacheGeneration != generation) {
+        return _backendAccessStatus;
+      }
       final status = BackendAccessStatus.networkError(
         email: emailOverride ?? AuthService.instance.currentUser?.email,
         message: 'Failed to refresh sessions: $e',
@@ -1518,6 +1568,8 @@ class SessionManager with WidgetsBindingObserver {
   /// Clears in-memory and persisted local sessions cache (e.g., on sign-out or
   /// backend switch) so stale conversations never leak across accounts/backends.
   Future<void> clearCachedSessions({BackendAccessStatus? nextStatus}) async {
+    _cacheGeneration++;
+    _refreshInFlight = null;
     _cachedSessions = [];
     _sessionsController.add(_cachedSessions);
     await _cacheStore.clear();

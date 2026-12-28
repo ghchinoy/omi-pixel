@@ -141,6 +141,7 @@ class BleService {
   StreamSubscription? _audioSub;
   StreamSubscription<BluetoothConnectionState>? _connectionStateSub;
   StreamSubscription<List<int>>? _buttonSub;
+  int _connectGeneration = 0;
 
   void clearRecentButtonEvents() {
     _recentButtonEvents.clear();
@@ -186,48 +187,57 @@ class BleService {
     )).toList();
   }
 
-  Future<bool> connect(OmiDeviceInfo device) async {
+  Future<bool> connect(
+    OmiDeviceInfo device, {
+    @visibleForTesting Future<void> Function(String deviceId)? connectTransport,
+    @visibleForTesting Future<int> Function()? readCodec,
+    @visibleForTesting Future<int> Function()? readBatteryLevel,
+    @visibleForTesting Future<BleDeviceInformation> Function()? readDeviceInformation,
+    @visibleForTesting Stream<BluetoothConnectionState>? connectionStateStream,
+    @visibleForTesting Future<void> Function()? attachCharacteristics,
+  }) async {
+    final generation = ++_connectGeneration;
     try {
-      await _bleClient.connect(device.id);
+      await (connectTransport ?? _bleClient.connect)(device.id);
+      if (_connectGeneration != generation) {
+        return false;
+      }
 
       int rawCodec = 20;
       try {
-        rawCodec = await _bleClient.readCodec();
+        rawCodec = await (readCodec ?? _bleClient.readCodec)();
       } catch (_) {}
 
       int battery = -1;
       try {
-        battery = await _bleClient.readBatteryLevel();
+        battery = await (readBatteryLevel ?? _bleClient.readBatteryLevel)();
       } catch (_) {}
 
-      BleDeviceInformation dis = const BleDeviceInformation();
-      try {
-        dis = await _bleClient.readDeviceInformation();
-      } catch (_) {}
+      if (_connectGeneration != generation) {
+        return false;
+      }
 
       final codec = DeviceCodec.fromId(rawCodec);
       _currentDevice = device.copyWith(
         isConnected: true,
         codec: codec,
         batteryLevel: battery,
-        modelNumber: dis.modelNumber,
-        firmwareRevision: dis.firmwareRevision,
-        hardwareRevision: dis.hardwareRevision,
-        manufacturerName: dis.manufacturerName,
       );
       _deviceController.add(_currentDevice);
       DiagnosticLogService.instance.info(
         'BleService',
         'Connected to ${device.name} (${device.id}) codec=${codec.name} (raw=$rawCodec) '
-        'battery=$battery% mtu=${_bleClient.negotiatedMtu} '
-        'model=${dis.modelNumber ?? '-'} fw=${dis.firmwareRevision ?? '-'} '
-        'hw=${dis.hardwareRevision ?? '-'} mfr=${dis.manufacturerName ?? '-'}',
+        'battery=$battery% mtu=${_bleClient.negotiatedMtu}',
       );
 
       // Monitor BLE connection drops so active recordings detect disconnects immediately
       await _connectionStateSub?.cancel();
-      final fbpDevice = BluetoothDevice.fromId(device.id);
-      _connectionStateSub = fbpDevice.connectionState.listen((state) {
+      final BluetoothDevice? fbpDevice =
+          (connectionStateStream == null || attachCharacteristics == null)
+              ? BluetoothDevice.fromId(device.id)
+              : null;
+      final stateStream = connectionStateStream ?? fbpDevice!.connectionState;
+      _connectionStateSub = stateStream.listen((state) {
         DiagnosticLogService.instance.info(
           'BleService',
           'BLE connectionState for ${device.name} (${device.id}) -> ${state.name}',
@@ -235,6 +245,9 @@ class BleService {
         if (state == BluetoothConnectionState.disconnected) {
           final current = _currentDevice;
           if (current != null && current.id == device.id && current.isConnected) {
+            if (_connectGeneration == generation) {
+              _connectGeneration++;
+            }
             DiagnosticLogService.instance.warn(
               'BleService',
               'Device ${current.name} (${current.id}) disconnected unexpectedly.',
@@ -246,25 +259,94 @@ class BleService {
       });
 
       // Attach Omi hardware button listener & haptic characteristic (best-effort)
-      await _attachButtonAndHapticCharacteristics(fbpDevice);
+      if (attachCharacteristics != null) {
+        await attachCharacteristics();
+      } else {
+        await _attachButtonAndHapticCharacteristics(fbpDevice!);
+      }
 
-      // Persist last connected device
-      try {
-        final prefs = await SharedPreferences.getInstance();
-        await prefs.setString(_keyLastDeviceId, device.id);
-        await prefs.setString(_keyLastDeviceName, device.name);
-      } catch (_) {}
+      if (_connectGeneration != generation) {
+        return false;
+      }
+
+      // Enrich BLE Device Information Service (0x180A) metadata and persist
+      // last-connected device asynchronously so connect() never stalls on
+      // sequential GATT DIS reads or disk preferences I/O.
+      unawaited(
+        _loadDeviceInformationInBackground(
+          device,
+          generation,
+          readDeviceInformation: readDeviceInformation ?? _bleClient.readDeviceInformation,
+        ),
+      );
+      unawaited(_persistLastConnectedDeviceInBackground(device, generation));
 
       return true;
     } catch (e, st) {
       DiagnosticLogService.instance.error('BleService', 'Failed to connect to ${device.name} (${device.id})', e, st);
-      _currentDevice = null;
-      _deviceController.add(null);
+      if (_connectGeneration == generation) {
+        _currentDevice = null;
+        _deviceController.add(null);
+      }
       return false;
     }
   }
 
-  Future<void> disconnect() async {
+  Future<void> _loadDeviceInformationInBackground(
+    OmiDeviceInfo device,
+    int generation, {
+    required Future<BleDeviceInformation> Function() readDeviceInformation,
+  }) async {
+    try {
+      final dis = await readDeviceInformation();
+      if (_connectGeneration != generation) return;
+      final current = _currentDevice;
+      if (current == null || !current.isConnected || current.id != device.id) {
+        return;
+      }
+      if (!dis.isEmpty) {
+        _currentDevice = current.copyWith(
+          modelNumber: dis.modelNumber,
+          firmwareRevision: dis.firmwareRevision,
+          hardwareRevision: dis.hardwareRevision,
+          manufacturerName: dis.manufacturerName,
+        );
+        _deviceController.add(_currentDevice);
+      }
+      DiagnosticLogService.instance.info(
+        'BleService',
+        'Loaded BLE DIS for ${current.name} (${current.id}) '
+        'model=${dis.modelNumber ?? '-'} fw=${dis.firmwareRevision ?? '-'} '
+        'hw=${dis.hardwareRevision ?? '-'} mfr=${dis.manufacturerName ?? '-'}',
+      );
+    } catch (e) {
+      DiagnosticLogService.instance.warn(
+        'BleService',
+        'Background BLE DIS read failed for ${device.id}: $e',
+      );
+    }
+  }
+
+  Future<void> _persistLastConnectedDeviceInBackground(
+    OmiDeviceInfo device,
+    int generation,
+  ) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (_connectGeneration != generation) return;
+      final current = _currentDevice;
+      if (current == null || !current.isConnected || current.id != device.id) {
+        return;
+      }
+      await prefs.setString(_keyLastDeviceId, device.id);
+      await prefs.setString(_keyLastDeviceName, device.name);
+    } catch (_) {}
+  }
+
+  Future<void> disconnect({
+    @visibleForTesting Future<void> Function()? disconnectTransport,
+  }) async {
+    _connectGeneration++;
     await _buttonSub?.cancel();
     _buttonSub = null;
     _hasButtonCharacteristic = false;
@@ -274,7 +356,7 @@ class BleService {
     await _audioSub?.cancel();
     _audioSub = null;
     try {
-      await _bleClient.disconnect();
+      await (disconnectTransport ?? _bleClient.disconnect)();
     } catch (_) {}
     _currentDevice = null;
     _deviceController.add(null);

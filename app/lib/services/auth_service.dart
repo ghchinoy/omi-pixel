@@ -431,6 +431,17 @@ class AuthService {
     );
   }
 
+  Future<({http.Response? response, Object? error})> _safeHttpGet(
+    Future<http.Response> Function(Uri uri) getter,
+    Uri uri,
+  ) async {
+    try {
+      return (response: await getter(uri), error: null);
+    } catch (e) {
+      return (response: null, error: e);
+    }
+  }
+
   /// Probes `<cloudRunUrl>/api/health` and `<cloudRunUrl>/api/client-config`
   /// read-only WITHOUT signing out, mutating [authMode], initializing Firebase,
   /// clearing cached sessions, or writing persisted preferences.
@@ -469,35 +480,50 @@ class AuthService {
     final getter = httpGet ??
         (u) => AppHttpClient.instance.get(u).timeout(const Duration(seconds: 6));
 
+    final outcomes = await Future.wait([
+      _safeHttpGet(getter, healthUri),
+      _safeHttpGet(getter, configUri),
+    ]);
+    final healthOutcome = outcomes[0];
+    final configOutcome = outcomes[1];
+
     String? backendVersion;
-    try {
-      final healthResp = await getter(healthUri);
-      if (healthResp.statusCode != 200) {
-        return BackendBootstrapResult(
-          reachable: false,
-          authMode: BackendAuthMode.unconfigured,
-          errorMessage: 'Service returned HTTP ${healthResp.statusCode} on /api/health',
-        );
-      }
-      try {
-        final healthData = jsonDecode(healthResp.body);
-        if (healthData is Map<String, dynamic>) {
-          final ver = healthData['version'] as String?;
-          if (ver != null && ver.isNotEmpty) {
-            backendVersion = ver;
-          }
-        }
-      } catch (_) {}
-    } catch (e) {
+    if (healthOutcome.error != null) {
       return BackendBootstrapResult(
         reachable: false,
         authMode: BackendAuthMode.unconfigured,
-        errorMessage: 'Connection failed: $e',
+        errorMessage: 'Connection failed: ${healthOutcome.error}',
+      );
+    }
+    final healthResp = healthOutcome.response!;
+    if (healthResp.statusCode != 200) {
+      return BackendBootstrapResult(
+        reachable: false,
+        authMode: BackendAuthMode.unconfigured,
+        errorMessage: 'Service returned HTTP ${healthResp.statusCode} on /api/health',
+      );
+    }
+    try {
+      final healthData = jsonDecode(healthResp.body);
+      if (healthData is Map<String, dynamic>) {
+        final ver = healthData['version'] as String?;
+        if (ver != null && ver.isNotEmpty) {
+          backendVersion = ver;
+        }
+      }
+    } catch (_) {}
+
+    if (configOutcome.error != null) {
+      return BackendBootstrapResult(
+        reachable: true,
+        authMode: BackendAuthMode.configurationError,
+        backendVersion: backendVersion,
+        errorMessage: 'Failed to load backend auth config: ${configOutcome.error}',
       );
     }
 
     try {
-      final configResp = await getter(configUri);
+      final configResp = configOutcome.response!;
       if (configResp.statusCode != 200) {
         return BackendBootstrapResult(
           reachable: true,
@@ -590,35 +616,53 @@ class AuthService {
     final getter = httpGet ??
         (u) => AppHttpClient.instance.get(u).timeout(const Duration(seconds: 6));
 
+    final outcomes = await Future.wait([
+      _safeHttpGet(getter, healthUri),
+      _safeHttpGet(getter, configUri),
+    ]);
+    final healthOutcome = outcomes[0];
+    final configOutcome = outcomes[1];
+
     String? backendVersion;
-    try {
-      final healthResp = await getter(healthUri);
-      if (healthResp.statusCode != 200) {
-        return BackendBootstrapResult(
-          reachable: false,
-          authMode: _authMode,
-          errorMessage: 'Service returned HTTP ${healthResp.statusCode} on /api/health',
-        );
-      }
-      try {
-        final healthData = jsonDecode(healthResp.body);
-        if (healthData is Map<String, dynamic>) {
-          final ver = healthData['version'] as String?;
-          if (ver != null && ver.isNotEmpty) {
-            backendVersion = ver;
-          }
-        }
-      } catch (_) {}
-    } catch (e) {
+    if (healthOutcome.error != null) {
       return BackendBootstrapResult(
         reachable: false,
         authMode: _authMode,
-        errorMessage: 'Connection failed: $e',
+        errorMessage: 'Connection failed: ${healthOutcome.error}',
+      );
+    }
+    final healthResp = healthOutcome.response!;
+    if (healthResp.statusCode != 200) {
+      return BackendBootstrapResult(
+        reachable: false,
+        authMode: _authMode,
+        errorMessage: 'Service returned HTTP ${healthResp.statusCode} on /api/health',
+      );
+    }
+    try {
+      final healthData = jsonDecode(healthResp.body);
+      if (healthData is Map<String, dynamic>) {
+        final ver = healthData['version'] as String?;
+        if (ver != null && ver.isNotEmpty) {
+          backendVersion = ver;
+        }
+      }
+    } catch (_) {}
+
+    if (configOutcome.error != null) {
+      final err = 'Failed to load backend auth config: ${configOutcome.error}';
+      debugPrint('[AuthService] $err');
+      _setAuthMode(BackendAuthMode.configurationError, error: err);
+      return BackendBootstrapResult(
+        reachable: true,
+        authMode: BackendAuthMode.configurationError,
+        backendVersion: backendVersion,
+        errorMessage: err,
       );
     }
 
     try {
-      final configResp = await getter(configUri);
+      final configResp = configOutcome.response!;
       if (configResp.statusCode != 200) {
         final err = 'GET /api/client-config failed with HTTP ${configResp.statusCode}';
         _setAuthMode(BackendAuthMode.configurationError, error: err);

@@ -618,8 +618,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
             items: const [
               DropdownMenuItem(
+                value: SettingsService.serverDefaultSummaryModel,
+                child: Text('Server Default (Recommended)'),
+              ),
+              DropdownMenuItem(
                 value: 'gemini-helium',
-                child: Text('Gemini Helium (Default)'),
+                child: Text('Gemini Helium'),
               ),
               DropdownMenuItem(
                 value: 'gemini-4-hydrogen',
@@ -637,7 +641,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
           const SizedBox(height: 8),
           SwitchListTile(
             title: const Text('Generate AI Summary'),
-            subtitle: Text('Uses $_selectedSummaryModel after batch diarization completes'),
+            subtitle: Text(
+              SettingsService.isServerDefaultModelValue(_selectedSummaryModel)
+                  ? 'Uses server-configured SUMMARY_MODEL after batch diarization completes'
+                  : 'Uses $_selectedSummaryModel after batch diarization completes',
+            ),
             value: _generateSummary,
             onChanged: (val) => setState(() => _generateSummary = val),
             secondary: const Icon(Icons.auto_awesome),

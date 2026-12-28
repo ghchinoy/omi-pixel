@@ -110,14 +110,19 @@ void main() {
       SettingsService.instance.liveTranscriptionMode = 'smart';
       expect(SettingsService.instance.liveTranscriptionMode, 'smart');
 
+      expect(SettingsService.instance.summaryModel, SettingsService.serverDefaultSummaryModel);
+      expect(SettingsService.instance.isServerDefaultSummaryModel, isTrue);
+      SettingsService.instance.summaryModel = 'gemini-helium';
       expect(SettingsService.instance.summaryModel, 'gemini-helium');
+      expect(SettingsService.instance.isServerDefaultSummaryModel, isFalse);
       SettingsService.instance.summaryModel = 'gemini-4-hydrogen';
       expect(SettingsService.instance.summaryModel, 'gemini-4-hydrogen');
       SettingsService.instance.summaryModel = 'gemini-3.8-flash';
       expect(SettingsService.instance.summaryModel, 'gemini-3.8-flash');
-      // Unknown model falls back safely to default
+      // Unknown model falls back safely to server default ('auto')
       SettingsService.instance.summaryModel = 'unknown-model';
-      expect(SettingsService.instance.summaryModel, 'gemini-helium');
+      expect(SettingsService.instance.summaryModel, SettingsService.serverDefaultSummaryModel);
+      expect(SettingsService.instance.isServerDefaultSummaryModel, isTrue);
 
       expect(SettingsService.instance.themeModePreference, 'system');
       expect(SettingsService.instance.themeModeNotifier.value, ThemeMode.system);
@@ -526,6 +531,15 @@ void main() {
       );
       await tester.pumpAndSettle();
 
+      // Lazy preload: mounting makes 0 audio calls and renders player ready on demand
+      expect(attempts, 0);
+      expect(find.text('Session Recording (16kHz WAV)'), findsOneWidget);
+      expect(find.byIcon(Icons.play_circle_fill), findsOneWidget);
+
+      // Tap Play to trigger on-demand audio load (first attempt fails)
+      await tester.tap(find.byIcon(Icons.play_circle_fill));
+      await tester.pumpAndSettle();
+
       expect(attempts, 1);
       expect(forceRefreshCalls, [false]);
       expect(receivedHeaders.first?['Authorization'], 'Bearer stale-jwt-token');
@@ -667,6 +681,14 @@ void main() {
           ),
         ),
       );
+      await tester.pumpAndSettle();
+
+      // Lazy preload: mounting makes 0 audio calls
+      expect(attempts, 0);
+      expect(find.byIcon(Icons.play_circle_fill), findsOneWidget);
+
+      // Tap Play to trigger initial failing load
+      await tester.tap(find.byIcon(Icons.play_circle_fill));
       await tester.pumpAndSettle();
 
       expect(attempts, 1);
@@ -1039,7 +1061,7 @@ void main() {
         },
         sendRequest: (req) async {
           attemptCount++;
-          expect(req.url.queryParameters['summary_model'], 'gemini-helium');
+          expect(req.url.queryParameters.containsKey('summary_model'), isFalse);
           if (attemptCount == 1) {
             expect(req.headers['Authorization'], 'Bearer expired-jwt-token');
             return http.Response('{"error":"token expired"}', 401);

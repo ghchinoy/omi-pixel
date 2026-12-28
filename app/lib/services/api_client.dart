@@ -252,14 +252,16 @@ class ApiClient {
     }
 
     final shouldSummarize = summary ?? SettingsService.instance.generateSummary;
-    final selectedSummaryModel = summaryModel ?? SettingsService.instance.summaryModel;
+    final selectedSummaryModel =
+        (summaryModel ?? SettingsService.instance.summaryModel).trim();
     final selectedMode = mode ?? SettingsService.instance.liveTranscriptionMode;
     final url = BackendUrlValidator.buildEndpointUri(
       validation.normalizedUrl!,
       '/api/sessions/$sessionId/audio',
       queryParameters: {
         'summary': '$shouldSummarize',
-        'summary_model': selectedSummaryModel,
+        if (!SettingsService.isServerDefaultModelValue(selectedSummaryModel))
+          'summary_model': selectedSummaryModel,
         'mode': selectedMode,
       },
     );
@@ -612,14 +614,16 @@ class ApiClient {
       );
     }
     final shouldSummarize = summary ?? SettingsService.instance.generateSummary;
-    final selectedSummaryModel = summaryModel ?? SettingsService.instance.summaryModel;
+    final selectedSummaryModel =
+        (summaryModel ?? SettingsService.instance.summaryModel).trim();
     try {
       final url = BackendUrlValidator.buildEndpointUri(
         validation.normalizedUrl!,
         '/api/sessions/$sessionId/reprocess',
         queryParameters: {
           'summary': '$shouldSummarize',
-          'summary_model': selectedSummaryModel,
+          if (!SettingsService.isServerDefaultModelValue(selectedSummaryModel))
+            'summary_model': selectedSummaryModel,
         },
       );
       final postFn = httpPost ??
