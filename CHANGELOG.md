@@ -8,6 +8,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-28
+
+### Added
+- **Web Transcript Sharing & Read-Only Viewer Mode (`service/web/`, `service/`)**: Added `GET /api/me` and an accessible `#share-session-dialog` built on `@ghchinoy/lustrous-lit@0.6.1` wired to `PATCH /api/sessions/{id}/sharing` with client-side email validation, duplicate/self-share guards, and allowlist guidance. Shared non-owner viewers see a `SHARED` badge and `Shared by <owner_email>` while write actions (Share, Delete, Reprocess, Refresh Summary, Duplicate Resolve, and speaker edits) are hidden and audio playback + transcript export remain available `[omi-pixel-79j]`.
+- **One-Tap Markdown & Plain-Text Export / Share (`service/web/`, `app/`)**:
+  - **Web Review SPA**: Added deterministic `formatSessionMarkdown` with **Copy Markdown** (clipboard + Lustrous snackbar) and **Download `.md`** (UTF-8 Blob download with safe filename and `URL.revokeObjectURL` cleanup) for both owners and shared viewers `[omi-pixel-4ca]`.
+  - **Flutter Companion**: Added pure Dart `TranscriptExporter` (`toMarkdown` & `toPlainText`), a zero-dependency native Android `Intent.ACTION_SEND` share sheet via `MethodChannel('com.omi.pixel/share')` in `MainActivity.kt` (with clipboard fallback), and a 2.0×-text-scale-safe Export/Share bottom sheet (`>= 48dp` targets) on `SessionDetailScreen` `[omi-pixel-4ca]`.
+- **Speaker-Aware AI Summary & Title Refresh (`service/`, `service/web/`)**: Added `POST /api/sessions/{id}/resummarize` and `GeminiClient.SummarizeTranscript` to re-run only the lightweight `gemini-helium` text title + summary step using resolved speaker names without re-diarizing audio, surfaced via **Refresh Summary with Names** in the Web SPA (highlighted after saving speaker labels) `[omi_pixel-z12.3]`.
+- **Failed Diarization Cause Visibility & Mobile Retry (`service/web/`, `app/`)**: Surfaced backend-persisted sanitized `error_message` values in `#session-failed-banner` on the Web SPA and in a `Semantics(liveRegion: true)` `AccessibleStatusBanner` on Flutter `SessionDetailScreen` with a one-tap **Retry Diarization** action (or **Retry Upload** when a local pending WAV exists without server audio) `[omi-pixel-9rp]`.
+
+### Performance & CI
+- **Short-TTL Firebase Revocation Check Cache (`service/auth.go`)**: Kept local cryptographic `VerifyIDToken` verification on every request while caching remote Firebase revocation RPCs per `(uid, iat)` for 60 s by default (`AUTH_REVOCATION_CACHE_TTL`, bounded to 4,096 entries) `[omi-pixel-9rp]`.
+- **Firestore `smart_transcript` List Projection (`service/store.go`)**: Persisted `has_smart_transcript` and applied canonical `.Select(sessionListProjectionFields...)` across all `FirestoreStore.ListSessions` queries (with legacy Smart-mode fallback and a struct-reflection test guard) so list polling never transfers inline `smart_transcript` blobs over the wire `[omi-pixel-9rp]`.
+- **CI Infra, Tools & Dockerfile Validation (`.github/workflows/`, `Makefile`)**: Added the `infra-and-docker` GitHub Actions job (`bash -n`, `shellcheck -S warning`, `infra/` shell unit tests, `tools/test_omi_firmware.py`, and `docker build`) plus `make test-infra` and `make build-docker` targets `[omi-pixel-9rp]`.
+
 ## [0.5.8] - 2026-12-27
 
 ### Web Foundation & Lustrous Design System (`service/web/`)
@@ -277,7 +292,8 @@ _Initial release._
 - Audio playback cards with turn tap-to-seek synchronization on both mobile and web clients.
 - Infrastructure automation scripts (`infra/`) and top-level `Makefile`.
 
-[Unreleased]: https://github.com/ghchinoy/omi-pixel/compare/v0.5.8...HEAD
+[Unreleased]: https://github.com/ghchinoy/omi-pixel/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/ghchinoy/omi-pixel/compare/v0.5.8...v0.6.0
 [0.5.8]: https://github.com/ghchinoy/omi-pixel/compare/v0.5.7...v0.5.8
 [0.5.7]: https://github.com/ghchinoy/omi-pixel/compare/v0.5.6...v0.5.7
 [0.5.6]: https://github.com/ghchinoy/omi-pixel/compare/v0.5.5...v0.5.6
