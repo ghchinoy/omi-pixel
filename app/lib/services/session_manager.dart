@@ -829,7 +829,7 @@ class SessionManager with WidgetsBindingObserver {
         : BleService.instance.startPcmAudioStream();
     _audioStreamSub = audioStream.listen(
       (pcmBytes) {
-        final chunk = Uint8List.fromList(pcmBytes);
+        final chunk = pcmBytes is Uint8List ? pcmBytes : Uint8List.fromList(pcmBytes);
         _fileStore.appendPcmChunk(chunk);
         _recordIncomingAudioPacket(chunk.length);
 

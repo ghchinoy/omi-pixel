@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
+import 'dart:math' as math;
+import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
 import 'package:web_socket_channel/io.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
@@ -56,11 +58,19 @@ class GeminiLiveService {
   // WebSockets do not idle-timeout while the user is paused.
   static const Duration defaultKeepaliveInterval = Duration(seconds: 20);
 
-  static const int _minBytesToSend = 3200; // ~100ms of 16kHz 16-bit mono
+  // Batch live WebSocket PCM frames to 300ms (9,600 B @ 16kHz 16-bit mono) to cut
+  // Base64/JSON/Wi-Fi TX packet overhead ~3x while preserving low caption latency.
+  static const int defaultMinBytesToSend = 9600; // ~300ms of 16kHz 16-bit mono
+  static const int _keepaliveBytes = 3200; // ~100ms zero-PCM keepalive frame
   static const int _maxFlushFrameBytes = 16000; // ~500ms of 16kHz 16-bit mono
   // Bounded pre-connect PCM ring buffer cap: 320,000 bytes == 10s of 16kHz 16-bit mono PCM.
   static const int defaultMaxPreConnectBufferBytes = 320000;
-  static final String _silenceKeepaliveBase64 = base64Encode(Uint8List(_minBytesToSend));
+  // Conservative on-device RMS silence gate (~-45 dBFS) with 2s hangover so trailing
+  // silence reaches Vertex AI for clean turn-completion while quiet stretches idle
+  // on the 20s keepalive (local WAV recording remains 100% lossless).
+  static const double defaultSilenceRmsThreshold = 180.0;
+  static const Duration defaultSilenceHangover = Duration(seconds: 2);
+  static final String _silenceKeepaliveBase64 = base64Encode(Uint8List(_keepaliveBytes));
 
   final LiveWebSocketChannelFactory? _channelFactory;
   final LiveIdTokenProvider? _tokenProvider;
@@ -68,6 +78,11 @@ class GeminiLiveService {
   final Duration _sessionRotationInterval;
   final Duration _keepaliveInterval;
   final int _maxPreConnectBufferBytes;
+  final int _minBytesToSend;
+  final bool _enableSilenceGating;
+  final double _silenceRmsThreshold;
+  final Duration _silenceHangover;
+  final DateTime Function() _clock;
 
   GeminiLiveService({
     LiveWebSocketChannelFactory? channelFactory,
@@ -76,12 +91,22 @@ class GeminiLiveService {
     Duration sessionRotationInterval = defaultSessionRotationInterval,
     Duration keepaliveInterval = defaultKeepaliveInterval,
     int maxPreConnectBufferBytes = defaultMaxPreConnectBufferBytes,
+    int minBytesToSend = defaultMinBytesToSend,
+    bool enableSilenceGating = true,
+    double silenceRmsThreshold = defaultSilenceRmsThreshold,
+    Duration silenceHangover = defaultSilenceHangover,
+    @visibleForTesting DateTime Function()? clock,
   })  : _channelFactory = channelFactory,
         _tokenProvider = tokenProvider,
         _reconnectDelays = reconnectDelays.isEmpty ? defaultReconnectDelays : reconnectDelays,
         _sessionRotationInterval = sessionRotationInterval,
         _keepaliveInterval = keepaliveInterval,
-        _maxPreConnectBufferBytes = maxPreConnectBufferBytes;
+        _maxPreConnectBufferBytes = maxPreConnectBufferBytes,
+        _minBytesToSend = minBytesToSend > 0 ? minBytesToSend : defaultMinBytesToSend,
+        _enableSilenceGating = enableSilenceGating,
+        _silenceRmsThreshold = silenceRmsThreshold,
+        _silenceHangover = silenceHangover,
+        _clock = clock ?? DateTime.now;
 
   WebSocketChannel? _channel;
   StreamSubscription? _sub;
@@ -121,13 +146,15 @@ class GeminiLiveService {
   String _mode = 'verbatim';
   String? _sessionId;
 
-  final List<Uint8List> _pcmBuffer = [];
-  int _bufferedBytes = 0;
+  final BytesBuilder _pcmBuilder = BytesBuilder();
   final Queue<Uint8List> _preConnectPcmBuffer = Queue<Uint8List>();
   int _preConnectBufferedBytes = 0;
   int _preConnectDroppedBytes = 0;
   bool _preConnectOverflowLogged = false;
   int _sentChunksCount = 0;
+  int _gatedSilenceChunksCount = 0;
+  DateTime? _lastVoiceActivityAt;
+  Uint8List? _preRollSilenceFrame;
 
   @visibleForTesting
   int get reconnectAttempt => _reconnectAttempt;
@@ -136,10 +163,27 @@ class GeminiLiveService {
   int get sentChunksCount => _sentChunksCount;
 
   @visibleForTesting
+  int get gatedSilenceChunksCount => _gatedSilenceChunksCount;
+
+  @visibleForTesting
   int get preConnectBufferedBytes => _preConnectBufferedBytes;
 
   @visibleForTesting
   int get preConnectDroppedBytes => _preConnectDroppedBytes;
+
+  /// Computes root-mean-square amplitude over 16-bit signed little-endian mono PCM bytes.
+  @visibleForTesting
+  static double computePcm16Rms(Uint8List pcmBytes) {
+    final sampleCount = pcmBytes.length ~/ 2;
+    if (sampleCount == 0) return 0.0;
+    final data = ByteData.sublistView(pcmBytes);
+    double sumSquares = 0.0;
+    for (int i = 0; i < sampleCount; i++) {
+      final sample = data.getInt16(i * 2, Endian.little);
+      sumSquares += sample * sample;
+    }
+    return math.sqrt(sumSquares / sampleCount);
+  }
 
   /// Builds the Cloud Run Live WebSocket proxy URI without embedding auth tokens in the query string.
   ///
@@ -252,10 +296,12 @@ class GeminiLiveService {
     _cancelActiveTimers();
     _isConnected = false;
     _connectedController.add(false);
-    _pcmBuffer.clear();
-    _bufferedBytes = 0;
+    _pcmBuilder.clear();
+    _preRollSilenceFrame = null;
+    _lastVoiceActivityAt = null;
     _clearPreConnectBuffer();
     _sentChunksCount = 0;
+    _gatedSilenceChunksCount = 0;
     _lastAudioSentAt = null;
     final oldSub = _sub;
     final oldChannel = _channel;
@@ -315,8 +361,8 @@ class GeminiLiveService {
     WebSocketChannel? channel;
     try {
       _sentChunksCount = 0;
-      _pcmBuffer.clear();
-      _bufferedBytes = 0;
+      _pcmBuilder.clear();
+      _preRollSilenceFrame = null;
       DiagnosticLogService.instance.info(
         'GeminiLive',
         isReconnect
@@ -419,8 +465,8 @@ class GeminiLiveService {
     _isConnected = false;
     _channel = null;
     _sub = null;
-    _pcmBuffer.clear();
-    _bufferedBytes = 0;
+    _pcmBuilder.clear();
+    _preRollSilenceFrame = null;
     _connectedController.add(false);
 
     if (statusCode == 401 && !_didAuthRetry) {
@@ -466,8 +512,8 @@ class GeminiLiveService {
     _isConnected = false;
     _channel = null;
     _sub = null;
-    _pcmBuffer.clear();
-    _bufferedBytes = 0;
+    _pcmBuilder.clear();
+    _preRollSilenceFrame = null;
     _connectedController.add(false);
 
     if (!_autoReconnectEnabled) {
@@ -542,8 +588,9 @@ class GeminiLiveService {
     final oldChannel = _channel;
     _sub = null;
     _channel = null;
-    _pcmBuffer.clear();
-    _bufferedBytes = 0;
+    _pcmBuilder.clear();
+    _preRollSilenceFrame = null;
+    _lastVoiceActivityAt = null;
 
     await oldSub?.cancel();
     await oldChannel?.sink.close();
@@ -555,7 +602,7 @@ class GeminiLiveService {
 
   void _sendSilenceKeepaliveIfIdle() {
     if (!_isConnected || _channel == null) return;
-    final now = DateTime.now();
+    final now = _clock();
     if (_lastAudioSentAt != null && now.difference(_lastAudioSentAt!) < _keepaliveInterval) {
       return;
     }
@@ -601,7 +648,7 @@ class GeminiLiveService {
         _reconnectAttempt = 0;
         _didAuthRetry = false;
         _setAuthError(null);
-        _lastAudioSentAt = DateTime.now();
+        _lastAudioSentAt = _clock();
         _connectedController.add(true);
         _setState(LiveTranscriptionState.connected);
         _startSessionTimers(token);
@@ -697,7 +744,7 @@ class GeminiLiveService {
 
     try {
       _channel!.sink.add(jsonEncode(frame));
-      _lastAudioSentAt = DateTime.now();
+      _lastAudioSentAt = _clock();
       _sentChunksCount++;
       if (_sentChunksCount % 20 == 0) {
         debugPrint('[GeminiLive] Streamed $_sentChunksCount audio chunks to proxy');
@@ -755,6 +802,7 @@ class GeminiLiveService {
     }
 
     flushCurrentFrame();
+    _lastVoiceActivityAt = _clock();
     _preConnectPcmBuffer.clear();
     _preConnectBufferedBytes = 0;
     _preConnectOverflowLogged = false;
@@ -776,19 +824,41 @@ class GeminiLiveService {
       return;
     }
 
-    _pcmBuffer.add(pcmChunk);
-    _bufferedBytes += pcmChunk.length;
+    _pcmBuilder.add(pcmChunk);
 
-    if (_bufferedBytes >= _minBytesToSend) {
-      final combined = Uint8List(_bufferedBytes);
-      int offset = 0;
-      for (final chunk in _pcmBuffer) {
-        combined.setRange(offset, offset + chunk.length, chunk);
-        offset += chunk.length;
+    if (_pcmBuilder.length >= _minBytesToSend) {
+      final combined = _pcmBuilder.takeBytes();
+      if (!_enableSilenceGating) {
+        _sendPcmFrame(combined);
+        return;
       }
-      _pcmBuffer.clear();
-      _bufferedBytes = 0;
-      _sendPcmFrame(combined);
+
+      final now = _clock();
+      final rms = computePcm16Rms(combined);
+      if (rms >= _silenceRmsThreshold) {
+        _lastVoiceActivityAt = now;
+        final preRoll = _preRollSilenceFrame;
+        _preRollSilenceFrame = null;
+        if (preRoll != null && preRoll.isNotEmpty) {
+          final merged = Uint8List(preRoll.length + combined.length);
+          merged.setRange(0, preRoll.length, preRoll);
+          merged.setRange(preRoll.length, merged.length, combined);
+          _sendPcmFrame(merged);
+        } else {
+          _sendPcmFrame(combined);
+        }
+        return;
+      }
+
+      final withinHangover = _lastVoiceActivityAt != null &&
+          now.difference(_lastVoiceActivityAt!) < _silenceHangover;
+      if (withinHangover) {
+        _sendPcmFrame(combined);
+      } else {
+        // Keep one quiet frame as pre-roll so speech onset consonants are never clipped.
+        _preRollSilenceFrame = combined;
+        _gatedSilenceChunksCount++;
+      }
     }
   }
 
@@ -803,10 +873,12 @@ class GeminiLiveService {
       _setAuthError(null);
       _setState(LiveTranscriptionState.disabled);
     }
-    _pcmBuffer.clear();
-    _bufferedBytes = 0;
+    _pcmBuilder.clear();
+    _preRollSilenceFrame = null;
+    _lastVoiceActivityAt = null;
     _clearPreConnectBuffer();
     _sentChunksCount = 0;
+    _gatedSilenceChunksCount = 0;
     _lastAudioSentAt = null;
     final oldSub = _sub;
     final oldChannel = _channel;

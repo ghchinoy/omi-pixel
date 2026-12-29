@@ -46,7 +46,7 @@ class AudioDecoder {
     if (payload.isEmpty) return Uint8List(0);
     _decodeAttempts++;
 
-    final payloadUint8 = Uint8List.fromList(payload);
+    final payloadUint8 = payload is Uint8List ? payload : Uint8List.fromList(payload);
 
     if (codec.isOpus) {
       if (_opusDecoder == null) {
@@ -62,11 +62,21 @@ class AudioDecoder {
       }
       try {
         final Int16List pcmSamples = _opusDecoder!.decode(input: payloadUint8);
+        _decodeSuccesses++;
+        if (Endian.host == Endian.little) {
+          // Copy via single native memcpy so callers own an independent Uint8List
+          // even if opus_dart reuses its internal decode buffer across calls.
+          return Uint8List.fromList(
+            pcmSamples.buffer.asUint8List(
+              pcmSamples.offsetInBytes,
+              pcmSamples.lengthInBytes,
+            ),
+          );
+        }
         final byteData = ByteData(pcmSamples.length * 2);
         for (int i = 0; i < pcmSamples.length; i++) {
           byteData.setInt16(i * 2, pcmSamples[i], Endian.little);
         }
-        _decodeSuccesses++;
         return byteData.buffer.asUint8List();
       } catch (e) {
         _decodeErrors++;

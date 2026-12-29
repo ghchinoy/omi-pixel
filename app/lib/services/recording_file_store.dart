@@ -79,8 +79,9 @@ class RecordingFileStore {
   /// Default batch size threshold: 16 KB (~0.5 seconds of 16 kHz 16-bit mono PCM).
   static const int defaultFlushThresholdBytes = 16 * 1024;
 
-  /// Default durability flush cadence: 2 seconds so orphaned `.wav.part` files survive crashes.
-  static const Duration defaultFlushInterval = Duration(seconds: 2);
+  /// Default durability flush cadence: 5 seconds to reduce flash fsync syscalls while
+  /// keeping orphaned `.wav.part` files recoverable on crashes.
+  static const Duration defaultFlushInterval = Duration(seconds: 5);
 
   static Future<RandomAccessFile> _defaultFileOpener(File file) =>
       file.open(mode: FileMode.write);
