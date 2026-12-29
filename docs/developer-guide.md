@@ -326,3 +326,20 @@ cd service && go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 1. **Custom Vocabulary & Speaker Merging**: Persist per-user custom vocabulary terms and reversible speaker-ID merge aliases in Firestore so frequent names/acronyms improve both batch diarization and live transcription, and over-split speakers can be merged cleanly in the Web Review SPA.
 2. **Cloud Tasks Worker Queue**: If deploying with strict request-based CPU throttling and wanting server-side `202 Accepted` diarization detached from mobile HTTP timeouts, wire `handleUploadAudio?async=true` to enqueue an OIDC-authenticated Cloud Tasks HTTP job targeting `POST /api/sessions/{id}/reprocess`.
 3. **Server-Side Full-Text Search & Export**: Add server-side search across `smart_transcript` and diarized segments (since `GET /api/sessions` intentionally omits `smart_transcript` for compact list payloads) plus Markdown/Obsidian export from the Web Review SPA.
+
+---
+
+## 9. Upstream Stewardship (`BasedHardware/omi`)
+
+Omi-Pixel is an independent companion app and self-hosted Cloud Run stack built for [Omi](https://github.com/BasedHardware/omi) hardware (DevKit 2 & CV1). We intentionally separate **inbound operational tracking** from **outbound community stewardship**:
+
+### Inbound Readiness (Continuous Improvement of Omi-Pixel)
+- Upstream firmware releases, `KEY_VALUE_START` OTA step-up/bootloader gates, BLE GATT characteristic changes, and Opus audio protocol updates are tracked operationally under beads epic `omi-pixel-dkd` and mapped directly to Omi-Pixel's hardware touchpoints (`app/lib/services/omi_ble_protocol.dart`, `app/lib/services/audio_decoder.dart`, and `tools/omi-firmware.py`).
+
+### Outbound Contribution Values (Giving Back Without Noise)
+When our pragmatic day-to-day usage of Omi hardware uncovers something potentially useful upstream, we follow four guiding principles:
+
+1. **Contribute at the shared boundary.** Focus upstream engagement on **hardware, Zephyr firmware, and BLE GATT protocol** findings where Omi-Pixel and the official Omi app run on the exact same silicon. Avoid projecting Omi-Pixel-specific app architecture or apples-to-oranges benchmarks onto upstream mobile issues unless clearly framed as independent methodology.
+2. **Respect maintainer bandwidth and existing work.** Before commenting or proposing code, inspect open PRs and the GitHub issue timeline (not only `gh issue view`, which omits linked PR cross-references) so we never duplicate work already in review.
+3. **Prefer evidence, hardware QA, and discussion over unsolicited PRs.** Lead with crisp real-hardware reproductions, physical CV1/Pixel test offers on active PRs, or issue-first discussions — and only open a PR when maintainer appetite and scope are clear.
+4. **Keep a high signal-to-noise bar.** Only post when a finding is empirically verified on physical hardware and genuinely actionable for upstream right now. Quietly keeping an internal note is always better than adding noise to maintainer queues.

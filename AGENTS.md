@@ -35,6 +35,11 @@ rtk tsc                 rtk lint
 - Mobile app uses standard Firebase Auth & Google Sign-In for access tokens; zero Firestore/Storage client SDKs on device.
 - Go backend uses standard library HTTP routing, official `cloud.google.com/go/firestore`, `cloud.google.com/go/storage`, and `firebase.google.com/go/v4` SDKs.
 
+## Upstream Stewardship (`BasedHardware/omi`)
+- Separate **inbound operational watch** (tracking upstream firmware releases, OTA gates, and BLE GATT changes under beads epic `omi-pixel-dkd` for this repo) from **outbound community contributions** (see `docs/developer-guide.md` §9).
+- Before commenting on or proposing work for any `BasedHardware/omi` issue, always check open PRs (`gh pr list --repo BasedHardware/omi --state open --search "<issue>"`) and the issue timeline API (`/repos/BasedHardware/omi/issues/<n>/timeline`) — `gh issue view` omits linked PR cross-references.
+- Hold a high signal-to-noise bar: prioritize empirically verified **hardware/firmware/BLE** findings at the shared boundary, prefer hardware-QA offers or issue-first discussions over unsolicited PRs, and never present Omi-Pixel-only metrics as official Omi app numbers.
+
 ## Issue Tracking
 
 This project uses **bd (beads)** for issue tracking (requires `bd >= 1.4.1` and `dolt >= 2.6.0`).
