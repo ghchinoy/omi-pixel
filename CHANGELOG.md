@@ -8,6 +8,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-29
+
+### Added
+- **Android Pixel Battery & Energy Benchmark CLI (`tools/omi-battery-bench.py`, `Makefile`)**: Zero-dependency Python 3 CLI (`make bench-battery`) capturing reproducible Android `dumpsys battery`, `dumpsys batterystats --checkin`, and per-UID power breakdowns (including system Bluetooth `UID 1002`), preferring Android's true on-battery `dc` coulomb counter across USB transitions and emitting GitHub-ready Markdown tables `[omi-pixel-dkd.2]`.
+
+### Changed
+- **Upgraded Vendored `@ghchinoy/lustrous-lit` `0.6.1` → `0.8.0` (`service/web/`)**: Re-vendored `lustrous-lit-0.8.0.bundle.js` (bundle shrank `719.4 KB → 642.9 KB`), updated live-verified jsDelivr SHA-384 SRI hashes, and verified all 45 Web SPA event listeners against `0.8.0` non-bubbling events.
+
+### Performance & Reliability
+- **Adaptive Live BLE Streaming Silence Gating & Batching (`app/`)**: Added 300 ms WebSocket PCM batching (`9600 B`), DC-removed AC-RMS silence gating with stationary adaptive noise-floor tracking (`floor * 2.2`, 300 ms pre-roll, 2 s speech hangover, lossless local WAV preserved), fast little-endian Opus PCM copy, and a 5 s `RecordingFileStore` flush interval — reducing Pixel 11 Pro `connected-silence` Wi-Fi TX by **62%** and packet rate by **70%** `[omi-pixel-g3u]`.
+- **Single-Pass API JSON Decoding & Parallel Cold Startup (`app/`)**: Short-circuited `2xx` responses in `ApiClient.classifyHttpResponse` before error-body parsing, parallelized independent startup `init()` calls in `main.dart`, made stale foreground cleanup non-blocking, and lazy-loaded `libopus` (warmed asynchronously on BLE connect).
+- **Hidden-Tab Poll Pause, Parallel Boot & Zero-Refetch Speaker Edits (`service/web/`, `service/`)**: Paused Web SPA processing polls when `document.hidden` (`visibilitychange` + `pagehide`), ran `/api/me` in parallel with initial `routeView()` fetches, and added `?include_segments=false` on `PATCH /api/sessions/{id}/speakers` so Web speaker renames / "Me" toggles skip reading unchanged Firestore segment documents.
+- **Cancel Smart Diarization Goroutine on Primary Failure (`service/gemini.go`)**: Bound the parallel Smart diarization pass to a dedicated child `context.WithCancel` + `sync.WaitGroup` so early primary diarization errors cancel and drain the outbound Vertex AI request immediately.
+
 ## [0.6.1] - 2026-12-28
 
 ### Performance & Reliability
