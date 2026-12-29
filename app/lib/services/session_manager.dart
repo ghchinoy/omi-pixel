@@ -438,6 +438,7 @@ class SessionManager with WidgetsBindingObserver {
         ' opusErrs=${dec.decodeErrors}'
         ' bleConn=${!_bleDisconnectedDuringRecording}'
         ' wsConn=${_geminiLive.isConnected}'
+        ' ${_geminiLive.audioGateDiagnosticsSummary}'
         ' lifecycle=$lifecycle';
   }
 

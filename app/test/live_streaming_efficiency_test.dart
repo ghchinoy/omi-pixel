@@ -77,31 +77,37 @@ class _MockSink implements WebSocketSink {
   Future<dynamic> get done => _done.future;
 }
 
-Uint8List _constantAmplitudePcm16(int sampleCount, int amplitude) {
+Uint8List _constantAmplitudePcm16(int sampleCount, int amplitude, {int dcOffset = 0}) {
   final out = Uint8List(sampleCount * 2);
   final view = ByteData.sublistView(out);
   for (int i = 0; i < sampleCount; i++) {
-    // Alternate positive/negative so DC offset is zero while RMS == amplitude.
-    final val = (i % 2 == 0) ? amplitude : -amplitude;
-    view.setInt16(i * 2, val, Endian.little);
+    // Alternate positive/negative around dcOffset so AC RMS == amplitude.
+    final val = dcOffset + ((i % 2 == 0) ? amplitude : -amplitude);
+    view.setInt16(i * 2, val.clamp(-32768, 32767), Endian.little);
   }
   return out;
 }
 
 void main() {
   group('Live streaming power & bandwidth efficiency (omi-pixel-g3u)', () {
-    test('computePcm16Rms accurately distinguishes silence, room floor, and speech', () {
+    test('computePcm16Stats removes MEMS DC offset and distinguishes silence vs speech', () {
       expect(GeminiLiveService.computePcm16Rms(Uint8List(0)), 0.0);
       expect(GeminiLiveService.computePcm16Rms(Uint8List(3200)), 0.0);
 
-      final quietFloor = _constantAmplitudePcm16(1600, 45);
+      // Pure DC offset (+450) with zero AC signal must yield 0 AC RMS, not 450!
+      final dcBiasedSilence = _constantAmplitudePcm16(1600, 0, dcOffset: 450);
+      final dcStats = GeminiLiveService.computePcm16Stats(dcBiasedSilence);
+      expect(dcStats.dcMean, closeTo(450.0, 0.01));
+      expect(dcStats.acRms, closeTo(0.0, 0.01));
+
+      final quietFloor = _constantAmplitudePcm16(1600, 45, dcOffset: -300);
       expect(GeminiLiveService.computePcm16Rms(quietFloor), closeTo(45.0, 0.01));
       expect(
         GeminiLiveService.computePcm16Rms(quietFloor),
         lessThan(GeminiLiveService.defaultSilenceRmsThreshold),
       );
 
-      final speech = _constantAmplitudePcm16(1600, 1200);
+      final speech = _constantAmplitudePcm16(1600, 1200, dcOffset: 200);
       expect(GeminiLiveService.computePcm16Rms(speech), closeTo(1200.0, 0.01));
       expect(
         GeminiLiveService.computePcm16Rms(speech),
@@ -192,6 +198,47 @@ void main() {
       live.sendPcmChunk(silence300msA);
       expect(ch.sentMessages, hasLength(2));
       expect(live.gatedSilenceChunksCount, 3);
+    });
+
+    test('adaptive noise floor gates steady room/HVAC hum (AC RMS ~420) and wakes cleanly on speech', () async {
+      DateTime fakeNow = DateTime.utc(2026, 12, 28, 18, 10, 0);
+      late _MockLiveChannel ch;
+      final live = GeminiLiveService(
+        channelFactory: (_, __) {
+          ch = _MockLiveChannel();
+          return ch;
+        },
+        tokenProvider: ({bool forceRefresh = false}) async => 'tok',
+        keepaliveInterval: Duration.zero,
+        sessionRotationInterval: Duration.zero,
+        clock: () => fakeNow,
+      );
+      addTearDown(live.disconnect);
+
+      await live.connect(cloudRunUrl: 'https://omi.example.run.app', sessionId: 's_hvac');
+      ch.serverReady();
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+
+      // Room hum with DC bias (+350) and AC RMS 420 (well above fixed 180 threshold).
+      final hvac300ms = _constantAmplitudePcm16(4800, 420, dcOffset: 350);
+      for (int i = 0; i < 4; i++) {
+        live.sendPcmChunk(hvac300ms);
+        fakeNow = fakeNow.add(const Duration(milliseconds: 300));
+      }
+
+      expect(ch.sentMessages, isEmpty, reason: 'Stationary 420-RMS room hum should be gated');
+      expect(live.gatedSilenceChunksCount, 4);
+      expect(live.noiseFloorRms, closeTo(420.0, 20.0));
+      expect(live.currentSilenceThreshold, greaterThan(800.0));
+      expect(live.audioGateDiagnosticsSummary, contains('dc=350'));
+      expect(live.audioGateDiagnosticsSummary, contains('gated=4'));
+
+      // Speech at 1400 AC RMS breaks cleanly through the ~924 adaptive threshold with pre-roll!
+      final speech300ms = _constantAmplitudePcm16(4800, 1400, dcOffset: 350);
+      live.sendPcmChunk(speech300ms);
+      expect(ch.sentMessages, hasLength(1));
+      final frame = jsonDecode(ch.sentMessages.single as String) as Map<String, dynamic>;
+      expect(base64Decode(frame['audio'] as String).length, 19200);
     });
 
     test('enableSilenceGating=false forwards quiet frames without gating', () async {

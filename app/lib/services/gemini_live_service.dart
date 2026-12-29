@@ -65,10 +65,13 @@ class GeminiLiveService {
   static const int _maxFlushFrameBytes = 16000; // ~500ms of 16kHz 16-bit mono
   // Bounded pre-connect PCM ring buffer cap: 320,000 bytes == 10s of 16kHz 16-bit mono PCM.
   static const int defaultMaxPreConnectBufferBytes = 320000;
-  // Conservative on-device RMS silence gate (~-45 dBFS) with 2s hangover so trailing
-  // silence reaches Vertex AI for clean turn-completion while quiet stretches idle
-  // on the 20s keepalive (local WAV recording remains 100% lossless).
+  // Conservative on-device DC-removed AC-RMS silence gate (~-45 dBFS floor) with
+  // stationary noise-floor adaptation and 2s hangover so trailing silence reaches
+  // Vertex AI for clean turn-completion while quiet stretches idle on the 20s
+  // keepalive (local WAV recording remains 100% lossless).
   static const double defaultSilenceRmsThreshold = 180.0;
+  static const double defaultAdaptiveNoiseMargin = 2.2;
+  static const double defaultMaxAdaptiveFloorRms = 800.0;
   static const Duration defaultSilenceHangover = Duration(seconds: 2);
   static final String _silenceKeepaliveBase64 = base64Encode(Uint8List(_keepaliveBytes));
 
@@ -81,6 +84,8 @@ class GeminiLiveService {
   final int _minBytesToSend;
   final bool _enableSilenceGating;
   final double _silenceRmsThreshold;
+  final double _adaptiveNoiseMargin;
+  final double _maxAdaptiveFloorRms;
   final Duration _silenceHangover;
   final DateTime Function() _clock;
 
@@ -94,6 +99,8 @@ class GeminiLiveService {
     int minBytesToSend = defaultMinBytesToSend,
     bool enableSilenceGating = true,
     double silenceRmsThreshold = defaultSilenceRmsThreshold,
+    double adaptiveNoiseMargin = defaultAdaptiveNoiseMargin,
+    double maxAdaptiveFloorRms = defaultMaxAdaptiveFloorRms,
     Duration silenceHangover = defaultSilenceHangover,
     @visibleForTesting DateTime Function()? clock,
   })  : _channelFactory = channelFactory,
@@ -105,6 +112,8 @@ class GeminiLiveService {
         _minBytesToSend = minBytesToSend > 0 ? minBytesToSend : defaultMinBytesToSend,
         _enableSilenceGating = enableSilenceGating,
         _silenceRmsThreshold = silenceRmsThreshold,
+        _adaptiveNoiseMargin = adaptiveNoiseMargin > 1.0 ? adaptiveNoiseMargin : defaultAdaptiveNoiseMargin,
+        _maxAdaptiveFloorRms = maxAdaptiveFloorRms > 0 ? maxAdaptiveFloorRms : defaultMaxAdaptiveFloorRms,
         _silenceHangover = silenceHangover,
         _clock = clock ?? DateTime.now;
 
@@ -155,6 +164,10 @@ class GeminiLiveService {
   int _gatedSilenceChunksCount = 0;
   DateTime? _lastVoiceActivityAt;
   Uint8List? _preRollSilenceFrame;
+  double _noiseFloorRms = 0.0;
+  double? _prevFrameAcRms;
+  double _lastFrameAcRms = 0.0;
+  double _lastFrameDcMean = 0.0;
 
   @visibleForTesting
   int get reconnectAttempt => _reconnectAttempt;
@@ -166,23 +179,61 @@ class GeminiLiveService {
   int get gatedSilenceChunksCount => _gatedSilenceChunksCount;
 
   @visibleForTesting
+  double get noiseFloorRms => _noiseFloorRms;
+
+  @visibleForTesting
+  double get currentSilenceThreshold => math.max(
+        _silenceRmsThreshold,
+        _noiseFloorRms * _adaptiveNoiseMargin,
+      );
+
+  /// Numeric-only diagnostics summary for SessionManager's periodic heartbeat log
+  /// (never logs audio samples or transcript content).
+  String get audioGateDiagnosticsSummary =>
+      'gate(rms=${_lastFrameAcRms.toStringAsFixed(0)}'
+      ' dc=${_lastFrameDcMean.toStringAsFixed(0)}'
+      ' floor=${_noiseFloorRms.toStringAsFixed(0)}'
+      ' thr=${currentSilenceThreshold.toStringAsFixed(0)}'
+      ' sent=$_sentChunksCount'
+      ' gated=$_gatedSilenceChunksCount)';
+
+  @visibleForTesting
   int get preConnectBufferedBytes => _preConnectBufferedBytes;
 
   @visibleForTesting
   int get preConnectDroppedBytes => _preConnectDroppedBytes;
 
-  /// Computes root-mean-square amplitude over 16-bit signed little-endian mono PCM bytes.
+  /// Computes DC-removed (AC) RMS and DC mean over 16-bit signed little-endian mono PCM.
+  /// Removing DC bias prevents MEMS microphone offset from defeating silence detection.
   @visibleForTesting
-  static double computePcm16Rms(Uint8List pcmBytes) {
+  static ({double acRms, double dcMean}) computePcm16Stats(Uint8List pcmBytes) {
     final sampleCount = pcmBytes.length ~/ 2;
-    if (sampleCount == 0) return 0.0;
+    if (sampleCount == 0) return (acRms: 0.0, dcMean: 0.0);
     final data = ByteData.sublistView(pcmBytes);
+    double sum = 0.0;
+    for (int i = 0; i < sampleCount; i++) {
+      sum += data.getInt16(i * 2, Endian.little);
+    }
+    final mean = sum / sampleCount;
     double sumSquares = 0.0;
     for (int i = 0; i < sampleCount; i++) {
-      final sample = data.getInt16(i * 2, Endian.little);
-      sumSquares += sample * sample;
+      final centered = data.getInt16(i * 2, Endian.little) - mean;
+      sumSquares += centered * centered;
     }
-    return math.sqrt(sumSquares / sampleCount);
+    return (acRms: math.sqrt(sumSquares / sampleCount), dcMean: mean);
+  }
+
+  /// Computes DC-removed (AC) root-mean-square amplitude over 16-bit signed little-endian PCM.
+  @visibleForTesting
+  static double computePcm16Rms(Uint8List pcmBytes) => computePcm16Stats(pcmBytes).acRms;
+
+  void _resetSilenceGateState() {
+    _preRollSilenceFrame = null;
+    _lastVoiceActivityAt = null;
+    _noiseFloorRms = 0.0;
+    _prevFrameAcRms = null;
+    _lastFrameAcRms = 0.0;
+    _lastFrameDcMean = 0.0;
   }
 
   /// Builds the Cloud Run Live WebSocket proxy URI without embedding auth tokens in the query string.
@@ -297,8 +348,7 @@ class GeminiLiveService {
     _isConnected = false;
     _connectedController.add(false);
     _pcmBuilder.clear();
-    _preRollSilenceFrame = null;
-    _lastVoiceActivityAt = null;
+    _resetSilenceGateState();
     _clearPreConnectBuffer();
     _sentChunksCount = 0;
     _gatedSilenceChunksCount = 0;
@@ -591,6 +641,7 @@ class GeminiLiveService {
     _pcmBuilder.clear();
     _preRollSilenceFrame = null;
     _lastVoiceActivityAt = null;
+    _prevFrameAcRms = null;
 
     await oldSub?.cancel();
     await oldChannel?.sink.close();
@@ -834,8 +885,32 @@ class GeminiLiveService {
       }
 
       final now = _clock();
-      final rms = computePcm16Rms(combined);
-      if (rms >= _silenceRmsThreshold) {
+      final stats = computePcm16Stats(combined);
+      final acRms = stats.acRms;
+      _lastFrameAcRms = acRms;
+      _lastFrameDcMean = stats.dcMean;
+
+      // Update adaptive noise floor on quieter or stationary ambient frames
+      // (steady HVAC/fan/MEMS preamp hiss has low frame-to-frame variance, whereas
+      // speech syllables fluctuate rapidly or exceed _maxAdaptiveFloorRms).
+      final prev = _prevFrameAcRms;
+      _prevFrameAcRms = acRms;
+      final isStationaryAmbient = prev != null &&
+          acRms <= _maxAdaptiveFloorRms &&
+          (acRms - prev).abs() <= math.max(40.0, prev * 0.25);
+      if (_noiseFloorRms <= 0.0) {
+        if (acRms <= _maxAdaptiveFloorRms) {
+          _noiseFloorRms = acRms;
+        }
+      } else if (acRms < _noiseFloorRms) {
+        _noiseFloorRms = _noiseFloorRms * 0.7 + acRms * 0.3;
+      } else if (isStationaryAmbient) {
+        _noiseFloorRms =
+            (_noiseFloorRms * 0.75 + acRms * 0.25).clamp(0.0, _maxAdaptiveFloorRms);
+      }
+
+      final threshold = currentSilenceThreshold;
+      if (acRms >= threshold) {
         _lastVoiceActivityAt = now;
         final preRoll = _preRollSilenceFrame;
         _preRollSilenceFrame = null;
@@ -874,8 +949,7 @@ class GeminiLiveService {
       _setState(LiveTranscriptionState.disabled);
     }
     _pcmBuilder.clear();
-    _preRollSilenceFrame = null;
-    _lastVoiceActivityAt = null;
+    _resetSilenceGateState();
     _clearPreConnectBuffer();
     _sentChunksCount = 0;
     _gatedSilenceChunksCount = 0;
