@@ -217,21 +217,33 @@ func (g *GeminiClient) DiarizeAudio(ctx context.Context, audioWavBytes []byte, g
 		audioPart = buildAudioPart(gcsURI, audioWavBytes)
 	}
 
-	// Launch parallel standalone SMART pass when session was recorded in Smart mode
+	// Launch parallel standalone SMART pass when session was recorded in Smart mode.
+	// Use a dedicated child context + WaitGroup so any early primary failure cancels
+	// the outbound Vertex AI Smart request immediately without leaking a goroutine.
 	type smartOut struct {
 		text string
 		err  error
 	}
-	var smartCh chan smartOut
+	var (
+		smartCh chan smartOut
+		smartWg sync.WaitGroup
+	)
+	smartCtx, cancelSmart := context.WithCancel(ctx)
+	defer func() {
+		cancelSmart()
+		smartWg.Wait()
+	}()
 	if NormalizeTranscriptionMode(transcriptionMode) == "smart" {
 		smartCh = make(chan smartOut, 1)
+		smartWg.Add(1)
 		go func() {
+			defer smartWg.Done()
 			var text string
 			var sErr error
 			if useInteractions {
-				text, sErr = g.transcribeInteractionsSmart(ctx, token, interactionsAudio)
+				text, sErr = g.transcribeInteractionsSmart(smartCtx, token, interactionsAudio)
 			} else {
-				text, sErr = g.transcribeSmart(ctx, token, audioPart)
+				text, sErr = g.transcribeSmart(smartCtx, token, audioPart)
 			}
 			smartCh <- smartOut{text: text, err: sErr}
 		}()

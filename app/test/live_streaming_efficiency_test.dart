@@ -3,6 +3,9 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:omi_pixel/models/backend_access_status.dart';
+import 'package:omi_pixel/services/api_client.dart';
 import 'package:omi_pixel/services/gemini_live_service.dart';
 import 'package:omi_pixel/services/recording_file_store.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
@@ -262,6 +265,37 @@ void main() {
       live.sendPcmChunk(_constantAmplitudePcm16(4800, 0));
       expect(ch.sentMessages, hasLength(1));
       expect(live.gatedSilenceChunksCount, 0);
+    });
+
+    test('ApiClient.classifyHttpResponse skips JSON body parsing on 2xx responses (2d4be8df)', () {
+      // Even a response body containing an email/error key or malformed JSON must not be
+      // parsed on 2xx — only 4xx/5xx error paths should invoke extractErrorMessage.
+      final okResp = http.Response(
+        '{"error":"Forbidden: account \\"user@example.com\\" should not be parsed on 2xx"}',
+        200,
+      );
+      final status = ApiClient.classifyHttpResponse(okResp);
+      expect(status.state, BackendAccessState.authorized);
+      expect(status.statusCode, 200);
+      expect(status.email, isNull, reason: '2xx fast path must not inspect response body');
+
+      final okWithEmail = ApiClient.classifyHttpResponse(
+        http.Response('not-even-json', 204),
+        email: '  dev@example.com ',
+      );
+      expect(okWithEmail.state, BackendAccessState.authorized);
+      expect(okWithEmail.email, 'dev@example.com');
+
+      // 403 error responses still parse error message and email accurately.
+      final forbidden = ApiClient.classifyHttpResponse(
+        http.Response(
+          '{"error":"Forbidden: account \\"alice@example.com\\" is not on the authorized users allowlist"}',
+          403,
+        ),
+      );
+      expect(forbidden.state, BackendAccessState.forbidden);
+      expect(forbidden.email, 'alice@example.com');
+      expect(forbidden.message, contains('alice@example.com'));
     });
   });
 }

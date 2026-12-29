@@ -375,12 +375,12 @@ class SessionManager with WidgetsBindingObserver {
       _lifecycleObserverRegistered = true;
       _lastLifecycleState = WidgetsBinding.instance.lifecycleState;
     }
-    await AudioDecoder.instance.init();
     await _loadLocalSessions();
     _initForegroundTask();
-    // Ensure no stale foreground notification remains when idle on startup
+    // Clean up any stale foreground notification in the background so cold launch
+    // does not wait on a platform-channel round-trip before rendering the first frame.
     if (!_isRecording) {
-      await _stopForegroundRecordingService();
+      unawaited(_stopForegroundRecordingService());
     }
     await _hardwareButtonSub?.cancel();
     _hardwareButtonSub = BleService.instance.buttonEventStream.listen((event) {
@@ -823,7 +823,14 @@ class SessionManager with WidgetsBindingObserver {
     });
 
     // 4. Subscribe to BLE Audio Stream immediately (PCM chunks buffer in
-    // GeminiLiveService's bounded ring buffer until the Live Proxy is ready)
+    // GeminiLiveService's bounded ring buffer until the Live Proxy is ready).
+    // Ensure native libopus is loaded lazily on first real BLE capture.
+    if (pcmAudioStreamProvider == null && !AudioDecoder.instance.isOpusLoaded) {
+      await AudioDecoder.instance.init();
+      if (!_isRecording || _recordingGeneration != generation) {
+        return false;
+      }
+    }
     await _audioStreamSub?.cancel();
     final audioStream = pcmAudioStreamProvider != null
         ? pcmAudioStreamProvider()

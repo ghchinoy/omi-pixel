@@ -11,6 +11,7 @@ class AudioDecoder {
 
   SimpleOpusDecoder? _opusDecoder;
   bool _opusLoaded = false;
+  Future<void>? _initFuture;
   int _decodeAttempts = 0;
   int _decodeSuccesses = 0;
   int _decodeErrors = 0;
@@ -29,8 +30,20 @@ class AudioDecoder {
     _lastDecodeError = null;
   }
 
-  Future<void> init() async {
-    if (_opusLoaded) return;
+  Future<void> init() {
+    if (_opusLoaded) return Future<void>.value();
+    final existing = _initFuture;
+    if (existing != null) return existing;
+    final future = _performInit();
+    _initFuture = future;
+    return future.whenComplete(() {
+      if (identical(_initFuture, future)) {
+        _initFuture = null;
+      }
+    });
+  }
+
+  Future<void> _performInit() async {
     try {
       initOpus(await opus_flutter.load());
       _opusDecoder = SimpleOpusDecoder(sampleRate: 16000, channels: 1);

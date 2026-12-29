@@ -1471,6 +1471,17 @@ func (s *Server) handleUpdateSpeakers(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	includeSegmentsParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("include_segments")))
+	if includeSegmentsParam == "false" || includeSegmentsParam == "0" {
+		if err := s.store.SaveSession(ctx, session); err != nil {
+			log.Printf("[handleUpdateSpeakers] Failed to save speaker labels for session %s: %v", id, err)
+			http.Error(w, "failed to save speaker labels", http.StatusInternalServerError)
+			return
+		}
+		respondJSON(w, http.StatusOK, session)
+		return
+	}
+
 	opCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 

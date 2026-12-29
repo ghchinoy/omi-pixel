@@ -1743,19 +1743,13 @@ func TestSaveSpeakerLabelFocusRestoration(t *testing.T) {
   assert.equal(ctx.document.activeElement, input0Before);
 
   nextFetchHandler = async (url, init) => {
-    assert.equal(url, "/api/sessions/sess-diarized-1/speakers");
+    assert.equal(url, "/api/sessions/sess-diarized-1/speakers?include_segments=false");
     assert.equal(init.method, "PATCH");
     assert.deepEqual(JSON.parse(init.body), { speaker_labels: { "0": "Alice" } });
     return {
       ok: true,
       status: 200,
-      json: async () => ({
-        Session: { ...session, speaker_labels: { "0": "Alice" } },
-        segments: [
-          { ...segments[0], speaker: "Alice" },
-          segments[1],
-        ],
-      }),
+      json: async () => ({ ...session, speaker_labels: { "0": "Alice" } }),
     };
   };
 
@@ -1783,19 +1777,13 @@ func TestSaveSpeakerLabelFocusRestoration(t *testing.T) {
 
   nextSaveBtnUpdateResolve = "defer";
   nextFetchHandler = async (url, init) => {
-    assert.equal(url, "/api/sessions/sess-diarized-1/speakers");
+    assert.equal(url, "/api/sessions/sess-diarized-1/speakers?include_segments=false");
     assert.equal(init.method, "PATCH");
     assert.deepEqual(JSON.parse(init.body), { speaker_labels: { "1": "Bob" } });
     return {
       ok: true,
       status: 200,
-      json: async () => ({
-        Session: { ...session, speaker_labels: { "0": "Alice", "1": "Bob" } },
-        segments: [
-          { ...segments[0], speaker: "Alice" },
-          { ...segments[1], speaker: "Bob" },
-        ],
-      }),
+      json: async () => ({ ...session, speaker_labels: { "0": "Alice", "1": "Bob" } }),
     };
   };
 

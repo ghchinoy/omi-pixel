@@ -24,12 +24,16 @@ void configureDebugPrintForMode({bool isReleaseMode = kReleaseMode}) {
 void main() async {
   configureDebugPrintForMode();
   WidgetsFlutterBinding.ensureInitialized();
-  await DiagnosticLogService.instance.init();
-  await BleService.instance.init();
-  DiagnosticLogService.instance.info('App', 'Omi Pixel starting up');
   FlutterForegroundTask.initCommunicationPort();
-  await AuthService.instance.init();
-  await SettingsService.instance.init();
+  // Initialize independent services in parallel so cold startup never stacks
+  // disk reads, SharedPreferences, Firebase restore, and BLE setup serially.
+  await Future.wait([
+    DiagnosticLogService.instance.init(),
+    BleService.instance.init(),
+    AuthService.instance.init(),
+    SettingsService.instance.init(),
+  ]);
+  DiagnosticLogService.instance.info('App', 'Omi Pixel starting up');
   await SessionManager.instance.init();
 
   FlutterForegroundTask.addTaskDataCallback((Object data) {

@@ -83,17 +83,21 @@ class ApiClient {
     http.Response resp, {
     String? email,
   }) {
-    final extractedMessage = BackendAccessStatus.extractErrorMessage(resp.body);
-    final resolvedEmail = (email != null && email.trim().isNotEmpty)
-        ? email.trim()
-        : BackendAccessStatus.extractEmailFromMessage(extractedMessage);
+    final trimmedEmail =
+        (email != null && email.trim().isNotEmpty) ? email.trim() : null;
 
+    // Fast path: 2xx responses contain normal API payloads, not error envelopes;
+    // avoid double-decoding JSON bodies on the UI isolate before callers parse them.
     if (resp.statusCode >= 200 && resp.statusCode < 300) {
       return BackendAccessStatus.authorized(
         statusCode: resp.statusCode,
-        email: resolvedEmail,
+        email: trimmedEmail,
       );
     }
+
+    final extractedMessage = BackendAccessStatus.extractErrorMessage(resp.body);
+    final resolvedEmail =
+        trimmedEmail ?? BackendAccessStatus.extractEmailFromMessage(extractedMessage);
     if (resp.statusCode == 401) {
       return BackendAccessStatus.unauthenticated(
         statusCode: 401,

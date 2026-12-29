@@ -517,8 +517,10 @@ const SPEAKER_TONES = ["cobalt", "emerald", "amber", "rose", "violet", "teal"];
 let auth = null;
 let currentUser = null;
 let currentCaller = null;
+let currentCallerPromise = null;
 let currentIdToken = null;
 let activePollTimer = null;
+let pendingPollTask = null;
 let navigationToken = 0;
 let hasBootedAuth = false;
 let cachedSessions = [];
@@ -614,18 +616,38 @@ function isSharedWithViewer(session) {
 
 async function fetchCurrentCaller() {
   if (!currentIdToken) return null;
-  try {
-    const resp = await apiRequest("/api/me");
-    const data = await resp.json();
-    const parsed = normalizeCaller(data);
-    if (parsed) {
-      currentCaller = parsed;
-      return currentCaller;
+  const tokenAtStart = currentIdToken;
+  const p = (async () => {
+    try {
+      const resp = await apiRequest("/api/me");
+      const data = await resp.json();
+      const parsed = normalizeCaller(data);
+      if (parsed && currentIdToken === tokenAtStart) {
+        currentCaller = parsed;
+        return currentCaller;
+      }
+    } catch (_) {
+      // Gracefully fall back to Firebase currentUser / authDisabled when /api/me is unavailable.
     }
-  } catch (_) {
-    // Gracefully fall back to Firebase currentUser / authDisabled when /api/me is unavailable.
+    return null;
+  })();
+  currentCallerPromise = p;
+  p.finally(() => {
+    if (currentCallerPromise === p) {
+      currentCallerPromise = null;
+    }
+  });
+  return p;
+}
+
+async function waitForPendingCaller() {
+  if (currentCallerPromise) {
+    try {
+      await currentCallerPromise;
+    } catch (_) {
+      // Non-fatal; caller permission helpers fall back gracefully.
+    }
   }
-  return null;
 }
 
 function nextNavigationToken() {
@@ -652,9 +674,8 @@ if (authDisabled) {
   currentUser = { email: "dev-user@localhost", displayName: "Local Dev" };
   currentIdToken = "dev-bypass-token";
   renderHeaderUser(currentUser);
-  void fetchCurrentCaller().finally(() => {
-    routeView({ moveFocus: false });
-  });
+  void fetchCurrentCaller();
+  routeView({ moveFocus: false });
 } else if (!firebaseConfig.apiKey) {
   renderConfigMissing();
 } else if (typeof firebase === "undefined") {
@@ -670,10 +691,11 @@ if (authDisabled) {
     hasBootedAuth = true;
     currentUser = user;
     currentCaller = null;
+    currentCallerPromise = null;
     if (user) {
       try {
         currentIdToken = await user.getIdToken();
-        await fetchCurrentCaller();
+        void fetchCurrentCaller();
         renderHeaderUser(user);
         routeView({ moveFocus: !isInitialBoot });
       } catch (e) {
@@ -681,6 +703,7 @@ if (authDisabled) {
         renderAuthGate("Failed to obtain authentication token: " + e.message);
       }
     } else {
+      clearPollTimer();
       currentIdToken = null;
       renderHeaderGuest();
       renderAuthGate();
@@ -861,6 +884,50 @@ function clearPollTimer() {
     clearTimeout(activePollTimer);
     activePollTimer = null;
   }
+  pendingPollTask = null;
+}
+
+function isDocumentHidden() {
+  return typeof document !== "undefined" && Boolean(document.hidden);
+}
+
+function schedulePoll(fn, delayMs) {
+  clearPollTimer();
+  pendingPollTask = { fn, delayMs };
+  if (isDocumentHidden()) {
+    return;
+  }
+  activePollTimer = setTimeout(() => {
+    activePollTimer = null;
+    const task = pendingPollTask;
+    pendingPollTask = null;
+    if (task && !isDocumentHidden()) {
+      task.fn();
+    }
+  }, delayMs);
+}
+
+if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+  document.addEventListener("visibilitychange", () => {
+    if (isDocumentHidden()) {
+      if (activePollTimer) {
+        clearTimeout(activePollTimer);
+        activePollTimer = null;
+      }
+      return;
+    }
+    if (pendingPollTask && !activePollTimer) {
+      const task = pendingPollTask;
+      pendingPollTask = null;
+      task.fn();
+    }
+  });
+}
+
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("pagehide", () => {
+    clearPollTimer();
+  });
 }
 
 function navigate(path) {
@@ -959,7 +1026,11 @@ async function renderSessionList(silent = false, options = {}) {
   }
 
   try {
-    const nextSessions = (await apiFetch("/api/sessions")) || [];
+    const [fetchedSessions] = await Promise.all([
+      apiFetch("/api/sessions"),
+      waitForPendingCaller(),
+    ]);
+    const nextSessions = fetchedSessions || [];
     if (!isCurrentNavigation(token)) return;
 
     const changedTransitions = [];
@@ -1029,8 +1100,7 @@ async function renderSessionList(silent = false, options = {}) {
     }
 
     if (cachedSessions.some((item) => item.status === "processing")) {
-      clearPollTimer();
-      activePollTimer = setTimeout(() => {
+      schedulePoll(() => {
         if (isCurrentNavigation(token) && window.location.pathname === "/") {
           renderSessionList(true);
         }
@@ -1376,6 +1446,15 @@ function buildSpeakerRosterStats(session, segs) {
 function renderSpeakerRosterPanel(session, segs, preserveOpenState = false) {
   const container = document.getElementById("speaker-roster-container");
   if (!container) return;
+  if (
+    Array.isArray(segs) &&
+    segs.length > 0 &&
+    (!Array.isArray(activeDetailSegments) ||
+      activeDetailSegments.length === 0 ||
+      (session && activeDetailSession && activeDetailSession.id !== session.id))
+  ) {
+    activeDetailSegments = segs;
+  }
   const roster = buildSpeakerRosterStats(session, segs);
   if (roster.length === 0) {
     container.innerHTML = "";
@@ -1469,9 +1548,29 @@ function renderSpeakerRosterPanel(session, segs, preserveOpenState = false) {
   });
 }
 
+function applySpeakerLabelsLocally(session, segments) {
+  if (!Array.isArray(segments)) return [];
+  const labels = (session && session.speaker_labels) || {};
+  const hasUserId =
+    session &&
+    session.user_speaker_id !== null &&
+    session.user_speaker_id !== undefined;
+  return segments.map((seg) => {
+    const sid = seg.speaker_id || 0;
+    const customLabel = typeof labels[String(sid)] === "string" ? labels[String(sid)].trim() : "";
+    return {
+      ...seg,
+      speaker: customLabel || ("Speaker " + (sid + 1)),
+      is_user: hasUserId ? sid === session.user_speaker_id : false,
+    };
+  });
+}
+
 function applyUpdatedSpeakerDetail(detail, focusSelector = null) {
   activeDetailSession = detail.Session || detail;
-  activeDetailSegments = detail.segments || [];
+  activeDetailSegments = Array.isArray(detail.segments)
+    ? detail.segments
+    : applySpeakerLabelsLocally(activeDetailSession, activeDetailSegments);
   activeDetailSnapshot = JSON.stringify({ session: activeDetailSession, segments: activeDetailSegments });
   renderSpeakerRosterPanel(activeDetailSession, activeDetailSegments, true);
 
@@ -1516,7 +1615,7 @@ async function saveSpeakerLabel(sessionId, speakerId, newName, focusSelector = n
   try {
     const labels = {};
     labels[String(speakerId)] = (newName || "").trim();
-    const resp = await apiRequest("/api/sessions/" + sessionId + "/speakers", {
+    const resp = await apiRequest("/api/sessions/" + sessionId + "/speakers?include_segments=false", {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ speaker_labels: labels }),
@@ -1535,7 +1634,7 @@ async function saveSpeakerLabel(sessionId, speakerId, newName, focusSelector = n
 async function toggleUserSpeaker(sessionId, speakerId, markAsMe) {
   try {
     const payload = markAsMe ? { user_speaker_id: speakerId } : { clear_user: true };
-    const resp = await apiRequest("/api/sessions/" + sessionId + "/speakers", {
+    const resp = await apiRequest("/api/sessions/" + sessionId + "/speakers?include_segments=false", {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
@@ -1739,7 +1838,10 @@ async function renderSessionDetail(sessionId, silent = false, options = {}) {
   }
 
   try {
-    const detail = await apiFetch("/api/sessions/" + sessionId);
+    const [detail] = await Promise.all([
+      apiFetch("/api/sessions/" + sessionId),
+      waitForPendingCaller(),
+    ]);
     if (!isCurrentNavigation(token)) return;
 
     const s = detail.Session || detail;
@@ -1756,8 +1858,7 @@ async function renderSessionDetail(sessionId, silent = false, options = {}) {
     ) {
       activateView(sessionTitle, { moveFocus: false, announce: false });
       if (s.status === "processing") {
-        clearPollTimer();
-        activePollTimer = setTimeout(() => {
+        schedulePoll(() => {
           if (isCurrentNavigation(token) && window.location.pathname === "/sessions/" + sessionId) {
             renderSessionDetail(sessionId, true);
           }
@@ -2106,8 +2207,7 @@ async function renderSessionDetail(sessionId, silent = false, options = {}) {
     activateView(sessionTitle, { moveFocus, announce: moveFocus, token });
 
     if (s.status === "processing") {
-      clearPollTimer();
-      activePollTimer = setTimeout(() => {
+      schedulePoll(() => {
         if (isCurrentNavigation(token) && window.location.pathname === "/sessions/" + sessionId) {
           renderSessionDetail(sessionId, true);
         }

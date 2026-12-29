@@ -224,6 +224,11 @@ class BleService {
         batteryLevel: battery,
       );
       _deviceController.add(_currentDevice);
+      // Warm native libopus asynchronously once an Opus wearable connects so
+      // cold app launches that only browse sessions never pay FFI load latency.
+      if (codec.isOpus) {
+        unawaited(AudioDecoder.instance.init());
+      }
       DiagnosticLogService.instance.info(
         'BleService',
         'Connected to ${device.name} (${device.id}) codec=${codec.name} (raw=$rawCodec) '
