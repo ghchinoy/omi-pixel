@@ -280,8 +280,8 @@ make release
 For local offline testing without Firebase Auth, run `MCP_ENABLED=true make run-local-noauth` and connect to `http://localhost:8080/mcp`.
 
 ### 2. Connect via OAuth 2.1 (Recommended — Zero Copy-Paste)
-Any OAuth 2.1 MCP client supporting **Client ID Metadata Documents (CIMD)** (such as Agent Workbench, Claude, or modern MCP clients) can connect directly to `https://<your-service>/mcp`:
-1. The client discovers `/.well-known/oauth-protected-resource/mcp` (RFC 9728) and `/.well-known/oauth-authorization-server` (RFC 8414).
+Any OAuth 2.1 MCP client supporting **Client ID Metadata Documents (CIMD)** or **RFC 7591 Dynamic Client Registration (DCR)** (such as Agent Workbench, Claude, or MCP Inspector) can connect directly to `https://<your-service>/mcp`:
+1. The client discovers `/.well-known/oauth-protected-resource/mcp` (RFC 9728) and `/.well-known/oauth-authorization-server` (RFC 8414), and either supplies an HTTPS CIMD URL or auto-registers as a public PKCE client via `POST /oauth/register` (90-day TTL).
 2. Your browser opens `/oauth/authorize` showing the requesting client's name, verified host, and `omi:read` scope.
 3. Sign in with your allowlisted Google account and click **Approve Read-Only Access**.
 4. Omi-Pixel issues short-lived opaque access tokens (`omi_oat_...`, 1h) and single-use rotating refresh tokens (`omi_ort_...`, 30d) bound to your server's RFC 8707 resource URL.

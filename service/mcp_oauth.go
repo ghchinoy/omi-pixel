@@ -28,26 +28,41 @@ import (
 )
 
 const (
-	mcpOAuthCodePrefix     = "omi_oc_"
-	mcpOAuthAccessPrefix   = "omi_oat_"
-	mcpOAuthRefreshPrefix  = "omi_ort_"
-	mcpOAuthCodeCollection = "mcp_oauth_codes"
-	mcpOAuthTokCollection  = "mcp_oauth_tokens"
+	mcpOAuthCodePrefix       = "omi_oc_"
+	mcpOAuthAccessPrefix     = "omi_oat_"
+	mcpOAuthRefreshPrefix    = "omi_ort_"
+	mcpOAuthClientPrefix     = "omi_dcr_"
+	mcpOAuthCodeCollection   = "mcp_oauth_codes"
+	mcpOAuthTokCollection    = "mcp_oauth_tokens"
+	mcpOAuthClientCollection = "mcp_oauth_clients"
 
 	mcpOAuthCodeTTL       = 5 * time.Minute
 	mcpOAuthAccessTTL     = 1 * time.Hour
 	mcpOAuthRefreshTTL    = 30 * 24 * time.Hour
+	mcpOAuthClientTTL     = 90 * 24 * time.Hour
+	maxMemoryDCRClients   = 4096
 	mcpOAuthMaxBodyBytes  = 64 * 1024
 	mcpOAuthAuthorizePath = "/oauth/authorize"
 	mcpOAuthTokenPath     = "/oauth/token"
+	mcpOAuthRegisterPath  = "/oauth/register"
 )
 
 var (
-	ErrMCPOAuthCodeNotFound  = errors.New("mcp oauth code not found")
-	ErrMCPOAuthCodeConsumed  = errors.New("mcp oauth code already consumed or expired")
-	ErrMCPOAuthTokenNotFound = errors.New("mcp oauth token not found")
-	ErrMCPOAuthTokenConsumed = errors.New("mcp oauth refresh token already consumed, revoked, or expired")
+	ErrMCPOAuthCodeNotFound   = errors.New("mcp oauth code not found")
+	ErrMCPOAuthCodeConsumed   = errors.New("mcp oauth code already consumed or expired")
+	ErrMCPOAuthTokenNotFound  = errors.New("mcp oauth token not found")
+	ErrMCPOAuthTokenConsumed  = errors.New("mcp oauth refresh token already consumed, revoked, or expired")
+	ErrMCPOAuthClientNotFound = errors.New("mcp oauth client not found or expired")
 )
+
+// MCPOAuthClient stores a bounded-TTL RFC 7591 dynamically registered public OAuth 2.1 client.
+type MCPOAuthClient struct {
+	ClientID     string    `firestore:"client_id"`
+	ClientName   string    `firestore:"client_name"`
+	RedirectURIs []string  `firestore:"redirect_uris"`
+	CreatedAt    time.Time `firestore:"created_at"`
+	ExpiresAt    time.Time `firestore:"expires_at"`
+}
 
 // MCPOAuthCode stores a hashed, single-use OAuth 2.1 authorization code with PKCE S256 state.
 type MCPOAuthCode struct {
@@ -84,14 +99,25 @@ type MCPOAuthToken struct {
 	ConsumedAt *time.Time `firestore:"consumed_at,omitempty"`
 }
 
-// MCPOAuthStore persists hashed OAuth 2.1 authorization codes and access/refresh tokens
-// with atomic transactional redemption to prevent concurrent replay attacks.
+// MCPOAuthStore persists hashed OAuth 2.1 authorization codes, access/refresh tokens,
+// and bounded-TTL RFC 7591 public clients with atomic transactional redemption.
 type MCPOAuthStore interface {
 	SaveMCPOAuthCode(ctx context.Context, code *MCPOAuthCode) error
 	ConsumeMCPOAuthCode(ctx context.Context, codeHash string, now time.Time) (*MCPOAuthCode, error)
 	SaveMCPOAuthToken(ctx context.Context, tok *MCPOAuthToken) error
 	GetMCPOAuthTokenByHash(ctx context.Context, tokenHash string) (*MCPOAuthToken, error)
 	ConsumeMCPOAuthRefreshToken(ctx context.Context, tokenHash string, now time.Time) (*MCPOAuthToken, error)
+	SaveMCPOAuthClient(ctx context.Context, client *MCPOAuthClient) error
+	GetMCPOAuthClient(ctx context.Context, clientID string) (*MCPOAuthClient, error)
+}
+
+func cloneMCPOAuthClient(c *MCPOAuthClient) *MCPOAuthClient {
+	if c == nil {
+		return nil
+	}
+	cp := *c
+	cp.RedirectURIs = slices.Clone(c.RedirectURIs)
+	return &cp
 }
 
 func cloneMCPOAuthCode(c *MCPOAuthCode) *MCPOAuthCode {
@@ -198,6 +224,51 @@ func (m *MemoryStore) ConsumeMCPOAuthRefreshToken(_ context.Context, tokenHash s
 	return cloneMCPOAuthToken(rec), nil
 }
 
+func (m *MemoryStore) SaveMCPOAuthClient(_ context.Context, client *MCPOAuthClient) error {
+	if client == nil || strings.TrimSpace(client.ClientID) == "" {
+		return errors.New("invalid oauth client")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.oauthClients == nil {
+		m.oauthClients = make(map[string]*MCPOAuthClient)
+	}
+	now := time.Now().UTC()
+	if len(m.oauthClients) >= maxMemoryDCRClients {
+		for id, existing := range m.oauthClients {
+			if !now.Before(existing.ExpiresAt) {
+				delete(m.oauthClients, id)
+			}
+		}
+		if len(m.oauthClients) >= maxMemoryDCRClients {
+			// Evict oldest entry to stay strictly bounded in memory.
+			var oldestID string
+			var oldestTime time.Time
+			for id, existing := range m.oauthClients {
+				if oldestID == "" || existing.CreatedAt.Before(oldestTime) {
+					oldestID = id
+					oldestTime = existing.CreatedAt
+				}
+			}
+			if oldestID != "" {
+				delete(m.oauthClients, oldestID)
+			}
+		}
+	}
+	m.oauthClients[client.ClientID] = cloneMCPOAuthClient(client)
+	return nil
+}
+
+func (m *MemoryStore) GetMCPOAuthClient(_ context.Context, clientID string) (*MCPOAuthClient, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	rec, ok := m.oauthClients[clientID]
+	if !ok {
+		return nil, ErrMCPOAuthClientNotFound
+	}
+	return cloneMCPOAuthClient(rec), nil
+}
+
 // --- FirestoreStore MCPOAuthStore implementation ---
 
 func (f *FirestoreStore) SaveMCPOAuthCode(ctx context.Context, code *MCPOAuthCode) error {
@@ -295,6 +366,29 @@ func (f *FirestoreStore) ConsumeMCPOAuthRefreshToken(ctx context.Context, tokenH
 	return consumedTok, nil
 }
 
+func (f *FirestoreStore) SaveMCPOAuthClient(ctx context.Context, client *MCPOAuthClient) error {
+	if client == nil || strings.TrimSpace(client.ClientID) == "" {
+		return errors.New("invalid oauth client")
+	}
+	_, err := f.client.Collection(mcpOAuthClientCollection).Doc(client.ClientID).Set(ctx, client)
+	return err
+}
+
+func (f *FirestoreStore) GetMCPOAuthClient(ctx context.Context, clientID string) (*MCPOAuthClient, error) {
+	doc, err := f.client.Collection(mcpOAuthClientCollection).Doc(clientID).Get(ctx)
+	if err != nil {
+		if status.Code(err) == codes.NotFound {
+			return nil, ErrMCPOAuthClientNotFound
+		}
+		return nil, err
+	}
+	var rec MCPOAuthClient
+	if err := doc.DataTo(&rec); err != nil {
+		return nil, err
+	}
+	return &rec, nil
+}
+
 // --- Static Client Parsing & OAuth 2.1 Authorization Server ---
 
 // parseStaticMCPOAuthClients parses optional MCP_OAUTH_CLIENTS_JSON containing a JSON
@@ -353,7 +447,8 @@ func isMCPOAuthPublicCORSPath(path string) bool {
 		path == "/.well-known/oauth-protected-resource" ||
 		path == "/.well-known/oauth-protected-resource/mcp" ||
 		path == "/.well-known/oauth-protected-resource/sse" ||
-		path == mcpOAuthTokenPath
+		path == mcpOAuthTokenPath ||
+		path == mcpOAuthRegisterPath
 }
 
 func (s *Server) mcpRequestBaseURL(r *http.Request) string {
@@ -391,6 +486,7 @@ func (s *Server) mcpAuthServerMetadataHandler() http.Handler {
 			Issuer:                                     base,
 			AuthorizationEndpoint:                      base + mcpOAuthAuthorizePath,
 			TokenEndpoint:                              base + mcpOAuthTokenPath,
+			RegistrationEndpoint:                       base + mcpOAuthRegisterPath,
 			ResponseTypesSupported:                     []string{"code"},
 			GrantTypesSupported:                        []string{"authorization_code", "refresh_token"},
 			CodeChallengeMethodsSupported:              []string{"S256"},
@@ -429,7 +525,120 @@ func (s *Server) resolveMCPOAuthClient(ctx context.Context, clientID string) (me
 		}
 		return resolved, true, nil
 	}
-	return authutil.ClientMetadata{}, false, errors.New("unknown client_id (use an HTTPS CIMD URL or configured static client)")
+	if strings.HasPrefix(id, mcpOAuthClientPrefix) {
+		oauthStore, ok := s.store.(MCPOAuthStore)
+		if !ok {
+			return authutil.ClientMetadata{}, false, errors.New("dynamic client store unavailable")
+		}
+		rec, err := oauthStore.GetMCPOAuthClient(ctx, id)
+		if err != nil {
+			return authutil.ClientMetadata{}, false, errors.New("unknown or expired registered client_id")
+		}
+		now := time.Now().UTC()
+		if s.auth != nil {
+			now = s.auth.now().UTC()
+		}
+		if rec == nil || !now.Before(rec.ExpiresAt) || len(rec.RedirectURIs) == 0 {
+			return authutil.ClientMetadata{}, false, errors.New("expired registered client_id")
+		}
+		return authutil.ClientMetadata{
+			ClientID:     rec.ClientID,
+			ClientName:   rec.ClientName,
+			RedirectURIs: slices.Clone(rec.RedirectURIs),
+		}, false, nil
+	}
+	return authutil.ClientMetadata{}, false, errors.New("unknown client_id (use an HTTPS CIMD URL, register via /oauth/register, or use a configured static client)")
+}
+
+func (s *Server) handleMCPOAuthRegister(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
+
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST, OPTIONS")
+		authutil.WriteOAuthError(w, http.StatusMethodNotAllowed, "invalid_request", "POST required")
+		return
+	}
+
+	oauthStore, ok := s.store.(MCPOAuthStore)
+	if !ok {
+		w.Header().Set("Retry-After", "5")
+		authutil.WriteOAuthError(w, http.StatusServiceUnavailable, "temporarily_unavailable", "OAuth registration store unavailable")
+		return
+	}
+
+	var meta oauthex.ClientRegistrationMetadata
+	if err := json.NewDecoder(r.Body).Decode(&meta); err != nil {
+		authutil.WriteOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", "invalid JSON registration payload")
+		return
+	}
+
+	if err := authutil.ValidatePublicClientRegistration(&meta, &authutil.PublicClientRegistrationOptions{
+		AllowedGrantTypes:    []string{"authorization_code", "refresh_token"},
+		AllowedResponseTypes: []string{"code"},
+	}); err != nil {
+		authutil.WriteOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", err.Error())
+		return
+	}
+
+	idBytes := make([]byte, 16)
+	if _, err := rand.Read(idBytes); err != nil {
+		authutil.WriteOAuthError(w, http.StatusInternalServerError, "server_error", "failed to generate client_id")
+		return
+	}
+	clientID := mcpOAuthClientPrefix + hex.EncodeToString(idBytes)
+
+	now := time.Now().UTC()
+	if s.auth != nil {
+		now = s.auth.now().UTC()
+	}
+
+	clientName := strings.TrimSpace(meta.ClientName)
+	if clientName == "" {
+		clientName = "MCP Public Client"
+	}
+
+	if err := oauthStore.SaveMCPOAuthClient(r.Context(), &MCPOAuthClient{
+		ClientID:     clientID,
+		ClientName:   clientName,
+		RedirectURIs: slices.Clone(meta.RedirectURIs),
+		CreatedAt:    now,
+		ExpiresAt:    now.Add(mcpOAuthClientTTL),
+	}); err != nil {
+		w.Header().Set("Retry-After", "5")
+		authutil.WriteOAuthError(w, http.StatusServiceUnavailable, "temporarily_unavailable", "failed to persist client registration")
+		return
+	}
+
+	grantTypes := meta.GrantTypes
+	if len(grantTypes) == 0 {
+		grantTypes = []string{"authorization_code", "refresh_token"}
+	}
+	responseTypes := meta.ResponseTypes
+	if len(responseTypes) == 0 {
+		responseTypes = []string{"code"}
+	}
+
+	resp := oauthex.ClientRegistrationResponse{
+		ClientRegistrationMetadata: oauthex.ClientRegistrationMetadata{
+			RedirectURIs:            slices.Clone(meta.RedirectURIs),
+			TokenEndpointAuthMethod: "none",
+			GrantTypes:              grantTypes,
+			ResponseTypes:           responseTypes,
+			ClientName:              clientName,
+			Scope:                   mcpScopeRead,
+		},
+		ClientID:         clientID,
+		ClientIDIssuedAt: now,
+	}
+	respondJSON(w, http.StatusCreated, &resp)
 }
 
 func (s *Server) validateMCPOAuthResource(r *http.Request, rawResource string) (string, error) {
@@ -1007,4 +1216,12 @@ func (s *Server) registerMCPOAuthRoutes(mux *http.ServeMux) {
 		rateLimit("oauth-token", http.HandlerFunc(s.handleMCPOAuthToken)),
 	)
 	mux.Handle(mcpOAuthTokenPath, tokenHandler)
+
+	// Bounded RFC 7591 Public-Client Dynamic Registration (POST + OPTIONS CORS)
+	registerHandler := netsec.MaxBodyBytes(mcpOAuthMaxBodyBytes)(
+		limiters.MCP.Middleware("oauth-register", 1, netsec.WithTrustedProxyHops(hops))(
+			http.HandlerFunc(s.handleMCPOAuthRegister),
+		),
+	)
+	mux.Handle(mcpOAuthRegisterPath, registerHandler)
 }

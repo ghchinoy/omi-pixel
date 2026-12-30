@@ -19,6 +19,7 @@ import (
 	"github.com/ghchinoy/mcpkit/authutil"
 	mcpskills "github.com/ghchinoy/mcpkit/skills"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/modelcontextprotocol/go-sdk/oauthex"
 
 	"omi-pixel-service/web"
 )
@@ -152,8 +153,8 @@ func TestMCPOAuth_DiscoveryMetadataAndPathScopedChallenges(t *testing.T) {
 	if _, hasJWKS := asDoc["jwks_uri"]; hasJWKS {
 		t.Errorf("jwks_uri should be omitted for opaque token server, got %v", asDoc["jwks_uri"])
 	}
-	if _, hasReg := asDoc["registration_endpoint"]; hasReg {
-		t.Errorf("registration_endpoint should be omitted (CIMD-first, no DCR), got %v", asDoc["registration_endpoint"])
+	if asDoc["registration_endpoint"] != ts.URL+"/oauth/register" {
+		t.Errorf("registration_endpoint = %v, want %q", asDoc["registration_endpoint"], ts.URL+"/oauth/register")
 	}
 
 	// 3. 401 challenge on /sse advertises the /sse protected resource metadata URL.
@@ -613,5 +614,124 @@ func TestMCP_SEP2640EmbeddedOmiPixelSkill(t *testing.T) {
 	getResult, ok := getOut["result"].(map[string]any)
 	if !ok || getResult["skill"] == nil {
 		t.Fatalf("skills/get returned %+v, want skill object", getOut)
+	}
+}
+
+func TestMCPOAuth_DCRRegistrationAndEndToEndFlow(t *testing.T) {
+	ts, _, store := newTestMCPOAuthEnv(t, nil, nil)
+	seedTestMCPSessions(t, store)
+
+	// 1. Confidential client auth method or bad redirect_uri rejected with 400.
+	for _, tc := range []struct {
+		name string
+		meta oauthex.ClientRegistrationMetadata
+	}{
+		{
+			name: "confidential_client_rejected",
+			meta: oauthex.ClientRegistrationMetadata{
+				ClientName:              "Confidential App",
+				RedirectURIs:            []string{"http://127.0.0.1/callback"},
+				TokenEndpointAuthMethod: "client_secret_basic",
+			},
+		},
+		{
+			name: "invalid_redirect_uri_rejected",
+			meta: oauthex.ClientRegistrationMetadata{
+				ClientName:              "Bad Redirect",
+				RedirectURIs:            []string{"javascript:alert(1)"},
+				TokenEndpointAuthMethod: "none",
+			},
+		},
+	} {
+		body, _ := json.Marshal(tc.meta)
+		resp, err := http.Post(ts.URL+"/oauth/register", "application/json", bytes.NewReader(body))
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("%s: status = %d, want 400", tc.name, resp.StatusCode)
+		}
+	}
+
+	// 2. Register a public PKCE client via official go-sdk/oauthex.RegisterClient.
+	regResp, err := oauthex.RegisterClient(t.Context(), ts.URL+"/oauth/register", &oauthex.ClientRegistrationMetadata{
+		ClientName:              "Agent Workbench DCR",
+		RedirectURIs:            []string{"http://127.0.0.1/callback"},
+		TokenEndpointAuthMethod: "none",
+		GrantTypes:              []string{"authorization_code", "refresh_token"},
+		ResponseTypes:           []string{"code"},
+	}, ts.Client())
+	if err != nil {
+		t.Fatalf("oauthex.RegisterClient: %v", err)
+	}
+	if !strings.HasPrefix(regResp.ClientID, mcpOAuthClientPrefix) {
+		t.Fatalf("registered client_id = %q, want prefix %q", regResp.ClientID, mcpOAuthClientPrefix)
+	}
+
+	// 3. Complete /oauth/authorize -> /oauth/token -> /mcp end-to-end with the DCR client_id.
+	verifier := "dcr-pkce-verifier-0123456789-abcdefghijklmnopqrstuvwxyz"
+	challenge := pkceS256Challenge(verifier)
+	redirectURI := "http://127.0.0.1:51234/callback"
+	resource := ts.URL + "/mcp"
+
+	consentBody, _ := json.Marshal(mcpOAuthConsentSubmission{
+		Decision:            "approve",
+		FirebaseIDToken:     "tok-alice",
+		ClientID:            regResp.ClientID,
+		RedirectURI:         redirectURI,
+		State:               "dcr-state",
+		Scope:               mcpScopeRead,
+		Resource:            resource,
+		CodeChallenge:       challenge,
+		CodeChallengeMethod: "S256",
+	})
+	authResp, err := http.Post(ts.URL+"/oauth/authorize", "application/json", bytes.NewReader(consentBody))
+	if err != nil {
+		t.Fatalf("POST /oauth/authorize: %v", err)
+	}
+	var authOut struct {
+		RedirectURL string `json:"redirect_url"`
+	}
+	_ = json.NewDecoder(authResp.Body).Decode(&authOut)
+	authResp.Body.Close()
+	if authResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /oauth/authorize status = %d, want 200", authResp.StatusCode)
+	}
+	u, err := url.Parse(authOut.RedirectURL)
+	if err != nil {
+		t.Fatalf("parse redirect_url: %v", err)
+	}
+	code := u.Query().Get("code")
+
+	tokResp, err := http.PostForm(ts.URL+"/oauth/token", url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {code},
+		"client_id":     {regResp.ClientID},
+		"redirect_uri":  {redirectURI},
+		"code_verifier": {verifier},
+		"resource":      {resource},
+	})
+	if err != nil {
+		t.Fatalf("POST /oauth/token: %v", err)
+	}
+	var tokOut struct {
+		AccessToken string `json:"access_token"`
+	}
+	_ = json.NewDecoder(tokResp.Body).Decode(&tokOut)
+	tokResp.Body.Close()
+	if tokResp.StatusCode != http.StatusOK || !strings.HasPrefix(tokOut.AccessToken, mcpOAuthAccessPrefix) {
+		t.Fatalf("token exchange failed: status=%d out=%+v", tokResp.StatusCode, tokOut)
+	}
+
+	session := connectMCPClient(t, ts.URL, tokOut.AccessToken)
+	whoRes, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "get_whoami"})
+	if err != nil {
+		t.Fatalf("get_whoami via DCR OAuth: %v", err)
+	}
+	var who mcpWhoAmIOutput
+	decodeMCPToolText(t, whoRes, &who)
+	if who.UID != "uid-alice" || who.AuthMethod != "oauth" {
+		t.Fatalf("unexpected DCR OAuth whoami: %+v", who)
 	}
 }
