@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-30
+
 ### Added
 - **Opt-In Read-Only MCP Server (`service/mcp.go`, `infra/deploy.sh`)**: Mounted a stateless Streamable HTTP (`/mcp`) and legacy SSE (`/sse`) Model Context Protocol server via `github.com/ghchinoy/mcpkit@v0.4.1` gated behind `MCP_ENABLED=true` (off by default), protected by `netsec.OriginPolicy`, IP rate limiting (`TRUSTED_PROXY_HOPS`), 4 MiB body caps, panic recovery, and redacted structured Cloud Logging telemetry. Exposes read-only `omi:read` tools (`get_whoami`, `list_sessions` with status/date/shared filters, `search_sessions` with bounded server-side transcript search & snippets, `get_session` with paginated speaker-labeled turns) and the `omi://sessions/{id}/markdown` resource template `[omi-pixel-6j1.1, omi-pixel-6j1.2]`.
 - **Per-User Scoped MCP Personal Access Tokens & Web UI Modal (`service/mcp_tokens.go`, `service/web/`)**: Added `omi_pat_...` Personal Access Tokens stored as SHA-256 hashes in Firestore `mcp_tokens/{hash}` (bounded 1–365 day TTL, max 20 active per user, strict `omi:read` scope, rejected on REST API routes, and allowlist-reverified on `/mcp`), Firebase-authenticated lifecycle endpoints (`/api/mcp/tokens`), and an accessible **MCP Access** Lustrous modal in the Web Review SPA with one-time secret reveal and automatic DOM scrubbing on close `[omi-pixel-6j1.2]`.
@@ -327,7 +329,9 @@ _Initial release._
 - Audio playback cards with turn tap-to-seek synchronization on both mobile and web clients.
 - Infrastructure automation scripts (`infra/`) and top-level `Makefile`.
 
-[Unreleased]: https://github.com/ghchinoy/omi-pixel/compare/v0.6.1...HEAD
+[Unreleased]: https://github.com/ghchinoy/omi-pixel/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/ghchinoy/omi-pixel/compare/v0.6.2...v0.7.0
+[0.6.2]: https://github.com/ghchinoy/omi-pixel/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/ghchinoy/omi-pixel/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/ghchinoy/omi-pixel/compare/v0.5.8...v0.6.0
 [0.5.8]: https://github.com/ghchinoy/omi-pixel/compare/v0.5.7...v0.5.8
