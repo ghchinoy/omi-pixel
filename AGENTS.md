@@ -27,7 +27,7 @@ rtk tsc                 rtk lint
 
 ## Architecture
 - **App (`app/`)**: Standalone Flutter app targeting Android (Pixel). Connects directly to Omi via BLE using a self-contained `flutter_blue_plus` GATT transport (`app/lib/services/omi_ble_protocol.dart`), decodes Opus audio to 16kHz PCM, streams live transcription via Cloud Run WebSocket proxy (`Authorization: Bearer`) to Gemini Transcribe Live 1 (`gemini-transcribe-live-1`), persists PCM/WAV to disk, and uploads recorded session WAVs in the background to Cloud Run.
-- **Backend Service (`service/`)**: Go HTTP & WebSocket service deployed on Google Cloud Run. Proxies live audio to Vertex AI Multimodal Live WebSocket (`us.rep` `v1beta1`) and performs Gemini Transcribe 1 batch diarization (`gemini-transcribe-1`) via the Vertex AI Enterprise Interactions API (`us.rep` `v1beta1`) with native speaker diarization, persists sessions to Firestore, and serves a responsive Web Review UI.
+- **Backend Service (`service/`)**: Go HTTP & WebSocket service deployed on Google Cloud Run. Proxies live audio to Vertex AI Multimodal Live WebSocket (`us.rep` `v1beta1`) and performs Gemini Transcribe 1 batch diarization (`gemini-transcribe-1`) via the Vertex AI Enterprise Interactions API (`us.rep` `v1beta1`) with native speaker diarization, persists sessions to Firestore, serves a responsive Web Review UI, and optionally exposes a read-only MCP server (`/mcp` & `/sse` via `mcpkit`, `service/mcp.go`, `service/mcp_tokens.go`) gated by `MCP_ENABLED=true` with per-user SHA-256 Personal Access Tokens (`mcp_tokens`).
 - **Infrastructure (`infra/`)**: Shell automation for GCP project enablement, Firestore provisioning, Artifact Registry, and Cloud Run deployment.
 
 ## Code Standards

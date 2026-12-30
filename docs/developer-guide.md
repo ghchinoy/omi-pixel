@@ -20,7 +20,7 @@ The architecture contains three core tiers:
    - **Pass 1 (Streaming)**: `gemini-transcribe-live-1` via Vertex AI Enterprise Live WebSocket proxy (`wss://aiplatform.us.rep.googleapis.com/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent`, `Verbatim` or `Smart` inline self-correction mode).
    - **Pass 2 (Batch Diarization & Parallel Smart Pass)**: `gemini-transcribe-1` via the Vertex AI Enterprise Interactions API (`https://aiplatform.us.rep.googleapis.com/v1beta1/projects/{project}/locations/us/interactions`, `store: false`, `VerbatimTranscriptionMode` with `diarization_mode: "speaker"` and `timestamp_granularities: ["word"]`). When `transcription_mode == "smart"`, a parallel standalone Interactions call with `SmartTranscriptionMode` runs concurrently because Smart mode is mutually exclusive with diarization and word timestamps. (Legacy `gemini-3.5-transcribe` `:generateContent` remains supported via `GEMINI_MODEL` override.)
    - **Pass 3 (Title & Summary)**: `gemini-helium` (`thinkingLevel: "MINIMAL"`) for concise 3–6 word titles and plain-text summaries (with `gemini-4-hydrogen` and `gemini-3.8-flash` allowlisted via `summary_model` using `thinkingLevel: "LOW"`; see [docs/model-evaluation.md](model-evaluation.md)).
-3. **Backend Tier (Go `1.26.12` / Alpine `3.24` on Cloud Run)**: Authenticates every protected endpoint via Firebase Admin SDK (`VerifyIDTokenAndCheckRevoked` with `email_verified` enforcement on `Authorization: Bearer` headers strictly) + Firestore `authorized_users` allowlist and per-session `owner_uid` / `shared_with` ACLs, relays `/api/live` WebSocket frames with strict PCM schema validation and event-driven single-buffer 32 MB fallback WAV orphan recovery, orchestrates diarization/Smart/summary passes, persists WAVs in GCS and documents/segments in Firestore (`omi-pixel`, via `BulkWriter` and bounded parallel indexed queries), and serves the Lustrous Web Review SPA (`@ghchinoy/lustrous-lit@0.3.1` vendored under `/static/` with per-request CSP nonces and SHA-384 SRI).
+3. **Backend Tier (Go `1.27.5` / Alpine `3.24` on Cloud Run)**: Authenticates every protected endpoint via Firebase Admin SDK (`VerifyIDTokenAndCheckRevoked` with `email_verified` enforcement on `Authorization: Bearer` headers strictly) + Firestore `authorized_users` allowlist and per-session `owner_uid` / `shared_with` ACLs, relays `/api/live` WebSocket frames with strict PCM schema validation and event-driven single-buffer 32 MB fallback WAV orphan recovery, orchestrates diarization/Smart/summary passes, optionally serves a read-only MCP server (`/mcp` & `/sse` via `mcpkit`) with scoped per-user SHA-256 PATs, persists WAVs in GCS and documents/segments in Firestore (`omi-pixel`, via `BulkWriter` and bounded parallel indexed queries), and serves the Lustrous Web Review SPA (`@ghchinoy/lustrous-lit@0.8.0` vendored under `/static/` with per-request CSP nonces and SHA-384 SRI).
 
 ---
 
@@ -136,23 +136,28 @@ app/lib/
 ```text
 service/
 ├── .dockerignore / .gcloudignore  # Build & Cloud Build upload exclusions
-├── Dockerfile                     # Multi-stage Alpine 3.24 container build (Go 1.26, apk upgrade in both stages)
+├── Dockerfile                     # Multi-stage Alpine 3.24 container build (Go 1.27, apk upgrade in both stages)
 ├── auth.go                        # Firebase Admin SDK Bearer-header verification & allowlist cache
-├── gemini.go                      # Gemini Transcribe 1 (Interactions API diarized + parallel SMART), Flash-Lite, 4 Hydrogen / 3.8 Flash
-├── go.mod / go.sum                # Go 1.26.12 module floor (firestore, storage, firebase, coder/websocket, oauth2)
-├── handlers.go                    # REST routes (/sessions, /audio, /reprocess, /speakers, /sharing, /resolve-duplicate, /segments, /health)
+├── gemini.go                      # Gemini Transcribe 1 (Interactions API diarized + parallel SMART), Helium / Hydrogen / 3.8 Flash
+├── go.mod / go.sum                # Go 1.27.5 module floor (firestore, storage, firebase, coder/websocket, oauth2, mcpkit)
+├── handlers.go                    # REST routes (/sessions, /audio, /reprocess, /speakers, /sharing, /resolve-duplicate, /segments, /mcp/tokens, /health)
 ├── handlers_test.go               # Go unit tests (routing, auth, ACLs, CSP/SRI, upload streaming, LiveProxy, orphan recovery)
 ├── live.go                        # Bidirectional /api/live proxy, PCM validation & event-driven 32 MB orphan WAV recovery
-├── main.go                        # HTTP server config, offline no-auth isolation & graceful SIGTERM drain
+├── main.go                        # HTTP server config, MCP opt-in wiring, offline no-auth isolation & graceful SIGTERM drain
+├── mcp.go                         # Opt-in read-only MCP server (/mcp & /sse via mcpkit): tools, Markdown resource & auth bridge
+├── mcp_test.go                    # Streamable HTTP MCP end-to-end, ACL, scope, and OriginPolicy tests
+├── mcp_tokens.go                  # Per-user SHA-256 hashed MCP Personal Access Tokens (Firestore/MemoryStore + /api/mcp/tokens REST)
+├── mcp_tokens_test.go             # PAT lifecycle, revocation, expiry, surface separation, search_sessions & Markdown resource tests
 ├── resolve_duplicate_parallel_test.go # Bounded-concurrency duplicate resolution & BulkWriter delete tests
 ├── storage.go                     # GCS AudioStore & bounded NoopAudioStore (UploadWAV, DownloadWAV, DeleteWAV)
 ├── store.go                       # Store interface, FirestoreStore (parallel indexed ListSessions, BulkWriter) & MemoryStore
 ├── store_list_sessions_test.go    # Fake-gRPC indexed ListSessions & FailedPrecondition fallback tests
 ├── version.go                     # Build-time semantic Version string
 └── web/
-    ├── assets.go                  # Embedded /static/ file handler (fs.Stat-gated immutable caching)
-    ├── static/                    # Vendored @ghchinoy/lustrous-lit@0.3.1 ES module bundle
-    ├── templates.go               # Web Review SPA (Lustrous 0.3.1, CSP nonces, SRI, speaker roster, sharing, dup modal)
+    ├── assets/                    # Split Web SPA sources (index.html, app.css, app.js) embedded via go:embed (live-reloadable via WEB_DEV_DIR)
+    ├── assets.go                  # Embedded /static/ file handler (ETag + immutable caching)
+    ├── static/                    # Vendored @ghchinoy/lustrous-lit@0.8.0 ES module bundle
+    ├── templates.go               # SPA HTML template loader (Lustrous 0.8.0, CSP nonces, SRI, speaker roster, sharing, dup & MCP modals)
     ├── templates_test.go          # node:vm SPA regression suite (focus preservation, live regions, search, modals)
     └── vendor-lustrous.sh         # Reproducible bundle builder for `make vendor-lustrous`
 ```
@@ -219,7 +224,7 @@ To keep the Pixel companion featherweight and dependency-minimal, `app/` avoids 
 - **Auth**: Public
 - **Response**: `200 OK`
   ```json
-  { "service": "omi-pixel", "status": "ok", "version": "0.6.1" }
+  { "service": "omi-pixel", "status": "ok", "version": "0.6.2" }
   ```
 
 ### Public Client Config (Universal APK Runtime Bootstrap)

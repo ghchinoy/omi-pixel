@@ -21,7 +21,7 @@ Omi-Pixel connects your [Omi](https://www.omi.me/) wearable directly to your Goo
 
 1. **Google Cloud SDK & Tooling**:
    - **Self-Hosting Backend + Pre-Built APK (Recommended)**: Only `gcloud` and standard shell tools (`curl`) are required — no local Go, Flutter, Dart, or `flutterfire` installation is needed because Cloud Run builds remotely via Cloud Build.
-   - **Local Development / Building Mobile App from Source (Optional)**: Install Go `1.26.12+`, Flutter `3.50+` / Dart `3.14+`, and `adb` (for USB/wireless Pixel sideloading).
+   - **Local Development / Building Mobile App from Source (Optional)**: Install Go `1.27.5+`, Flutter `3.50+` / Dart `3.14+`, and `adb` (for USB/wireless Pixel sideloading).
    ```bash
    gcloud auth login
    gcloud auth application-default login
@@ -99,7 +99,7 @@ Run `make help` at any time for a summary. All targets automatically load variab
 | `make build-apk` | `FIREBASE_ANDROID_*` (optional) | Builds standalone release Android APK (`app/build/app/outputs/flutter-apk/app-release.apk`) |
 | `make install-apk` | `FIREBASE_ANDROID_*` (optional) | Runs `build-apk` and installs the release APK onto a connected Pixel via `adb install -r` |
 | `make icons` | — | Regenerates Android/iOS/Web/macOS app launcher icons from `app/assets/icon/icon.png` |
-| `make vendor-lustrous` | `LUSTROUS_VERSION=0.3.1` | Rebuilds the vendored `@ghchinoy/lustrous-lit` ES module bundle under `service/web/static/` via `service/web/vendor-lustrous.sh` |
+| `make vendor-lustrous` | `LUSTROUS_VERSION=0.8.0` | Rebuilds the vendored `@ghchinoy/lustrous-lit` ES module bundle under `service/web/static/` via `service/web/vendor-lustrous.sh` |
 | `make clean` | — | Runs `flutter clean` (clearing Gradle/Kotlin caches) and removes local Go binaries |
 
 ---
@@ -264,7 +264,53 @@ To check for and apply upstream `BasedHardware/omi` firmware updates **without**
 
 ---
 
-## 7. Troubleshooting
+## 7. Connecting AI Agents via MCP (Optional)
+
+Omi-Pixel includes an opt-in, read-only **[Model Context Protocol (MCP)](https://modelcontextprotocol.io/)** server mounted directly inside the Go Cloud Run backend (`/mcp` for stateless Streamable HTTP and `/sse` for legacy SSE). It stays **off by default** (`MCP_ENABLED=false`) until you opt in.
+
+### 1. Enable MCP on Cloud Run
+Add `MCP_ENABLED=true` (and `TRUSTED_PROXY_HOPS=1` for Cloud Run behind Google Front End) to `infra/.env`, then deploy:
+```bash
+# In infra/.env:
+MCP_ENABLED=true
+TRUSTED_PROXY_HOPS=1
+
+make release
+```
+For local offline testing without Firebase Auth, run `MCP_ENABLED=true make run-local-noauth` and connect to `http://localhost:8080/mcp`.
+
+### 2. Mint a Personal Access Token in the Web UI
+1. Open your deployed Web Review Dashboard (e.g., `https://<your-service>/`) and sign in with Google.
+2. Click **MCP Access** in the top header bar.
+3. Copy your **MCP Endpoint** URL (`https://<your-service>/mcp`).
+4. Enter a label (e.g. `Agent Workbench`), choose an expiration (`7`, `30`, `90`, or `365` days), and click **Generate Token**.
+5. Copy the `omi_pat_...` secret immediately—it is shown **only once** and scrubbed from the browser when the dialog closes.
+
+### 3. Connect Your MCP Client
+Point any Streamable HTTP MCP client (such as Agent Workbench, Claude Desktop, or Cursor) at your endpoint with a Bearer header:
+```text
+URL:     https://<your-service>/mcp
+Header:  Authorization: Bearer omi_pat_<your-token>
+```
+
+### Exposed Read-Only Surface (`omi:read`)
+| Type | Name / URI | Purpose |
+|---|---|---|
+| Tool | `get_whoami` | Returns caller UID, email, role, auth method (`pat` / `firebase`), token ID, scopes, and backend version |
+| Tool | `list_sessions` | Lists caller's owned & shared sessions newest-first with optional `limit`, `status`, `include_shared`, `after`, and `before` filters |
+| Tool | `search_sessions` | Server-side search across titles, summaries, speaker labels, diarized segments, and Smart transcripts with excerpt snippets |
+| Tool | `get_session` | Fetches session metadata, summary, speaker labels, paginated diarized turns (`segment_offset` / `segment_limit`), and optional Smart transcript |
+| Resource | `omi://sessions/{id}/markdown` | Formatted `text/markdown` export matching the Web UI Markdown download |
+
+### Security Model
+- **Hashed & scoped:** Only `SHA-256(token)` is persisted in Firestore (`mcp_tokens`), scoped strictly to `omi:read` (max 20 active tokens per user). Revoking a token in **MCP Access** invalidates it immediately.
+- **Strict surface separation:** Personal access tokens work **only** on `/mcp` and `/sse`—they are rejected (`401`) on REST API routes (`/api/sessions`, `/api/mcp/tokens`, etc.) and always re-verify the Firestore `authorized_users` allowlist and per-session ownership/sharing ACLs.
+- **No destructive MCP mutations:** Session deletion (`DELETE`) and sharing changes are intentionally excluded from MCP to mitigate indirect prompt injection from spoken transcripts.
+- **Origin enforcement:** Browser-based MCP clients (such as a local MCP Inspector targeting Cloud Run) require adding their exact origin to `ALLOWED_ORIGINS` in `infra/.env`; native/CLI MCP clients work without changing `ALLOWED_ORIGINS`.
+
+---
+
+## 8. Troubleshooting
 
 ### Access Denied (403 Forbidden)
 - Confirm your Google account email is on the allowlist:

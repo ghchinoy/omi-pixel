@@ -2,7 +2,7 @@
 
 [![Version](https://img.shields.io/badge/version-0.6.2-38bdf8?style=flat-square)](CHANGELOG.md)
 [![Platform](https://img.shields.io/badge/platform-Google%20Pixel%20%7C%20Android-22c55e?style=flat-square)](#supported-hardware--audio-codecs)
-[![Backend](https://img.shields.io/badge/backend-Go%201.26%20%7C%20Cloud%20Run-0284c7?style=flat-square)](#architecture)
+[![Backend](https://img.shields.io/badge/backend-Go%201.27%20%7C%20Cloud%20Run-0284c7?style=flat-square)](#architecture)
 [![AI](https://img.shields.io/badge/Vertex%20AI-Gemini%20Transcribe%201%20%2B%204%20Hydrogen-6366f1?style=flat-square)](#why-omi-pixel)
 [![License: MIT](https://img.shields.io/badge/license-MIT-94a3b8?style=flat-square)](LICENSE)
 
@@ -18,6 +18,7 @@ A standalone, self-hosted **Flutter companion app for Google Pixel** and **Go Cl
   - **Pass 2 (Non-Blocking Diarization & Synthesis)**: Persists the 16kHz WAV locally on disk, uploads in the background to Cloud Storage, separates speakers (`Speaker 1`, `Speaker 2`, …) with word timestamps via `gemini-transcribe-1` (Vertex AI Enterprise Interactions API on `us.rep`, plus a parallel Smart-corrected transcript pass when recorded in Smart mode), and synthesizes titles and takeaways via `gemini-helium` (`thinkingLevel: "MINIMAL"`, with `gemini-4-hydrogen` and `gemini-3.8-flash` selectable in Settings).
 - **🔋 Resilient Pixel Companion**: Native `libopus` decoding (`Codec 20` & `Codec 21`), Android `ForegroundService` (`connectedDevice`) for lock-screen/app-switch recording, **hands-free Omi hardware button start/finish with haptic buzz confirmation**, BLE auto-reconnect, crash-safe disk PCM/WAV upload queue, and Lustrous Light/Auto/Dark themes.
 - **⏯️ Tap-to-Seek Audio Review (Mobile & Web)**: Toggle between **Smart Transcript** and **Diarized Turns**, and tap any speaker turn card on your phone or in the Lustrous Web Review Dashboard to seek the 16kHz WAV player directly to that timestamp.
+- **🤖 Opt-In Read-Only MCP Server (`/mcp`)**: Set `MCP_ENABLED=true` to expose your owned & shared transcripts to AI agents over stateless Streamable HTTP (`get_whoami`, `list_sessions`, `search_sessions`, `get_session`, and `omi://sessions/{id}/markdown`), secured by per-user SHA-256 Personal Access Tokens (`omi_pat_...`) managed in the Web UI, strict `omi:read` scope enforcement, and zero destructive MCP mutations.
 
 > [!TIP]
 > **Bounded Idle Costs & Easy Teardown**: The Go backend deploys to Google Cloud Run with `--min-instances=0`, so idle compute scales to zero (`$0.00/mo`). To keep idle storage bounded, `make setup` configures an Artifact Registry cleanup policy (`IMAGE_KEEP_COUNT=3` by default) and supports an opt-in Cloud Storage WAV lifecycle rule (`AUDIO_RETENTION_DAYS=0` by default; set a positive number of days such as `90` in `infra/.env` to auto-delete uncompressed 16kHz WAV recordings, `~1.9 MB/min`). Expiring WAV files removes audio playback for expired sessions while keeping Firestore transcripts readable. When evaluating Omi-Pixel, run `make teardown` anytime to preview and remove cloud resources cleanly.
@@ -39,7 +40,7 @@ A standalone, self-hosted **Flutter companion app for Google Pixel** and **Go Cl
 
 ### Built-In Web Review Dashboard (`@ghchinoy/lustrous-lit` on Cloud Run)
 
-Every deployment serves a responsive **Lustrous Design System** Web Review SPA (`@ghchinoy/lustrous-lit@0.3.1` vendored under `/static/` with per-request CSP nonces and SHA-384 SRI; Light / Auto / Dark themes, live search, collapsible speaker roster, read-only session sharing, duplicate compare & resolve modal, and modal delete) protected by Firebase Google Sign-In and your Firestore `authorized_users` allowlist:
+Every deployment serves a responsive **Lustrous Design System** Web Review SPA (`@ghchinoy/lustrous-lit@0.8.0` vendored under `/static/` with per-request CSP nonces and SHA-384 SRI; Light / Auto / Dark themes, live search, collapsible speaker roster, read-only session sharing, duplicate compare & resolve modal, modal delete, and **MCP Access** Personal Access Token management when `MCP_ENABLED=true`) protected by Firebase Google Sign-In and your Firestore `authorized_users` allowlist:
 
 | Session History & Search | Synchronized WAV Player & Speaker Turns |
 | :---: | :---: |
