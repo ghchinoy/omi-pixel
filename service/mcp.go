@@ -29,7 +29,7 @@ const (
 	// and explicitly shared Omi-Pixel sessions and transcripts.
 	mcpScopeRead = "omi:read"
 
-	defaultMCPListLimit          = 20
+	defaultMCPListLimit          = 15
 	maxMCPListLimit              = 100
 	maxMCPListCursorScan         = 500
 	maxMCPCursorLen              = 512
@@ -42,12 +42,13 @@ const (
 	defaultMCPSegmentLimit       = 100
 	maxMCPSegmentLimit           = 500
 	minMCPGetSessionMaxChars     = 1000
-	defaultMCPGetSessionMaxChars = 24000
-	maxMCPGetSessionMaxChars     = 120000
+	defaultMCPGetSessionMaxChars = 16000
+	maxMCPGetSessionMaxChars     = 60000
 	maxMCPBatchSessionIDs        = 10
 	minMCPBatchMaxTotalChars     = 2000
-	defaultMCPBatchMaxTotalChars = 60000
-	maxMCPBatchMaxTotalChars     = 120000
+	defaultMCPBatchMaxTotalChars = 24000
+	maxMCPBatchMaxTotalChars     = 48000
+	maxMCPSummaryPreviewRunes    = 400
 	mcpFormatLines               = "lines"
 	mcpFormatMarkdown            = "markdown"
 	mcpFormatSegments            = "segments"
@@ -73,7 +74,7 @@ type mcpWhoAmIOutput struct {
 }
 
 type mcpListSessionsInput struct {
-	Limit         int    `json:"limit,omitempty" jsonschema:"Maximum number of sessions to return (1-100, default 20)"`
+	Limit         int    `json:"limit,omitempty" jsonschema:"Maximum number of sessions to return (1-100, default 15)"`
 	Status        string `json:"status,omitempty" jsonschema:"Optional status filter: recording, processing, completed, or failed"`
 	IncludeShared *bool  `json:"include_shared,omitempty" jsonschema:"Include sessions shared with the caller (default true)"`
 	After         string `json:"after,omitempty" jsonschema:"Optional lower bound on session start time (RFC3339 timestamp or YYYY-MM-DD date)"`
@@ -140,7 +141,7 @@ type mcpGetSessionInput struct {
 	Format                 string `json:"format,omitempty" jsonschema:"Transcript format: lines (default, compact '[mm:ss] Speaker: text' ~3x fewer tokens), markdown (formatted Markdown export), or segments (raw JSON segment rows with start/end timestamps)"`
 	SegmentOffset          int    `json:"segment_offset,omitempty" jsonschema:"Zero-based starting index into diarized transcript segments (default 0)"`
 	SegmentLimit           int    `json:"segment_limit,omitempty" jsonschema:"Maximum number of segments to include (1-500, default 100)"`
-	MaxChars               int    `json:"max_chars,omitempty" jsonschema:"Maximum characters of transcript content returned in this page (1000-120000, default 24000)"`
+	MaxChars               int    `json:"max_chars,omitempty" jsonschema:"Maximum characters of transcript content returned in this page (1000-60000, default 16000)"`
 	IncludeSmartTranscript bool   `json:"include_smart_transcript,omitempty" jsonschema:"Include full Smart-mode prose transcript when available (default false; always included in markdown format)"`
 }
 
@@ -163,7 +164,7 @@ type mcpGetSessionsInput struct {
 	SessionIDs             []string `json:"session_ids" jsonschema:"List of session identifiers to fetch in one budgeted batch call (1-10 IDs)"`
 	Format                 string   `json:"format,omitempty" jsonschema:"Transcript format per session: lines (default), markdown, or segments"`
 	SegmentLimit           int      `json:"segment_limit,omitempty" jsonschema:"Maximum segments per session (1-500, default 100)"`
-	MaxTotalChars          int      `json:"max_total_chars,omitempty" jsonschema:"Total serialized character budget across the batch response (2000-120000, default 60000)"`
+	MaxTotalChars          int      `json:"max_total_chars,omitempty" jsonschema:"Total serialized character budget across the batch response (2000-48000, default 24000)"`
 	IncludeSmartTranscript bool     `json:"include_smart_transcript,omitempty" jsonschema:"Include Smart-mode prose transcript when available (default false)"`
 }
 
@@ -352,7 +353,10 @@ func (s *Server) mcpGetWhoAmI(ctx context.Context, _ *mcp.CallToolRequest, _ mcp
 		Scopes:         scopes,
 		ServiceVersion: Version,
 	}
-	return mcpJSONToolResult(out), out, nil
+	return mcpSummaryToolResult(fmt.Sprintf(
+		"Authenticated as %s (role=%s, auth=%s, scopes=%s, version=%s).",
+		email, out.Role, authMethod, strings.Join(scopes, ","), Version,
+	)), out, nil
 }
 
 type mcpListCursor struct {
@@ -520,7 +524,7 @@ func (s *Server) mcpListSessions(ctx context.Context, _ *mcp.CallToolRequest, in
 
 	summaries := make([]mcpSessionSummary, 0, len(matched))
 	for _, sess := range matched {
-		summaries = append(summaries, toMCPSessionSummary(sess, uid))
+		summaries = append(summaries, toMCPCompactSessionSummary(sess, uid))
 	}
 
 	out := mcpListSessionsOutput{
@@ -531,7 +535,10 @@ func (s *Server) mcpListSessions(ctx context.Context, _ *mcp.CallToolRequest, in
 	if hasMore && len(matched) > 0 {
 		out.NextCursor = encodeMCPListCursor(matched[len(matched)-1])
 	}
-	return mcpJSONToolResult(out), out, nil
+	return mcpSummaryToolResult(fmt.Sprintf(
+		"Listed %d session(s) (has_more=%t). Structured data is in structuredContent.",
+		out.Count, out.HasMore,
+	)), out, nil
 }
 
 func (s *Server) mcpSearchSessions(ctx context.Context, _ *mcp.CallToolRequest, in mcpSearchSessionsInput) (*mcp.CallToolResult, mcpSearchSessionsOutput, error) {
@@ -665,7 +672,7 @@ func (s *Server) mcpSearchSessions(ctx context.Context, _ *mcp.CallToolRequest, 
 
 				if len(matchedIn) > 0 {
 					batchResults[idx] = &mcpSearchSessionMatch{
-						Session:   toMCPSessionSummary(cand, uid),
+						Session:   toMCPCompactSessionSummary(cand, uid),
 						MatchedIn: matchedIn,
 						Snippets:  snippets,
 					}
@@ -691,7 +698,10 @@ func (s *Server) mcpSearchSessions(ctx context.Context, _ *mcp.CallToolRequest, 
 		Count:           len(matches),
 		ScannedSessions: scanned,
 	}
-	return mcpJSONToolResult(out), out, nil
+	return mcpSummaryToolResult(fmt.Sprintf(
+		"Found %d matching session(s) across %d scanned for %q. Structured data is in structuredContent.",
+		out.Count, out.ScannedSessions, truncateRunesWithEllipsis(query, 64),
+	)), out, nil
 }
 
 func extractMatchExcerpt(text, lowerQuery string, maxRunes int) string {
@@ -911,18 +921,23 @@ func formatSessionMarkdownPage(detail *SessionDetail, resolved []Segment, caller
 		return "", 0, false
 	}
 	var b strings.Builder
+	charTruncated := false
 	if offset == 0 {
-		b.WriteString(formatSessionMarkdownHeader(&detail.Session, callerUID))
+		header := formatSessionMarkdownHeader(&detail.Session, callerUID)
+		if maxChars > 0 && len(header) > maxChars {
+			b.WriteString(truncateRunesWithEllipsis(header, maxChars))
+			return b.String(), 0, true
+		}
+		b.WriteString(header)
 	}
 
 	total := len(resolved)
 	if offset >= total || limit <= 0 {
-		return b.String(), 0, false
+		return b.String(), 0, charTruncated
 	}
 
 	end := min(offset+limit, total)
 	consumed := 0
-	charTruncated := false
 	wroteHeading := false
 
 	for i := offset; i < end; i++ {
@@ -1002,7 +1017,12 @@ func buildMCPGetSessionOutput(detail *SessionDetail, callerUID, format string, o
 	}
 
 	if includeSmart && format != mcpFormatMarkdown {
-		out.SmartText = detail.SmartTranscript
+		smart := detail.SmartTranscript
+		if maxChars > 0 && len(smart) > maxChars {
+			smart = truncateRunesWithEllipsis(smart, maxChars)
+			charTruncated = true
+		}
+		out.SmartText = smart
 	}
 
 	if consumed > 0 {
@@ -1051,7 +1071,10 @@ func (s *Server) mcpGetSession(ctx context.Context, _ *mcp.CallToolRequest, in m
 	maxChars := clampIntRange(in.MaxChars, defaultMCPGetSessionMaxChars, minMCPGetSessionMaxChars, maxMCPGetSessionMaxChars)
 
 	out := buildMCPGetSessionOutput(detail, uid, format, offset, limit, maxChars, in.IncludeSmartTranscript)
-	return mcpJSONToolResult(out), out, nil
+	return mcpSummaryToolResult(fmt.Sprintf(
+		"Session %s (%q, format=%s, offset=%d, total_segments=%d, has_more=%t). Structured data is in structuredContent.",
+		out.Session.ID, truncateRunesWithEllipsis(out.Session.Title, 64), out.Format, out.SegmentOffset, out.TotalSegments, out.HasMore,
+	)), out, nil
 }
 
 func (s *Server) mcpGetSessions(ctx context.Context, _ *mcp.CallToolRequest, in mcpGetSessionsInput) (*mcp.CallToolResult, mcpGetSessionsOutput, error) {
@@ -1139,18 +1162,37 @@ func (s *Server) mcpGetSessions(ctx context.Context, _ *mcp.CallToolRequest, in 
 			continue
 		}
 
+		remainingItems := len(ids) - i
 		remaining := maxTotalChars - usedBytes
-		// Reserve a small cushion for metadata JSON fields before slicing transcript text.
+		// Reserve space for remaining items' compact metadata stubs so the full batch
+		// stays strictly within maxTotalChars even when 10 large sessions are requested.
+		futureReserve := (remainingItems - 1) * 700
+
 		summaryStub := buildMCPGetSessionOutput(f.detail, uid, format, 0, 0, 0, false)
+		summaryStub.Session = toMCPCompactSessionSummary(&f.detail.Session, uid)
 		stubBytes := 0
 		if encoded, merr := json.Marshal(mcpBatchSessionItem{SessionID: id, Result: &summaryStub}); merr == nil {
 			stubBytes = len(encoded) + 1
 		}
 
 		var res mcpGetSessionOutput
-		transcriptBudget := remaining - stubBytes
-		if transcriptBudget >= 256 {
-			res = buildMCPGetSessionOutput(f.detail, uid, format, 0, limit, transcriptBudget, in.IncludeSmartTranscript)
+		availableForItem := remaining - futureReserve - stubBytes
+		// Share budget fairly across remaining items so item #1 cannot starve items #2..N.
+		if remainingItems > 1 && availableForItem > 0 {
+			fairShare := (remaining - stubBytes*remainingItems) / remainingItems
+			if fairShare > 0 && fairShare < availableForItem {
+				availableForItem = fairShare
+			}
+		}
+		if availableForItem >= 256 {
+			// Reserve half of available budget for SmartTranscript when requested so total
+			// serialized output stays strictly under maxTotalChars.
+			perFieldBudget := availableForItem
+			if in.IncludeSmartTranscript && format != mcpFormatMarkdown {
+				perFieldBudget = max(availableForItem/2, 256)
+			}
+			res = buildMCPGetSessionOutput(f.detail, uid, format, 0, limit, perFieldBudget, in.IncludeSmartTranscript)
+			res.Session = summaryStub.Session
 			if res.Truncated {
 				budgetTruncated = true
 			}
@@ -1178,7 +1220,10 @@ func (s *Server) mcpGetSessions(ctx context.Context, _ *mcp.CallToolRequest, in 
 		Count:           len(items),
 		BudgetTruncated: budgetTruncated,
 	}
-	return mcpJSONToolResult(out), out, nil
+	return mcpSummaryToolResult(fmt.Sprintf(
+		"Fetched %d session(s) in format=%s (budget_truncated=%t). Structured data is in structuredContent.",
+		out.Count, out.Format, out.BudgetTruncated,
+	)), out, nil
 }
 
 func parseSessionMarkdownURI(uri string) (string, bool) {
@@ -1289,6 +1334,12 @@ func toMCPSessionSummary(sess *Session, callerUID string) mcpSessionSummary {
 	}
 }
 
+func toMCPCompactSessionSummary(sess *Session, callerUID string) mcpSessionSummary {
+	summary := toMCPSessionSummary(sess, callerUID)
+	summary.Summary = truncateRunesWithEllipsis(strings.TrimSpace(summary.Summary), maxMCPSummaryPreviewRunes)
+	return summary
+}
+
 func mcpToolError(msg string) *mcp.CallToolResult {
 	return &mcp.CallToolResult{
 		Content: []mcp.Content{&mcp.TextContent{Text: msg}},
@@ -1296,13 +1347,12 @@ func mcpToolError(msg string) *mcp.CallToolResult {
 	}
 }
 
-func mcpJSONToolResult(v any) *mcp.CallToolResult {
-	b, err := json.Marshal(v)
-	if err != nil {
-		return mcpToolError(fmt.Sprintf("failed to encode response: %v", err))
-	}
+// mcpSummaryToolResult pairs a concise 1-line text summary in Content with the
+// typed Out struct that go-sdk automatically emits in StructuredContent,
+// avoiding 2x dual-emit payload bloat on MCP 2026-07-28 clients.
+func mcpSummaryToolResult(summary string) *mcp.CallToolResult {
 	return &mcp.CallToolResult{
-		Content: []mcp.Content{&mcp.TextContent{Text: string(b)}},
+		Content: []mcp.Content{&mcp.TextContent{Text: summary}},
 	}
 }
 

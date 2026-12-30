@@ -21,8 +21,22 @@ func decodeMCPToolText(t *testing.T, res *mcp.CallToolResult, dst any) {
 	if !ok {
 		t.Fatalf("expected *mcp.TextContent, got %T", res.Content[0])
 	}
-	if err := json.Unmarshal([]byte(tc.Text), dst); err != nil {
-		t.Fatalf("unmarshal tool output %q: %v", tc.Text, err)
+	// Verify concise 1-line Content summary (prevents MCP 2026-07-28 DUAL_EMIT_OVERHEAD).
+	if strings.TrimSpace(tc.Text) == "" {
+		t.Fatalf("empty Content[0].Text summary")
+	}
+	if len(tc.Text) > 512 {
+		t.Errorf("Content[0].Text length = %d (> 512 bytes); expected concise 1-line summary to avoid dual-emit bloat: %q", len(tc.Text), tc.Text)
+	}
+	if res.StructuredContent == nil {
+		t.Fatalf("missing StructuredContent on MCP tool result (text=%q)", tc.Text)
+	}
+	raw, err := json.Marshal(res.StructuredContent)
+	if err != nil {
+		t.Fatalf("marshal StructuredContent: %v", err)
+	}
+	if err := json.Unmarshal(raw, dst); err != nil {
+		t.Fatalf("unmarshal StructuredContent %q: %v", string(raw), err)
 	}
 }
 

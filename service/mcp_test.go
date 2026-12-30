@@ -307,9 +307,7 @@ func TestMCP_ReadOnlyEndToEndAndACLs(t *testing.T) {
 		t.Fatalf("get_whoami returned error: %+v", whoRes.Content)
 	}
 	var who mcpWhoAmIOutput
-	if err := json.Unmarshal([]byte(whoRes.Content[0].(*mcp.TextContent).Text), &who); err != nil {
-		t.Fatalf("decode get_whoami: %v", err)
-	}
+	decodeMCPToolText(t, whoRes, &who)
 	if who.UID != "uid-bob" || who.Email != "bob@example.com" {
 		t.Errorf("whoami = %+v, want uid-bob / bob@example.com", who)
 	}
@@ -326,9 +324,7 @@ func TestMCP_ReadOnlyEndToEndAndACLs(t *testing.T) {
 		t.Fatalf("CallTool(list_sessions): %v", err)
 	}
 	var listed mcpListSessionsOutput
-	if err := json.Unmarshal([]byte(listRes.Content[0].(*mcp.TextContent).Text), &listed); err != nil {
-		t.Fatalf("decode list_sessions: %v", err)
-	}
+	decodeMCPToolText(t, listRes, &listed)
 	if listed.Count != 2 {
 		t.Fatalf("list_sessions count = %d, want 2 (sessions=%+v)", listed.Count, listed.Sessions)
 	}
@@ -352,9 +348,7 @@ func TestMCP_ReadOnlyEndToEndAndACLs(t *testing.T) {
 		t.Fatalf("CallTool(list_sessions include_shared=false): %v", err)
 	}
 	var ownList mcpListSessionsOutput
-	if err := json.Unmarshal([]byte(ownRes.Content[0].(*mcp.TextContent).Text), &ownList); err != nil {
-		t.Fatalf("decode ownList: %v", err)
-	}
+	decodeMCPToolText(t, ownRes, &ownList)
 	if ownList.Count != 1 || ownList.Sessions[0].ID != "sess_bob_own" {
 		t.Errorf("include_shared=false returned %+v, want only sess_bob_own", ownList.Sessions)
 	}
@@ -375,9 +369,7 @@ func TestMCP_ReadOnlyEndToEndAndACLs(t *testing.T) {
 		t.Fatalf("get_session lines returned error: %+v", linesRes.Content)
 	}
 	var linesDetail mcpGetSessionOutput
-	if err := json.Unmarshal([]byte(linesRes.Content[0].(*mcp.TextContent).Text), &linesDetail); err != nil {
-		t.Fatalf("decode get_session lines: %v", err)
-	}
+	decodeMCPToolText(t, linesRes, &linesDetail)
 	if linesDetail.Format != mcpFormatLines || len(linesDetail.Segments) != 0 {
 		t.Errorf("default format = %q segments len = %d, want lines / 0", linesDetail.Format, len(linesDetail.Segments))
 	}
@@ -406,9 +398,7 @@ func TestMCP_ReadOnlyEndToEndAndACLs(t *testing.T) {
 		t.Fatalf("get_session shared returned error: %+v", getRes.Content)
 	}
 	var detail mcpGetSessionOutput
-	if err := json.Unmarshal([]byte(getRes.Content[0].(*mcp.TextContent).Text), &detail); err != nil {
-		t.Fatalf("decode get_session: %v", err)
-	}
+	decodeMCPToolText(t, getRes, &detail)
 	if detail.Format != mcpFormatSegments || detail.TotalSegments != 3 || len(detail.Segments) != 2 || !detail.HasMore {
 		t.Errorf("pagination = format:%q total:%d len:%d hasMore:%v, want segments/3/2/true", detail.Format, detail.TotalSegments, len(detail.Segments), detail.HasMore)
 	}
@@ -483,9 +473,7 @@ func TestMCP_AuthDisabledLocalDevMode(t *testing.T) {
 		t.Fatalf("get_whoami error in dev mode: %+v", res.Content)
 	}
 	var who mcpWhoAmIOutput
-	if err := json.Unmarshal([]byte(res.Content[0].(*mcp.TextContent).Text), &who); err != nil {
-		t.Fatalf("decode get_whoami: %v", err)
-	}
+	decodeMCPToolText(t, res, &who)
 	if who.UID != "dev-user-uid" || who.Email != "dev-user@localhost" || who.Role != "admin" {
 		t.Errorf("dev whoami = %+v, want dev-user-uid/dev-user@localhost/admin", who)
 	}
@@ -918,5 +906,74 @@ func TestMCP_AuthStoreOutageReturns503Not401(t *testing.T) {
 	}
 	if resp2.Header.Get("Retry-After") == "" {
 		t.Errorf("allowlist store outage missing Retry-After header")
+	}
+}
+
+func TestMCP_NoDualEmitAndBoundedDefaultBatchWireSize(t *testing.T) {
+	ts, store := newTestMCPServerEnv(t, nil, nil)
+	ctx := t.Context()
+	now := time.Now().UTC()
+
+	// Seed 10 large sessions (each ~10 KB of transcript + ~6 KB smart transcript)
+	// and verify default get_sessions stays well under 32 KiB with zero dual-emit bloat.
+	ids := make([]string, 0, maxMCPBatchSessionIDs)
+	bigText := strings.Repeat("discussion about latency and budgets ", 20)
+	for i := range maxMCPBatchSessionIDs {
+		id := "sess_big_" + string(rune('a'+i))
+		ids = append(ids, id)
+		_ = store.SaveSession(ctx, &Session{
+			ID:              id,
+			OwnerUID:        "uid-alice",
+			OwnerEmail:      "alice@example.com",
+			Title:           "Big Meeting " + string(rune('A'+i)),
+			Summary:         strings.Repeat("Summary sentence. ", 40),
+			Status:          StatusCompleted,
+			SmartTranscript: strings.Repeat("Smart prose sentence. ", 250),
+			StartedAt:       now.Add(-time.Duration(i) * time.Minute),
+			CreatedAt:       now.Add(-time.Duration(i) * time.Minute),
+		})
+		segs := make([]Segment, 12)
+		for j := range segs {
+			segs[j] = Segment{
+				Speaker:   "Speaker 1",
+				SpeakerID: j % 2,
+				Text:      bigText,
+				Start:     float64(j * 5),
+				End:       float64(j*5 + 4),
+			}
+		}
+		_ = store.SaveSegments(ctx, id, segs)
+	}
+
+	alice := connectMCPClient(t, ts.URL, "tok-alice")
+	res, err := alice.CallTool(ctx, &mcp.CallToolParams{
+		Name: "get_sessions",
+		Arguments: map[string]any{
+			"session_ids":              ids,
+			"include_smart_transcript": true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("get_sessions default batch: %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("get_sessions default batch error: %+v", res.Content)
+	}
+
+	var out mcpGetSessionsOutput
+	decodeMCPToolText(t, res, &out) // asserts Content[0].Text <= 512 bytes
+
+	textBytes := len(res.Content[0].(*mcp.TextContent).Text)
+	structuredBytes, err := json.Marshal(res.StructuredContent)
+	if err != nil {
+		t.Fatalf("marshal structuredContent: %v", err)
+	}
+	totalRawBytes := textBytes + len(structuredBytes)
+	if totalRawBytes > 30*1024 {
+		t.Errorf("default get_sessions total raw bytes = %d (text=%d, structured=%d), want <= 30 KiB to prevent client truncation",
+			totalRawBytes, textBytes, len(structuredBytes))
+	}
+	if !out.BudgetTruncated {
+		t.Errorf("expected budget_truncated=true for 10 large sessions under default 24 KB budget")
 	}
 }
