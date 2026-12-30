@@ -292,6 +292,20 @@ To keep the Pixel companion featherweight and dependency-minimal, `app/` avoids 
   ```
   *(Pass `"status": "failed"` with empty `segments` to transition 0-audio captures cleanly out of `recording`.)*
 
+### Read-Only MCP Server & Scoped Personal Access Tokens (`MCP_ENABLED=true`)
+- **Endpoints**: `POST /mcp` (Streamable HTTP, stateless for Cloud Run `--min-instances=0`) and `/sse` (legacy SSE), mounted via `github.com/ghchinoy/mcpkit` when `MCP_ENABLED=true` (off by default).
+- **Auth & Security Boundaries**:
+  - Accepts either a **Personal Access Token (`omi_pat_...`)** or a **Firebase ID token** via `Authorization: Bearer <token>`, always re-verified against the Firestore `authorized_users` allowlist and per-session `canReadSession` ACLs.
+  - Protected by `mcpkit/netsec.OriginPolicy` (exact `ALLOWED_ORIGINS` allowlist; loopback allowed only when `AUTH_DISABLED=true`), `IPRateLimiter` (`TRUSTED_PROXY_HOPS=1` for Cloud Run behind Google Front End), 4 MiB body caps, and redacted structured telemetry.
+  - **PAT Lifecycle REST API** (strictly Firebase-authenticated via Web UI **MCP Access** dialog; never callable with a PAT):
+    - `GET /api/mcp/tokens` — list caller's active tokens (prefix & metadata only).
+    - `POST /api/mcp/tokens` — mint a bounded-TTL `omi:read` PAT (`omi_pat_...`), returning the plaintext secret once and persisting only `SHA-256(token)` in Firestore `mcp_tokens/{hash}` (max 20 active tokens per user).
+    - `DELETE /api/mcp/tokens/{id}` — immediately revoke a token owned by the caller.
+- **Read-Only MCP Surface (`omi:read`)**:
+  - Tools: `get_whoami`, `list_sessions` (compact projection + `status` / `include_shared` / `after` / `before` filters), `search_sessions` (bounded server-side search across titles, summaries, speaker labels, and diarized/Smart transcripts), `get_session` (paginated speaker-labeled turns + optional Smart transcript).
+  - Resource Template: `omi://sessions/{id}/markdown` (`text/markdown`) — full formatted Markdown export with indistinguishable not-found responses on unauthorized IDs.
+  - Destructive session mutations (`DELETE`) and sharing changes are intentionally excluded from MCP to mitigate indirect prompt injection from spoken transcripts.
+
 ---
 
 ## 7. Build and Verification Suite

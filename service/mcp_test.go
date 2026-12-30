@@ -289,13 +289,13 @@ func TestMCP_ReadOnlyEndToEndAndACLs(t *testing.T) {
 			t.Errorf("tool %q must declare ReadOnlyHint=true", tool.Name)
 		}
 	}
-	for _, want := range []string{"get_whoami", "list_sessions", "get_session"} {
+	for _, want := range []string{"get_whoami", "list_sessions", "search_sessions", "get_session"} {
 		if _, ok := toolNames[want]; !ok {
 			t.Errorf("missing expected tool %q (got %v)", want, toolNames)
 		}
 	}
-	if len(toolsResp.Tools) != 3 {
-		t.Errorf("tool count = %d, want 3 read-only tools", len(toolsResp.Tools))
+	if len(toolsResp.Tools) != 4 {
+		t.Errorf("tool count = %d, want 4 read-only tools", len(toolsResp.Tools))
 	}
 
 	// 2. get_whoami reflects Bob's identity and omi:read scope.

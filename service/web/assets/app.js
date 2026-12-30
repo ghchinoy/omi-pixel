@@ -89,6 +89,10 @@ const liveRegionDebounceTimers = new Map();
 const liveRegionLastByDedupeKey = new Map();
 
 function getActiveLiveRegion() {
+  const mcpDialog = document.getElementById("mcp-tokens-dialog");
+  if (mcpDialog && mcpDialog.open) {
+    return document.getElementById("mcp-live-region") || document.getElementById("app-live-region");
+  }
   const shareDialog = document.getElementById("share-session-dialog");
   if (shareDialog && shareDialog.open) {
     return document.getElementById("share-live-region") || document.getElementById("app-live-region");
@@ -154,6 +158,18 @@ function clearShareModalLiveRegion() {
   }
   for (const key of Array.from(liveRegionLastByDedupeKey.keys())) {
     if (key.startsWith("share-modal-")) {
+      liveRegionLastByDedupeKey.delete(key);
+    }
+  }
+}
+
+function clearMCPModalLiveRegion() {
+  const region = document.getElementById("mcp-live-region");
+  if (region) {
+    region.setAttribute("message", "");
+  }
+  for (const key of Array.from(liveRegionLastByDedupeKey.keys())) {
+    if (key.startsWith("mcp-modal-")) {
       liveRegionLastByDedupeKey.delete(key);
     }
   }
@@ -576,6 +592,7 @@ function normalizeCaller(raw) {
     role,
     is_admin: Boolean(raw.is_admin || role === "admin" || isAuthDisabled),
     auth_disabled: isAuthDisabled,
+    mcp_enabled: Boolean(raw.mcp_enabled),
   };
 }
 
@@ -589,6 +606,7 @@ function getEffectiveCaller() {
     role: authDisabled ? "admin" : "member",
     is_admin: Boolean(authDisabled),
     auth_disabled: Boolean(authDisabled),
+    mcp_enabled: false,
   };
 }
 
@@ -624,6 +642,9 @@ async function fetchCurrentCaller() {
       const parsed = normalizeCaller(data);
       if (parsed && currentIdToken === tokenAtStart) {
         currentCaller = parsed;
+        if (parsed.mcp_enabled && currentUser) {
+          renderHeaderUser(currentUser);
+        }
         return currentCaller;
       }
     } catch (_) {
@@ -729,6 +750,9 @@ function renderHeaderUser(user) {
   if (!el) return;
   const name = user.displayName || user.email;
   const isSessionsPage = window.location.pathname === "/";
+  const mcpBtnHtml = Boolean(currentCaller && currentCaller.mcp_enabled)
+    ? '<lustrous-button id="mcp-access-btn" variant="outline" size="s" icon="lock">MCP Access</lustrous-button>'
+    : "";
   const signOutBtnHtml = authDisabled
     ? ""
     : '<lustrous-button id="sign-out-btn" variant="tonal" size="s">Sign Out</lustrous-button>';
@@ -740,6 +764,7 @@ function renderHeaderUser(user) {
     (isSessionsPage ? ' aria-current="page"' : '') +
     '>Sessions</lustrous-link>' +
     '</nav>' +
+    mcpBtnHtml +
     signOutBtnHtml +
     '</lustrous-flex>';
   document.getElementById("nav-sessions-btn")?.addEventListener("click", (e) => {
@@ -749,6 +774,11 @@ function renderHeaderUser(user) {
     if (e && typeof e.preventDefault === "function") e.preventDefault();
     navigate("/");
   });
+  if (currentCaller && currentCaller.mcp_enabled) {
+    document.getElementById("mcp-access-btn")?.addEventListener("click", () => {
+      openMCPTokensModal();
+    });
+  }
   if (!authDisabled) {
     document.getElementById("sign-out-btn")?.addEventListener("click", signOut);
   }
@@ -780,6 +810,8 @@ async function signOut() {
   cleanupDupBlobUrls();
   closeDuplicateCompareModal({ restoreFocus: false });
   closeShareSessionModal();
+  closeMCPTokensModal();
+  mcpLastCreatedToken = null;
   currentCaller = null;
   resummarizePromptSessionId = null;
   resummarizeInFlightSessionId = null;
@@ -3453,6 +3485,342 @@ function escapeHtml(str) {
     .replace(/'/g, "&#039;");
 }
 
+let mcpTokensList = [];
+let mcpTokensLoading = false;
+let mcpTokensInFlight = false;
+let mcpLastCreatedToken = null;
+let mcpDialogTriggerEl = null;
+
+function formatMCPShortDate(isoStr) {
+  if (!isoStr) return "";
+  try {
+    const d = new Date(isoStr);
+    if (Number.isNaN(d.getTime())) return String(isoStr);
+    return d.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
+  } catch (_) {
+    return String(isoStr);
+  }
+}
+
+function getMCPEndpointUrl() {
+  if (typeof window !== "undefined" && window.location && window.location.origin) {
+    return window.location.origin + "/mcp";
+  }
+  return "/mcp";
+}
+
+function closeMCPTokensModal() {
+  mcpLastCreatedToken = null;
+  const dialog = document.getElementById("mcp-tokens-dialog");
+  if (dialog && dialog.open && typeof dialog.close === "function") {
+    dialog.close();
+  }
+}
+
+function setMCPDialogError(message) {
+  const errorEl = document.getElementById("mcp-dialog-error");
+  if (!errorEl) return;
+  if (!message) {
+    errorEl.innerHTML = "";
+    return;
+  }
+  errorEl.innerHTML = renderStatusBanner({
+    variant: "error",
+    icon: "warning",
+    role: "alert",
+    message,
+  });
+}
+
+function renderMCPTokensDialogContent(options = {}) {
+  const content = document.getElementById("mcp-dialog-content");
+  if (!content) return;
+
+  const endpointUrl = getMCPEndpointUrl();
+  const secretHtml = mcpLastCreatedToken
+    ? '<div id="mcp-new-token-box" class="mcp-secret-box" role="region" aria-label="New personal access token">' +
+      '<lustrous-text variant="label-large">Copy your new MCP Personal Access Token now</lustrous-text>' +
+      '<lustrous-text variant="body-small" muted>For your security, this token is shown only once and will be cleared when you close this dialog.</lustrous-text>' +
+      '<code id="mcp-new-token-value" class="mcp-secret-code"></code>' +
+      '<lustrous-flex align="center" gap="s" wrap="wrap">' +
+      '<lustrous-button id="mcp-copy-token-btn" variant="accent" size="xs" icon="copy">Copy Token</lustrous-button>' +
+      '<lustrous-button id="mcp-copy-header-btn" variant="outline" size="xs" icon="copy">Copy Authorization Header</lustrous-button>' +
+      '<lustrous-button id="mcp-dismiss-secret-btn" variant="on-surface-variant" size="xs">Dismiss</lustrous-button>' +
+      '</lustrous-flex>' +
+      '</div>'
+    : "";
+
+  let tokensListHtml = "";
+  if (mcpTokensLoading && mcpTokensList.length === 0) {
+    tokensListHtml = '<lustrous-text variant="body-small" muted>Loading tokens…</lustrous-text>';
+  } else if (mcpTokensList.length === 0) {
+    tokensListHtml = '<lustrous-text id="mcp-empty-state" variant="body-small" muted>No active MCP tokens yet. Generate one above to connect an MCP client.</lustrous-text>';
+  } else {
+    tokensListHtml =
+      '<ul id="mcp-tokens-list" class="share-recipients-list">' +
+      mcpTokensList.map((tok, idx) =>
+        '<li class="share-recipient-row" data-token-idx="' + idx + '">' +
+        '<div class="mcp-token-meta">' +
+        '<span class="mcp-token-name" data-token-idx="' + idx + '"></span>' +
+        '<div class="mcp-token-details">' +
+        '<span class="mcp-token-prefix" data-token-idx="' + idx + '"></span>' +
+        '<span>Scope: ' + escapeHtml((Array.isArray(tok.scopes) && tok.scopes.length ? tok.scopes.join(", ") : "omi:read")) + '</span>' +
+        (tok.expires_at ? '<span>Expires ' + escapeHtml(formatMCPShortDate(tok.expires_at)) + '</span>' : '') +
+        (tok.last_used_at ? '<span>Last used ' + escapeHtml(formatMCPShortDate(tok.last_used_at)) + '</span>' : '<span>Never used</span>') +
+        '</div>' +
+        '</div>' +
+        '<lustrous-button class="mcp-revoke-btn" data-token-idx="' + idx + '" variant="outline" size="xs" icon="delete">Revoke</lustrous-button>' +
+        '</li>'
+      ).join("") +
+      '</ul>';
+  }
+
+  content.innerHTML =
+    '<div class="share-dialog-inner">' +
+    '<lustrous-flex align="center" justify="space-between" gap="s" wrap="wrap">' +
+    '<lustrous-flex direction="column" gap="xs">' +
+    '<lustrous-text id="mcp-dialog-title" variant="title-large" heading="2">MCP Access &amp; Tokens</lustrous-text>' +
+    '<lustrous-text variant="body-small" muted>Read-only Streamable HTTP access to your own and shared transcripts.</lustrous-text>' +
+    '</lustrous-flex>' +
+    '<lustrous-button id="mcp-close-btn" variant="on-surface-variant" size="s">Close</lustrous-button>' +
+    '</lustrous-flex>' +
+
+    '<div class="mcp-endpoint-box">' +
+    '<lustrous-flex direction="column" gap="xs">' +
+    '<lustrous-text variant="label-small" muted>MCP Endpoint (Streamable HTTP)</lustrous-text>' +
+    '<code id="mcp-endpoint-url" class="mcp-endpoint-url"></code>' +
+    '</lustrous-flex>' +
+    '<lustrous-button id="mcp-copy-endpoint-btn" variant="outline" size="xs" icon="copy">Copy URL</lustrous-button>' +
+    '</div>' +
+
+    '<form id="mcp-create-form" class="mcp-create-form" novalidate>' +
+    '<div class="mcp-field">' +
+    '<label class="share-email-label" for="mcp-token-name-input">Token label</label>' +
+    '<input type="text" id="mcp-token-name-input" class="share-email-input" placeholder="e.g. Agent Workbench" maxlength="80" autocomplete="off" />' +
+    '</div>' +
+    '<div class="mcp-field mcp-field-ttl">' +
+    '<label class="share-email-label" for="mcp-token-ttl-select">Expires in</label>' +
+    '<select id="mcp-token-ttl-select" class="mcp-select">' +
+    '<option value="7">7 days</option>' +
+    '<option value="30">30 days</option>' +
+    '<option value="90" selected>90 days</option>' +
+    '<option value="365">365 days</option>' +
+    '</select>' +
+    '</div>' +
+    '<lustrous-button id="mcp-create-btn" type="button" variant="accent" size="s" icon="add">Generate Token</lustrous-button>' +
+    '</form>' +
+
+    '<div id="mcp-dialog-error"></div>' +
+    secretHtml +
+
+    '<lustrous-flex direction="column" gap="s">' +
+    '<lustrous-flex align="center" justify="space-between" gap="s">' +
+    '<lustrous-text variant="title-small" heading="3">Active tokens (' + mcpTokensList.length + ')</lustrous-text>' +
+    '<lustrous-badge tone="cobalt">omi:read</lustrous-badge>' +
+    '</lustrous-flex>' +
+    tokensListHtml +
+    '</lustrous-flex>' +
+
+    '<div class="share-allowlist-note">' +
+    'Personal access tokens are stored as SHA-256 hashes, scoped strictly to <code>omi:read</code> on <code>/mcp</code> and <code>/sse</code>, and cannot modify or delete sessions.' +
+    '</div>' +
+    '</div>';
+
+  const endpointEl = document.getElementById("mcp-endpoint-url");
+  if (endpointEl) endpointEl.textContent = endpointUrl;
+
+  if (mcpLastCreatedToken) {
+    const valEl = document.getElementById("mcp-new-token-value");
+    if (valEl) valEl.textContent = mcpLastCreatedToken;
+    document.getElementById("mcp-copy-token-btn")?.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(mcpLastCreatedToken || "");
+        showSnack("MCP token copied to clipboard", { variant: "positive" });
+      } catch (_) {
+        showSnack("Failed to copy token", { variant: "error" });
+      }
+    });
+    document.getElementById("mcp-copy-header-btn")?.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText("Authorization: Bearer " + (mcpLastCreatedToken || ""));
+        showSnack("Authorization header copied", { variant: "positive" });
+      } catch (_) {
+        showSnack("Failed to copy header", { variant: "error" });
+      }
+    });
+    document.getElementById("mcp-dismiss-secret-btn")?.addEventListener("click", () => {
+      mcpLastCreatedToken = null;
+      renderMCPTokensDialogContent({ focusTarget: "input" });
+    });
+  }
+
+  content.querySelectorAll(".mcp-token-name").forEach((el) => {
+    const idx = Number(el.getAttribute("data-token-idx"));
+    if (Number.isInteger(idx) && mcpTokensList[idx]) {
+      el.textContent = mcpTokensList[idx].name || "Untitled token";
+    }
+  });
+  content.querySelectorAll(".mcp-token-prefix").forEach((el) => {
+    const idx = Number(el.getAttribute("data-token-idx"));
+    if (Number.isInteger(idx) && mcpTokensList[idx]) {
+      el.textContent = (mcpTokensList[idx].prefix || "omi_pat_") + "…";
+    }
+  });
+  content.querySelectorAll(".mcp-revoke-btn").forEach((btn) => {
+    const idx = Number(btn.getAttribute("data-token-idx"));
+    if (Number.isInteger(idx) && mcpTokensList[idx]) {
+      const tok = mcpTokensList[idx];
+      btn.setAttribute("aria-label", "Revoke token " + (tok.name || tok.id));
+      btn.addEventListener("click", () => {
+        if (mcpTokensInFlight) return;
+        revokeMCPToken(tok.id, tok.name || tok.id, idx);
+      });
+    }
+  });
+
+  document.getElementById("mcp-close-btn")?.addEventListener("click", closeMCPTokensModal);
+  document.getElementById("mcp-copy-endpoint-btn")?.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(endpointUrl);
+      showSnack("MCP endpoint URL copied", { variant: "positive" });
+    } catch (_) {
+      showSnack("Failed to copy MCP endpoint URL", { variant: "error" });
+    }
+  });
+
+  const handleCreate = () => {
+    if (mcpTokensInFlight) return;
+    const input = document.getElementById("mcp-token-name-input");
+    const ttlSelect = document.getElementById("mcp-token-ttl-select");
+    const name = input ? String(input.value || "").trim() : "";
+    if (!name) {
+      setMCPDialogError("Enter a label for this token.");
+      focusElementSafe(input, { preventScroll: true });
+      return;
+    }
+    const ttlDays = ttlSelect ? Number(ttlSelect.value) : 90;
+    setMCPDialogError("");
+    createMCPToken(name, Number.isFinite(ttlDays) ? ttlDays : 90);
+  };
+
+  document.getElementById("mcp-create-btn")?.addEventListener("click", handleCreate);
+  document.getElementById("mcp-create-form")?.addEventListener("submit", (e) => {
+    if (e && typeof e.preventDefault === "function") e.preventDefault();
+    handleCreate();
+  });
+  document.getElementById("mcp-token-name-input")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      if (e && typeof e.preventDefault === "function") e.preventDefault();
+      handleCreate();
+    }
+  });
+
+  if (options.focusTarget === "input") {
+    requestAnimationFrame(() => {
+      focusElementSafe(document.getElementById("mcp-token-name-input"), { preventScroll: true });
+    });
+  } else if (options.focusTarget === "copy-token") {
+    requestAnimationFrame(() => {
+      focusElementSafe(document.getElementById("mcp-copy-token-btn"), { preventScroll: true });
+    });
+  }
+}
+
+async function loadMCPTokens() {
+  mcpTokensLoading = true;
+  renderMCPTokensDialogContent();
+  try {
+    const resp = await apiRequest("/api/mcp/tokens");
+    const data = await resp.json();
+    mcpTokensList = Array.isArray(data && data.tokens) ? data.tokens : [];
+    mcpTokensLoading = false;
+    renderMCPTokensDialogContent({ focusTarget: "input" });
+  } catch (e) {
+    mcpTokensLoading = false;
+    renderMCPTokensDialogContent();
+    setMCPDialogError("Failed to load MCP tokens: " + e.message);
+  }
+}
+
+async function createMCPToken(name, expiresInDays) {
+  mcpTokensInFlight = true;
+  const btn = document.getElementById("mcp-create-btn");
+  setButtonLoading(btn, true);
+  try {
+    const resp = await apiRequest("/api/mcp/tokens", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name,
+        expires_in_days: expiresInDays,
+        scopes: ["omi:read"],
+      }),
+    });
+    const data = await resp.json();
+    mcpLastCreatedToken = data && typeof data.token === "string" ? data.token : null;
+    if (data && data.record) {
+      mcpTokensList = [data.record, ...mcpTokensList];
+    }
+    mcpTokensInFlight = false;
+    renderMCPTokensDialogContent({ focusTarget: "copy-token" });
+    announceStatus("Generated MCP token " + name, { dedupeKey: "mcp-modal-created" });
+    showSnack("MCP token created — copy it now", { variant: "positive" });
+  } catch (e) {
+    mcpTokensInFlight = false;
+    setButtonLoading(btn, false);
+    setMCPDialogError("Failed to generate token: " + e.message);
+  }
+}
+
+async function revokeMCPToken(tokenId, tokenName) {
+  mcpTokensInFlight = true;
+  try {
+    await apiRequest("/api/mcp/tokens/" + encodeURIComponent(tokenId), {
+      method: "DELETE",
+    });
+    mcpTokensList = mcpTokensList.filter((t) => t.id !== tokenId);
+    mcpTokensInFlight = false;
+    renderMCPTokensDialogContent({ focusTarget: "input" });
+    announceStatus("Revoked MCP token " + tokenName, { dedupeKey: "mcp-modal-revoked" });
+    showSnack("Revoked token " + tokenName, { variant: "positive" });
+  } catch (e) {
+    mcpTokensInFlight = false;
+    setMCPDialogError("Failed to revoke token: " + e.message);
+  }
+}
+
+function openMCPTokensModal() {
+  const dialog = document.getElementById("mcp-tokens-dialog");
+  const content = document.getElementById("mcp-dialog-content");
+  if (!dialog || !content) return;
+
+  mcpLastCreatedToken = null;
+  mcpDialogTriggerEl = document.activeElement || document.getElementById("mcp-access-btn");
+  clearMCPModalLiveRegion();
+
+  dialog.onclose = () => {
+    mcpLastCreatedToken = null;
+    clearMCPModalLiveRegion();
+    const dlgContent = document.getElementById("mcp-dialog-content");
+    if (dlgContent) {
+      dlgContent.innerHTML = "";
+    }
+    const trigger = mcpDialogTriggerEl;
+    mcpDialogTriggerEl = null;
+    const fallbackBtn = document.getElementById("mcp-access-btn");
+    const target = (trigger && trigger !== document.body) ? trigger : fallbackBtn;
+    if (target) {
+      focusElementSafe(target, { preventScroll: true });
+    }
+  };
+
+  renderMCPTokensDialogContent();
+  if (typeof dialog.showModal === "function" && !dialog.open) {
+    dialog.showModal();
+  }
+  void loadMCPTokens();
+}
+
 if (typeof window !== "undefined") {
   window.__OMI_SPA__ = {
     formatSessionMarkdown,
@@ -3460,5 +3828,6 @@ if (typeof window !== "undefined") {
     canModifySession,
     isSharedWithViewer,
     fetchCurrentCaller,
+    openMCPTokensModal,
   };
 }

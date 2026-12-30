@@ -844,6 +844,18 @@ function createDomSpaContext(options = {}) {
     if (typeof this.onclose === "function") this.onclose();
   };
 
+  const mcpDialogNode = makeNode("dialog", new Map([["id", "mcp-tokens-dialog"], ["aria-labelledby", "mcp-dialog-title"]]));
+  const mcpContentNode = makeNode("div", new Map([["id", "mcp-dialog-content"]]), mcpDialogNode);
+  const mcpLiveRegionNode = makeNode("div", new Map([["id", "mcp-live-region"]]), mcpDialogNode);
+  mcpDialogNode.children.push(mcpContentNode, mcpLiveRegionNode);
+  mcpDialogNode.showModal = function () {
+    this.open = true;
+  };
+  mcpDialogNode.close = function () {
+    this.open = false;
+    if (typeof this.onclose === "function") this.onclose();
+  };
+
   const downloadedAnchors = [];
   body.children = [];
   body.appendChild = function (el) {
@@ -881,6 +893,7 @@ function createDomSpaContext(options = {}) {
     makeNode("div", new Map([["id", "dup-live-region"]])),
     dupDialogNode,
     shareDialogNode,
+    mcpDialogNode,
     makeNode("div", new Map([["id", "header-actions"]])),
     makeNode("div", new Map([["id", "theme-switcher"]])),
     makeNode("button", new Map([["id", "brand-home-btn"]])),
@@ -4702,10 +4715,119 @@ func TestSessionSearchKeystrokeFreeFilteringAndClearDedup(t *testing.T) {
     assert.equal(cardsEl2.innerHTMLWrites, writesBeforePoll + 1);
     assert.equal(cardsEl2.querySelector('.session-card[data-session-id="s4"]'), cardS4);
     assert.equal(cardS4.hidden, false);
-    assert.equal(countEl2.textContent, "1 of 4 session(s)");
+    assert.equal(ctx.document.getElementById("sessions-count").textContent, "1 of 4 session(s)");
   } finally {
     Date.prototype.toLocaleDateString = origToLocaleDateString;
   }
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+	runNodeScript(t, harness)
+}
+
+func TestMCPTokensDialogAndSecretScrubbing(t *testing.T) {
+	tmpl, err := ParseTemplates()
+	if err != nil {
+		t.Fatalf("ParseTemplates() error = %v", err)
+	}
+	var buf bytes.Buffer
+	if err := tmpl.Execute(&buf, WebConfig{AuthDisabled: false}); err != nil {
+		t.Fatalf("tmpl.Execute() error = %v", err)
+	}
+	html := buf.String()
+	for _, want := range []string{
+		`<dialog id="mcp-tokens-dialog" class="share-dialog mcp-dialog" aria-labelledby="mcp-dialog-title">`,
+		`<div id="mcp-dialog-content"></div>`,
+		`<lustrous-live-region id="mcp-live-region" region-role="status"></lustrous-live-region>`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("index.html missing %q", want)
+		}
+	}
+
+	inlineScript := extractInlineScript(t)
+	harness := buildDomHarnessPrefix(inlineScript) + `
+(async () => {
+  const flush = () => new Promise((r) => setImmediate(r));
+  const ctx = createDomSpaContext();
+  ctx.spa.setAuth({ uid: "uid-1", email: "user@example.com", displayName: "User" });
+
+  let tokens = [];
+  ctx.setFetchImpl(async (url, opts = {}) => {
+    const method = (opts.method || "GET").toUpperCase();
+    if (url === "/api/me") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          uid: "uid-1",
+          email: "user@example.com",
+          role: "member",
+          is_admin: false,
+          auth_disabled: false,
+          mcp_enabled: true,
+        }),
+      };
+    }
+    if (url === "/api/mcp/tokens" && method === "GET") {
+      return { ok: true, status: 200, json: async () => ({ mcp_enabled: true, tokens }) };
+    }
+    if (url === "/api/mcp/tokens" && method === "POST") {
+      const parsed = JSON.parse(opts.body);
+      const rec = {
+        id: "pat_1234567890abcdef",
+        prefix: "omi_pat_testpref",
+        name: parsed.name,
+        scopes: ["omi:read"],
+        created_at: "2026-12-30T19:00:00Z",
+        expires_at: "2027-03-30T19:00:00Z",
+      };
+      tokens = [rec, ...tokens];
+      return {
+        ok: true,
+        status: 201,
+        json: async () => ({ token: "omi_pat_testpref_supersecretvalue", record: rec }),
+      };
+    }
+    if (url === "/api/mcp/tokens/pat_1234567890abcdef" && method === "DELETE") {
+      tokens = tokens.filter((t) => t.id !== "pat_1234567890abcdef");
+      return { ok: true, status: 200, json: async () => ({ status: "revoked", id: "pat_1234567890abcdef" }) };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  });
+
+  await ctx.spa.fetchCurrentCaller();
+  const mcpBtn = ctx.document.getElementById("mcp-access-btn");
+  assert.ok(mcpBtn, "#mcp-access-btn must render when /api/me reports mcp_enabled: true");
+
+  mcpBtn.dispatchEvent("click", {});
+  await flush();
+  await flush();
+
+  const dialog = ctx.document.getElementById("mcp-tokens-dialog");
+  assert.equal(dialog.open, true, "MCP dialog must open on click");
+  assert.ok(ctx.document.getElementById("mcp-empty-state"), "empty state should render initially");
+
+  const nameInput = ctx.document.getElementById("mcp-token-name-input");
+  nameInput.value = "Agent Workbench";
+  ctx.document.getElementById("mcp-create-btn").dispatchEvent("click", {});
+  await flush();
+  await flush();
+
+  const secretEl = ctx.document.getElementById("mcp-new-token-value");
+  assert.ok(secretEl, "new plaintext token must be revealed once after creation");
+  assert.equal(secretEl.textContent, "omi_pat_testpref_supersecretvalue");
+  assert.equal(ctx.document.getElementById("mcp-dialog-content").querySelectorAll(".mcp-revoke-btn").length, 1);
+
+  ctx.document.getElementById("mcp-dialog-content").querySelectorAll(".mcp-revoke-btn")[0].dispatchEvent("click", {});
+  await flush();
+  await flush();
+  assert.equal(tokens.length, 0, "revoked token should be removed");
+
+  dialog.close();
+  assert.equal(ctx.document.getElementById("mcp-dialog-content").innerHTML, "", "closing MCP modal must clear DOM secret");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

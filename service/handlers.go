@@ -197,6 +197,9 @@ func NewServer(store Store, audioStore AudioStore, gemini Diarizer, liveProxy *L
 func (s *Server) protectedRoutes() http.Handler {
 	apiMux := http.NewServeMux()
 	apiMux.HandleFunc("GET /api/me", s.handleGetMe)
+	apiMux.HandleFunc("GET /api/mcp/tokens", s.handleListMCPTokens)
+	apiMux.HandleFunc("POST /api/mcp/tokens", s.handleCreateMCPToken)
+	apiMux.HandleFunc("DELETE /api/mcp/tokens/{id}", s.handleRevokeMCPToken)
 	apiMux.HandleFunc("POST /api/sessions", s.handleCreateSession)
 	apiMux.HandleFunc("GET /api/sessions", s.handleListSessions)
 	apiMux.HandleFunc("POST /api/sessions/resolve-duplicate", s.handleResolveDuplicate)
@@ -239,6 +242,7 @@ func (s *Server) Routes() http.Handler {
 
 	// Mount protected API routes on main mux
 	mux.Handle("/api/me", protectedAPI)
+	mux.Handle("/api/mcp/", protectedAPI)
 	mux.Handle("/api/sessions", protectedAPI)
 	mux.Handle("/api/sessions/", protectedAPI)
 	mux.Handle("/api/live", protectedAPI)
@@ -360,6 +364,7 @@ func (s *Server) handleGetMe(w http.ResponseWriter, r *http.Request) {
 		"role":          role,
 		"is_admin":      isAdmin,
 		"auth_disabled": authDisabled,
+		"mcp_enabled":   s.mcpEnabled,
 	})
 }
 

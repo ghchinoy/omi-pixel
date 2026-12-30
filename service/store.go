@@ -226,6 +226,7 @@ type MemoryStore struct {
 	sessions        map[string]*Session
 	segments        map[string][]Segment
 	authorizedUsers map[string]string
+	mcpTokens       map[string]*MCPToken
 }
 
 func NewMemoryStore() *MemoryStore {
@@ -233,6 +234,7 @@ func NewMemoryStore() *MemoryStore {
 		sessions:        make(map[string]*Session),
 		segments:        make(map[string][]Segment),
 		authorizedUsers: make(map[string]string),
+		mcpTokens:       make(map[string]*MCPToken),
 	}
 }
 
