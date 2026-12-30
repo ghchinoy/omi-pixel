@@ -82,19 +82,43 @@ type TranscriptSummarizer interface {
 }
 
 type Server struct {
-	store                  Store
-	audioStore             AudioStore
-	gemini                 Diarizer
-	liveProxy              *LiveProxy
-	auth                   *Authenticator
-	spaTmpl                *template.Template
-	webConfig              web.WebConfig
-	webDevDir              string
-	allowedOrigins         []string
-	bgWg                   sync.WaitGroup
-	asyncSem               chan struct{}
-	maxResolveDuplicateIDs int
-	uploadTempDir          string
+	store                   Store
+	audioStore              AudioStore
+	gemini                  Diarizer
+	liveProxy               *LiveProxy
+	auth                    *Authenticator
+	spaTmpl                 *template.Template
+	webConfig               web.WebConfig
+	webDevDir               string
+	allowedOrigins          []string
+	mcpEnabled              bool
+	mcpTrustedProxyHops     int
+	mcpAllowLoopbackOrigins bool
+	mcpGrantedScopes        []string // test/config hook for verifying scope enforcement
+	bgWg                    sync.WaitGroup
+	asyncSem                chan struct{}
+	maxResolveDuplicateIDs  int
+	uploadTempDir           string
+}
+
+// SetMCPEnabled enables mounting the read-only MCP endpoint (/mcp and /sse).
+// Must be called before Routes().
+func (s *Server) SetMCPEnabled(enabled bool) {
+	s.mcpEnabled = enabled
+}
+
+// SetMCPTrustedProxyHops configures right-to-left X-Forwarded-For proxy hops
+// for MCP rate-limiting and request logging (e.g. 1 on Cloud Run behind GFE).
+func (s *Server) SetMCPTrustedProxyHops(hops int) {
+	if hops >= 0 {
+		s.mcpTrustedProxyHops = hops
+	}
+}
+
+// SetMCPAllowLoopbackOrigins permits loopback browser origins (e.g. MCP Inspector)
+// on /mcp and /sse when enabled.
+func (s *Server) SetMCPAllowLoopbackOrigins(allow bool) {
+	s.mcpAllowLoopbackOrigins = allow
 }
 
 // SetAllowedOrigins configures explicit cross-origin browser origins permitted by CORS.
@@ -219,6 +243,13 @@ func (s *Server) Routes() http.Handler {
 	mux.Handle("/api/sessions/", protectedAPI)
 	mux.Handle("/api/live", protectedAPI)
 
+	// 3. Optional Read-Only MCP Server (Streamable HTTP on /mcp + legacy SSE on /sse)
+	if s.mcpEnabled {
+		mcpHTTP := s.mcpHandler()
+		mux.Handle("/mcp", mcpHTTP)
+		mux.Handle("/sse", mcpHTTP)
+	}
+
 	return withSecurityHeaders(s.withCORS(mux))
 }
 
@@ -252,6 +283,12 @@ func addVaryHeader(h http.Header, value string) {
 
 func (s *Server) withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// MCP endpoints (/mcp, /sse) enforce their own MCP-aware netsec.OriginPolicy
+		// (supporting MCP-Protocol-Version / Mcp-Session-Id headers and 403 CSRF checks).
+		if s.mcpEnabled && isMCPPath(r.URL.Path) {
+			next.ServeHTTP(w, r)
+			return
+		}
 		if len(s.allowedOrigins) > 0 {
 			addVaryHeader(w.Header(), "Origin")
 		}

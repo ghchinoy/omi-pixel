@@ -13,6 +13,9 @@ import (
 	"time"
 
 	"omi-pixel-service/web"
+
+	"github.com/ghchinoy/mcpkit/netsec"
+	"github.com/ghchinoy/mcpkit/transport"
 )
 
 const placeholderGCPProjectID = "your-gcp-project-id"
@@ -287,17 +290,39 @@ func main() {
 		log.Printf("Web SPA dev live-reload enabled from %q", webDevDir)
 	}
 
+	mcpEnabled := isEnvTrue("MCP_ENABLED")
+	trustedProxyHops := 1 // Default to 1 hop for Cloud Run behind Google Front End
+	if rawHops := strings.TrimSpace(os.Getenv("TRUSTED_PROXY_HOPS")); rawHops != "" {
+		if parsedHops, err := netsec.ParseTrustedProxyHops(rawHops); err != nil {
+			log.Printf("Warning: %v; using default %d", err, trustedProxyHops)
+		} else {
+			trustedProxyHops = parsedHops
+		}
+	}
+
 	server := NewServer(store, audioStore, geminiClient, liveProxy, authenticator, spaTmpl, webConfig)
 	server.SetMaxAsyncJobs(maxAsyncJobs)
 	server.SetMaxResolveDuplicateIDs(maxResolveDuplicateIDs)
 	server.SetAllowedOrigins(allowedOrigins)
 	server.SetWebDevDir(webDevDir)
-	httpServer := &http.Server{
-		Addr:         ":" + port,
-		Handler:      server.Routes(),
-		ReadTimeout:  60 * time.Second,
-		WriteTimeout: 600 * time.Second, // Allow sufficient time for long Gemini audio processing
-		IdleTimeout:  120 * time.Second,
+	if mcpEnabled {
+		server.SetMCPEnabled(true)
+		server.SetMCPTrustedProxyHops(trustedProxyHops)
+		server.SetMCPAllowLoopbackOrigins(authDisabled)
+		log.Printf("Read-only MCP server enabled on /mcp and /sse (trusted_proxy_hops=%d)", trustedProxyHops)
+	}
+
+	var httpServer *http.Server
+	if mcpEnabled {
+		httpServer = transport.NewHTTPServer(":"+port, server.Routes())
+	} else {
+		httpServer = &http.Server{
+			Addr:         ":" + port,
+			Handler:      server.Routes(),
+			ReadTimeout:  60 * time.Second,
+			WriteTimeout: 600 * time.Second, // Allow sufficient time for long Gemini audio processing
+			IdleTimeout:  120 * time.Second,
+		}
 	}
 
 	stop := make(chan os.Signal, 1)
