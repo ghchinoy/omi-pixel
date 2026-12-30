@@ -40,7 +40,7 @@ Pass 2 (Crash-Safe Disk + Non-Blocking Diarization):
           -> Vertex Gemini Transcribe 1 Interactions API (Diarized Turns [+ Parallel Smart Pass if mode=smart])
 
 Pass 3 (Metadata & Synthesis):
-[Smart Transcript +] Diarized Turns -> Gemini 3.5 Flash-Lite (Title) + Gemini 4 Hydrogen (Summary) -> Firestore Session
+[Smart Transcript +] Diarized Turns -> Gemini Helium (Title & Summary; default) -> Firestore Session
 ```
 
 ### Pass 1: Real-Time Stream

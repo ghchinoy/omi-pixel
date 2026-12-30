@@ -217,7 +217,7 @@ make install-apk
 1. **First Launch & Settings**:
    - On first launch, the **Setup Wizard** guides you through **Step 1 (Cloud Run Backend Service)** and **Step 2 (Google Sign-In)**, or lets you tap **Skip for offline BLE use** (which keeps a dismissible setup banner on `HomeScreen`).
    - In **Settings** ⚙️, **Cloud Run Backend Service** sits above **Google Account & Authentication**: enter your deployed Cloud Run `https://` URL first and tap **Save** / **Test Connection** to bootstrap Firebase (displays both App and Backend versions at the bottom of Settings). Release APKs enforce `https://` / `wss://`; cleartext `http://localhost:8080` via `make adb-reverse` is supported in debug builds (`make run-app`).
-   - Configure **Summary Generation Model** (`Gemini 4 Hydrogen (Default)` or `Gemini 3.8 Flash (Faster)`), **Appearance** (`Light` / `Auto` / `Dark`), **Live Transcription Mode** (`Verbatim` or `Smart`), and **Spoken Language**.
+   - Configure **Summary Generation Model** (`Gemini Helium (Default)`, `Gemini 4 Hydrogen`, or `Gemini 3.8 Flash`), **Appearance** (`Light` / `Auto` / `Dark`), **Live Transcription Mode** (`Verbatim` or `Smart`), and **Spoken Language**.
    - Under **Background Recording Reliability**, if battery optimization is restricted, tap **Allow** to grant unrestricted background execution on Pixel.
    - Under **Omi Hardware Button Control**, keep **Start & Finish via Omi Button** enabled (default on) for hands-free control and tap **Test Haptic** when connected to feel the wearable buzz.
 2. **Connect Wearable**:

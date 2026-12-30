@@ -3,17 +3,18 @@
 [![Version](https://img.shields.io/badge/version-0.7.0-38bdf8?style=flat-square)](CHANGELOG.md)
 [![Platform](https://img.shields.io/badge/platform-Google%20Pixel%20%7C%20Android-22c55e?style=flat-square)](#supported-hardware--audio-codecs)
 [![Backend](https://img.shields.io/badge/backend-Go%201.27%20%7C%20Cloud%20Run-0284c7?style=flat-square)](#architecture)
-[![AI](https://img.shields.io/badge/Vertex%20AI-Gemini%20Transcribe%201%20%2B%204%20Hydrogen-6366f1?style=flat-square)](#why-omi-pixel)
+[![AI](https://img.shields.io/badge/Vertex%20AI-Gemini%20Transcribe%201%20%2B%20Helium-6366f1?style=flat-square)](#why-omi-pixel)
+[![MCP](https://img.shields.io/badge/MCP-Read--Only%20%2Fmcp-0ea5e9?style=flat-square)](docs/user-guide.md#7-connecting-ai-agents-via-mcp-optional)
 [![License: MIT](https://img.shields.io/badge/license-MIT-94a3b8?style=flat-square)](LICENSE)
 
-A standalone, self-hosted **Flutter companion app for Google Pixel** and **Go Cloud Run backend** for **[Omi](https://www.omi.me/) wearable hardware (DevKit & CV1)**—combining sub-second live speech streaming via **Gemini Transcribe Live 1** (Verbatim & Smart inline self-corrections) with non-blocking post-session multi-speaker diarization (**Gemini Transcribe 1** via Vertex AI Enterprise Interactions API), AI synthesis (**Gemini 4 Hydrogen**), and synchronized 16kHz WAV playback.
+A standalone, self-hosted **Flutter companion app for Google Pixel** and **Go Cloud Run backend** for **[Omi](https://www.omi.me/) wearable hardware (DevKit & CV1)**—combining sub-second live speech streaming via **Gemini Transcribe Live 1** (Verbatim & Smart inline self-corrections) with non-blocking post-session multi-speaker diarization (**Gemini Transcribe 1** via Vertex AI Enterprise Interactions API), AI synthesis (**Gemini Helium**), synchronized 16kHz WAV playback, and an opt-in **read-only MCP server** (`/mcp`) for AI agents.
 
 ---
 
 ## ✨ Why Omi-Pixel?
 
 - **🔒 100% Private, Self-Hosted Cloud**: Your raw audio and transcripts live exclusively in *your* Google Cloud project (Firestore + Cloud Storage) behind your personal Google account allowlist—zero third-party SaaS telemetry.
-- **⚡ Two-Pass Gemini Transcribe 1 + 4 Hydrogen Pipeline**:
+- **⚡ Two-Pass Gemini Transcribe 1 + Helium Pipeline**:
   - **Pass 1 (Real-Time UX)**: Streams 16kHz mono PCM over WebSocket (`Authorization: Bearer`) to `gemini-transcribe-live-1` (`us.rep` `v1beta1`) for instant verbatim or Smart (inline self-correction) transcription while you speak.
   - **Pass 2 (Non-Blocking Diarization & Synthesis)**: Persists the 16kHz WAV locally on disk, uploads in the background to Cloud Storage, separates speakers (`Speaker 1`, `Speaker 2`, …) with word timestamps via `gemini-transcribe-1` (Vertex AI Enterprise Interactions API on `us.rep`, plus a parallel Smart-corrected transcript pass when recorded in Smart mode), and synthesizes titles and takeaways via `gemini-helium` (`thinkingLevel: "MINIMAL"`, with `gemini-4-hydrogen` and `gemini-3.8-flash` selectable in Settings).
 - **🔋 Resilient Pixel Companion**: Native `libopus` decoding (`Codec 20` & `Codec 21`), Android `ForegroundService` (`connectedDevice`) for lock-screen/app-switch recording, **hands-free Omi hardware button start/finish with haptic buzz confirmation**, BLE auto-reconnect, crash-safe disk PCM/WAV upload queue, and Lustrous Light/Auto/Dark themes.
@@ -32,7 +33,7 @@ A standalone, self-hosted **Flutter companion app for Google Pixel** and **Go Cl
 | 1. Connect & Quick-Switch Mode | 2. Live Smart Stream & Audio Health | 3. Diarized Turns & Tap-to-Seek |
 | :---: | :---: | :---: |
 | <picture><source media="(prefers-color-scheme: light)" srcset="docs/screenshots/mobile-home-light.webp"><img src="docs/screenshots/mobile-home.webp" width="260" alt="Omi Pixel Home Screen"></picture> | <picture><source media="(prefers-color-scheme: light)" srcset="docs/screenshots/mobile-live-light.webp"><img src="docs/screenshots/mobile-live.webp" width="260" alt="Omi Pixel Live Transcription"></picture> | <picture><source media="(prefers-color-scheme: light)" srcset="docs/screenshots/mobile-detail-light.webp"><img src="docs/screenshots/mobile-detail.webp" width="260" alt="Omi Pixel Diarized Detail"></picture> |
-| *BLE status, battery, background `DIARIZING`, & hold-to-switch mode* | *Sub-second `gemini-transcribe-live-1` + live PCM health pill* | *Lustrous speaker badges, Gemini 4 Hydrogen summary, & WAV seek* |
+| *BLE status, battery, background `DIARIZING`, & hold-to-switch mode* | *Sub-second `gemini-transcribe-live-1` + live PCM health pill* | *Lustrous speaker badges, Gemini Helium summary, & WAV seek* |
 
 <p align="center">
   <img src="docs/screenshots/live-demo.gif" width="320" alt="Omi Pixel Workflow Demo GIF">
@@ -133,7 +134,7 @@ make run-app
 
 ## 📚 Documentation
 
-- **[User Guide](docs/user-guide.md)**: End-to-end GCP & Firebase setup, Pixel 11 installation options (USB, Sideload APK, Wireless ADB), and troubleshooting.
+- **[User Guide](docs/user-guide.md)**: End-to-end GCP & Firebase setup, Pixel 11 installation options (USB, Sideload APK, Wireless ADB), read-only MCP client setup, and troubleshooting.
 - **[Developer Guide](docs/developer-guide.md)**: Two-pass pipeline specification, BLE GATT characteristics, packet header framing, and REST/WebSocket API contracts.
 - **[Model Evaluation & Quality Bars](docs/model-evaluation.md)**: Capability-to-model matrix, acceptance gates, evaluation protocol, and recorded Vertex AI benchmarks.
 - **[Wearable Tools](tools/README.md)**: Standalone `omi-firmware.py` BLE firmware inspector & step-up OTA fetcher (`make check-omi-firmware` / `make fetch-omi-firmware`).
@@ -174,13 +175,15 @@ omi-pixel/
 ├── service/                    # Go Cloud Run backend service
 │   ├── main.go                 # HTTP server & environment configuration
 │   ├── live.go                 # Bidirectional Vertex AI Live WebSocket proxy (/api/live)
-│   ├── gemini.go               # Gemini Transcribe 1 (Interactions API) diarization & summary client
+│   ├── gemini.go               # Gemini Transcribe 1 (Interactions API) diarization & Gemini Helium synthesis client
 │   ├── auth.go                 # Firebase ID token verification & Firestore allowlist middleware
+│   ├── mcp.go                  # Opt-in read-only MCP server (/mcp & /sse) via mcpkit
+│   ├── mcp_tokens.go           # Per-user SHA-256 Personal Access Tokens (omi_pat_...) for MCP
 │   ├── store.go                # Firestore persistence adapter with in-memory fallback
 │   ├── storage.go              # Google Cloud Storage WAV store with in-memory fallback
 │   └── web/                    # Server-rendered Web Review SPA, CSP/SRI assets & vendored lustrous-lit bundle
 ├── infra/                      # Cloud automation (setup, preflight, deploy, postflight, teardown, backfill-owner, authorize-user)
-├── tools/                      # Standalone wearable & developer utilities (BLE Omi firmware check/fetch CLI)
+├── tools/                      # Standalone wearable & developer utilities (BLE Omi firmware CLI, Pixel battery benchmark)
 └── docs/                       # User/Developer guides, Graphviz diagrams, & screenshots
 ```
 
