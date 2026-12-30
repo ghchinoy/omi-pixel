@@ -307,7 +307,7 @@ To keep the Pixel companion featherweight and dependency-minimal, `app/` avoids 
     - `POST /api/mcp/tokens` — mint a bounded-TTL `omi:read` PAT (`omi_pat_...`), returning the plaintext secret once and persisting only `SHA-256(token)` in Firestore `mcp_tokens/{hash}` (max 20 active tokens per user).
     - `DELETE /api/mcp/tokens/{id}` — immediately revoke a token owned by the caller.
 - **Read-Only MCP Surface (`omi:read`)**:
-  - Tools: `get_whoami`, `list_sessions` (compact projection + `status` / `include_shared` / `after` / `before` filters), `search_sessions` (bounded server-side search across titles, summaries, speaker labels, and diarized/Smart transcripts), `get_session` (paginated speaker-labeled turns + optional Smart transcript).
+  - Tools: `get_whoami`, `list_sessions` (compact projection + `status` / `include_shared` / `after` / `before` filters + deterministic `(created_at DESC, id DESC)` keyset `cursor`/`next_cursor` pagination), `search_sessions` (bounded server-side search across titles, summaries, speaker labels, and diarized/Smart transcripts returning `segment_index` jump offsets), `get_session` (compact `lines` default with consecutive same-speaker turn merging, `markdown`, or raw `segments` JSON bounded by `segment_limit` and `max_chars`), and `get_sessions` (batch up to 10 IDs with shared `max_total_chars` serialized budget and ACL-isolated per-item results).
   - Resource Template: `omi://sessions/{id}/markdown` (`text/markdown`) — full formatted Markdown export with indistinguishable not-found responses on unauthorized IDs.
   - Destructive session mutations (`DELETE`) and sharing changes are intentionally excluded from MCP to mitigate indirect prompt injection from spoken transcripts.
 

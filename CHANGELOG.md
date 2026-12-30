@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Read-Only MCP Ergonomics — Phase 1.5 (`service/mcp.go`, `service/mcp_test.go`)**: Added compact `format=lines` (default, consecutive same-speaker turn merging, ~3× fewer tokens), `format=markdown`, and `format=segments` plus a `max_chars` budget (`default 24,000`, `max 120,000`) on `get_session`; added `segment_index` jump offsets to `search_sessions` diarized transcript snippets; added budgeted batch `get_sessions` (up to 10 session IDs under a shared `max_total_chars` cap with ACL-isolated per-item results); added deterministic `(created_at DESC, id DESC)` keyset `cursor`/`next_cursor` pagination on `list_sessions`; sharpened `ServerOptions.Instructions` with tool-routing guidance; and hardened transient auth/allowlist store outages to return HTTP `503 Service Unavailable` + `Retry-After` rather than `401` `[omi-pixel-6j1.5]`.
+
 ## [0.7.0] - 2026-12-30
 
 ### Added

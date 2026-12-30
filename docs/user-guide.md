@@ -297,9 +297,10 @@ Header:  Authorization: Bearer omi_pat_<your-token>
 | Type | Name / URI | Purpose |
 |---|---|---|
 | Tool | `get_whoami` | Returns caller UID, email, role, auth method (`pat` / `firebase`), token ID, scopes, and backend version |
-| Tool | `list_sessions` | Lists caller's owned & shared sessions newest-first with optional `limit`, `status`, `include_shared`, `after`, and `before` filters |
-| Tool | `search_sessions` | Server-side search across titles, summaries, speaker labels, diarized segments, and Smart transcripts with excerpt snippets |
-| Tool | `get_session` | Fetches session metadata, summary, speaker labels, paginated diarized turns (`segment_offset` / `segment_limit`), and optional Smart transcript |
+| Tool | `list_sessions` | Lists caller's owned & shared sessions newest-first with optional `limit`, `status`, `include_shared`, `after`, `before`, and keyset `cursor` pagination (`next_cursor` / `has_more`) |
+| Tool | `search_sessions` | Server-side search across titles, summaries, speaker labels, diarized segments, and Smart transcripts with excerpt snippets and `segment_index` offsets |
+| Tool | `get_session` | Fetches session metadata, summary, speaker labels, and paginated diarized turns in compact `lines` (default, ~3× fewer tokens), `markdown`, or raw `segments` JSON format with `segment_offset`, `segment_limit`, and `max_chars` |
+| Tool | `get_sessions` | Batch-fetches up to 10 sessions in a single call with a shared `max_total_chars` serialized response budget (`lines` default) |
 | Resource | `omi://sessions/{id}/markdown` | Formatted `text/markdown` export matching the Web UI Markdown download |
 
 ### Security Model

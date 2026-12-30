@@ -289,13 +289,13 @@ func TestMCP_ReadOnlyEndToEndAndACLs(t *testing.T) {
 			t.Errorf("tool %q must declare ReadOnlyHint=true", tool.Name)
 		}
 	}
-	for _, want := range []string{"get_whoami", "list_sessions", "search_sessions", "get_session"} {
+	for _, want := range []string{"get_whoami", "list_sessions", "search_sessions", "get_session", "get_sessions"} {
 		if _, ok := toolNames[want]; !ok {
 			t.Errorf("missing expected tool %q (got %v)", want, toolNames)
 		}
 	}
-	if len(toolsResp.Tools) != 4 {
-		t.Errorf("tool count = %d, want 4 read-only tools", len(toolsResp.Tools))
+	if len(toolsResp.Tools) != 5 {
+		t.Errorf("tool count = %d, want 5 read-only tools", len(toolsResp.Tools))
 	}
 
 	// 2. get_whoami reflects Bob's identity and omi:read scope.
@@ -359,13 +359,43 @@ func TestMCP_ReadOnlyEndToEndAndACLs(t *testing.T) {
 		t.Errorf("include_shared=false returned %+v, want only sess_bob_own", ownList.Sessions)
 	}
 
-	// 5. get_session on shared session applies speaker labels and paginates segments.
+	// 5. get_session defaults to compact lines format and supports raw segments pagination.
+	linesRes, err := bobSession.CallTool(ctx, &mcp.CallToolParams{
+		Name: "get_session",
+		Arguments: map[string]any{
+			"session_id":     "sess_alice_shared",
+			"segment_offset": 0,
+			"segment_limit":  2,
+		},
+	})
+	if err != nil {
+		t.Fatalf("CallTool(get_session lines): %v", err)
+	}
+	if linesRes.IsError {
+		t.Fatalf("get_session lines returned error: %+v", linesRes.Content)
+	}
+	var linesDetail mcpGetSessionOutput
+	if err := json.Unmarshal([]byte(linesRes.Content[0].(*mcp.TextContent).Text), &linesDetail); err != nil {
+		t.Fatalf("decode get_session lines: %v", err)
+	}
+	if linesDetail.Format != mcpFormatLines || len(linesDetail.Segments) != 0 {
+		t.Errorf("default format = %q segments len = %d, want lines / 0", linesDetail.Format, len(linesDetail.Segments))
+	}
+	if !strings.Contains(linesDetail.Transcript, "[00:00] Alice (You): Let's keep MCP read-only first.") ||
+		!strings.Contains(linesDetail.Transcript, "[00:03] Bob: Agreed, no delete or share tools.") {
+		t.Errorf("unexpected lines transcript: %q", linesDetail.Transcript)
+	}
+	if !linesDetail.HasMore || !linesDetail.Truncated || linesDetail.NextSegmentOffset == nil || *linesDetail.NextSegmentOffset != 2 {
+		t.Errorf("lines pagination = hasMore:%v truncated:%v next:%v, want true/true/2", linesDetail.HasMore, linesDetail.Truncated, linesDetail.NextSegmentOffset)
+	}
+
 	getRes, err := bobSession.CallTool(ctx, &mcp.CallToolParams{
 		Name: "get_session",
 		Arguments: map[string]any{
-			"session_id":              "sess_alice_shared",
-			"segment_offset":          0,
-			"segment_limit":           2,
+			"session_id":               "sess_alice_shared",
+			"format":                   "segments",
+			"segment_offset":           0,
+			"segment_limit":            2,
 			"include_smart_transcript": true,
 		},
 	})
@@ -379,8 +409,8 @@ func TestMCP_ReadOnlyEndToEndAndACLs(t *testing.T) {
 	if err := json.Unmarshal([]byte(getRes.Content[0].(*mcp.TextContent).Text), &detail); err != nil {
 		t.Fatalf("decode get_session: %v", err)
 	}
-	if detail.TotalSegments != 3 || len(detail.Segments) != 2 || !detail.HasMore {
-		t.Errorf("pagination = total:%d len:%d hasMore:%v, want 3/2/true", detail.TotalSegments, len(detail.Segments), detail.HasMore)
+	if detail.Format != mcpFormatSegments || detail.TotalSegments != 3 || len(detail.Segments) != 2 || !detail.HasMore {
+		t.Errorf("pagination = format:%q total:%d len:%d hasMore:%v, want segments/3/2/true", detail.Format, detail.TotalSegments, len(detail.Segments), detail.HasMore)
 	}
 	if detail.Segments[0].Speaker != "Alice" || !detail.Segments[0].IsUser {
 		t.Errorf("segment[0] = %+v, want Speaker=Alice IsUser=true", detail.Segments[0])
@@ -458,5 +488,435 @@ func TestMCP_AuthDisabledLocalDevMode(t *testing.T) {
 	}
 	if who.UID != "dev-user-uid" || who.Email != "dev-user@localhost" || who.Role != "admin" {
 		t.Errorf("dev whoami = %+v, want dev-user-uid/dev-user@localhost/admin", who)
+	}
+}
+
+func TestMCP_GetSessionFormatsAndMaxChars(t *testing.T) {
+	ts, store := newTestMCPServerEnv(t, nil, nil)
+	ctx := t.Context()
+	now := time.Now().UTC()
+	userSpk := 0
+
+	if err := store.SaveSession(ctx, &Session{
+		ID:              "sess_long_turns",
+		OwnerUID:        "uid-alice",
+		OwnerEmail:      "alice@example.com",
+		Title:           "Architecture Deep Dive",
+		Summary:         "Discussed compact MCP rendering and paging budgets.",
+		Status:          StatusCompleted,
+		DurationSeconds: 600,
+		SpeakerLabels:   map[string]string{"0": "Alice", "1": "Bob"},
+		UserSpeakerID:   &userSpk,
+		SmartTranscript: "Alice and Bob discussed compact rendering.",
+		StartedAt:       now,
+		CreatedAt:       now,
+	}); err != nil {
+		t.Fatalf("SaveSession: %v", err)
+	}
+	longChunk := strings.Repeat("word ", 120) // ~600 chars per segment
+	segs := []Segment{
+		{Speaker: "Speaker 1", SpeakerID: 0, Text: "Opening remark.", Start: 0, End: 2},
+		{Speaker: "Speaker 1", SpeakerID: 0, Text: "Immediate continuation.", Start: 2, End: 5},
+		{Speaker: "Speaker 2", SpeakerID: 1, Text: "First big turn: " + longChunk, Start: 5, End: 20},
+		{Speaker: "Speaker 1", SpeakerID: 0, Text: "Second big turn: " + longChunk, Start: 20, End: 40},
+		{Speaker: "Speaker 2", SpeakerID: 1, Text: "Final closing remark.", Start: 40, End: 45},
+	}
+	_ = store.SaveSegments(ctx, "sess_long_turns", segs)
+
+	alice := connectMCPClient(t, ts.URL, "tok-alice")
+
+	// 1. Default format=lines merges adjacent same-speaker turns and honors max_chars cleanly.
+	page1Res, err := alice.CallTool(ctx, &mcp.CallToolParams{
+		Name: "get_session",
+		Arguments: map[string]any{
+			"session_id": "sess_long_turns",
+			"max_chars":  1000,
+		},
+	})
+	if err != nil {
+		t.Fatalf("get_session page1: %v", err)
+	}
+	if page1Res.IsError {
+		t.Fatalf("get_session page1 error: %+v", page1Res.Content)
+	}
+	var page1 mcpGetSessionOutput
+	decodeMCPToolText(t, page1Res, &page1)
+	if page1.Format != mcpFormatLines {
+		t.Fatalf("page1.Format = %q, want lines", page1.Format)
+	}
+	if !strings.Contains(page1.Transcript, "[00:00] Alice (You): Opening remark. Immediate continuation.") {
+		t.Errorf("expected merged consecutive same-speaker turns, got:\n%s", page1.Transcript)
+	}
+	if !page1.Truncated || !page1.HasMore || page1.NextSegmentOffset == nil {
+		t.Fatalf("expected max_chars truncation on page1, got truncated=%v hasMore=%v next=%v", page1.Truncated, page1.HasMore, page1.NextSegmentOffset)
+	}
+	if len(page1.Transcript) > 1000 {
+		t.Errorf("page1.Transcript len = %d, exceeds max_chars 1000", len(page1.Transcript))
+	}
+
+	// Resume from next_segment_offset and confirm we reach the final closing remark.
+	page2Res, err := alice.CallTool(ctx, &mcp.CallToolParams{
+		Name: "get_session",
+		Arguments: map[string]any{
+			"session_id":     "sess_long_turns",
+			"segment_offset": *page1.NextSegmentOffset,
+			"max_chars":      2000,
+		},
+	})
+	if err != nil {
+		t.Fatalf("get_session page2: %v", err)
+	}
+	var page2 mcpGetSessionOutput
+	decodeMCPToolText(t, page2Res, &page2)
+	if page2.HasMore {
+		t.Errorf("expected page2 to finish remaining segments, got hasMore=true next=%v", page2.NextSegmentOffset)
+	}
+	if !strings.Contains(page2.Transcript, "Final closing remark.") {
+		t.Errorf("page2 missing final remark:\n%s", page2.Transcript)
+	}
+
+	// 2. format=markdown returns full Markdown directly from get_session.
+	mdRes, err := alice.CallTool(ctx, &mcp.CallToolParams{
+		Name: "get_session",
+		Arguments: map[string]any{
+			"session_id": "sess_long_turns",
+			"format":     "markdown",
+		},
+	})
+	if err != nil {
+		t.Fatalf("get_session markdown: %v", err)
+	}
+	var mdOut mcpGetSessionOutput
+	decodeMCPToolText(t, mdRes, &mdOut)
+	if mdOut.Format != mcpFormatMarkdown || mdOut.Transcript != "" || len(mdOut.Segments) != 0 {
+		t.Fatalf("unexpected markdown output shape: format=%q transcriptLen=%d segs=%d", mdOut.Format, len(mdOut.Transcript), len(mdOut.Segments))
+	}
+	for _, want := range []string{"# Architecture Deep Dive", "## Summary", "## Smart Transcript", "## Transcript", "**Alice (You)**"} {
+		if !strings.Contains(mdOut.Markdown, want) {
+			t.Errorf("markdown missing %q:\n%s", want, mdOut.Markdown)
+		}
+	}
+
+	// 3. Invalid format returns a tool error.
+	badFmtRes, err := alice.CallTool(ctx, &mcp.CallToolParams{
+		Name: "get_session",
+		Arguments: map[string]any{
+			"session_id": "sess_long_turns",
+			"format":     "xml",
+		},
+	})
+	if err != nil {
+		t.Fatalf("get_session bad format: %v", err)
+	}
+	if !badFmtRes.IsError {
+		t.Fatalf("expected IsError=true for invalid format")
+	}
+}
+
+func TestMCP_SearchSessionsSnippetSegmentIndex(t *testing.T) {
+	ts, store := newTestMCPServerEnv(t, nil, nil)
+	seedTestMCPSessions(t, store)
+
+	ctx := t.Context()
+	bob := connectMCPClient(t, ts.URL, "tok-bob")
+
+	res, err := bob.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "search_sessions",
+		Arguments: map[string]any{"query": "no delete"},
+	})
+	if err != nil {
+		t.Fatalf("search_sessions: %v", err)
+	}
+	var out mcpSearchSessionsOutput
+	decodeMCPToolText(t, res, &out)
+	if out.Count != 1 || len(out.Matches[0].Snippets) != 1 {
+		t.Fatalf("expected 1 match with 1 snippet, got %+v", out)
+	}
+	snip := out.Matches[0].Snippets[0]
+	if snip.SegmentIndex == nil || *snip.SegmentIndex != 1 {
+		t.Fatalf("snippet.SegmentIndex = %v, want 1", snip.SegmentIndex)
+	}
+
+	// Jump directly to the hit using segment_offset = *snip.SegmentIndex.
+	jumpRes, err := bob.CallTool(ctx, &mcp.CallToolParams{
+		Name: "get_session",
+		Arguments: map[string]any{
+			"session_id":     out.Matches[0].Session.ID,
+			"segment_offset": *snip.SegmentIndex,
+			"segment_limit":  1,
+		},
+	})
+	if err != nil {
+		t.Fatalf("get_session jump: %v", err)
+	}
+	var jumped mcpGetSessionOutput
+	decodeMCPToolText(t, jumpRes, &jumped)
+	if !strings.Contains(jumped.Transcript, "Agreed, no delete or share tools.") {
+		t.Errorf("jumped transcript = %q, want segment 1 text", jumped.Transcript)
+	}
+	if len(jumped.SegmentRange) != 2 || jumped.SegmentRange[0] != 1 || jumped.SegmentRange[1] != 1 {
+		t.Errorf("jumped.SegmentRange = %v, want [1 1]", jumped.SegmentRange)
+	}
+}
+
+func TestMCP_GetSessionsBatchAndBudget(t *testing.T) {
+	ts, store := newTestMCPServerEnv(t, nil, nil)
+	seedTestMCPSessions(t, store)
+
+	// Add bulky segments to Bob's session so we can exercise batch char budgeting.
+	ctx := t.Context()
+	bigSegs := make([]Segment, 8)
+	for i := range bigSegs {
+		bigSegs[i] = Segment{
+			Speaker:   "Speaker 1",
+			SpeakerID: 0,
+			Text:      strings.Repeat("alpha beta gamma ", 30),
+			Start:     float64(i * 10),
+			End:       float64(i*10 + 9),
+		}
+	}
+	_ = store.SaveSegments(ctx, "sess_bob_own", bigSegs)
+
+	bob := connectMCPClient(t, ts.URL, "tok-bob")
+
+	// 1. Mixed batch preserves order, deduplicates IDs, and isolates private/missing IDs.
+	batchRes, err := bob.CallTool(ctx, &mcp.CallToolParams{
+		Name: "get_sessions",
+		Arguments: map[string]any{
+			"session_ids": []string{
+				"sess_alice_shared",
+				"sess_alice_private",
+				"sess_bob_own",
+				"sess_alice_shared", // duplicate
+				"sess_does_not_exist",
+			},
+			"max_total_chars": 2000,
+		},
+	})
+	if err != nil {
+		t.Fatalf("get_sessions: %v", err)
+	}
+	if batchRes.IsError {
+		t.Fatalf("get_sessions returned error: %+v", batchRes.Content)
+	}
+	var batch mcpGetSessionsOutput
+	decodeMCPToolText(t, batchRes, &batch)
+
+	if batch.Count != 4 || len(batch.Items) != 4 {
+		t.Fatalf("batch count = %d, want 4 deduplicated items", batch.Count)
+	}
+	if batch.Items[0].SessionID != "sess_alice_shared" || batch.Items[0].Result == nil || batch.Items[0].Error != "" {
+		t.Errorf("item[0] = %+v, want sess_alice_shared result", batch.Items[0])
+	}
+	if batch.Items[1].SessionID != "sess_alice_private" || batch.Items[1].Error != "session not found" || batch.Items[1].Result != nil {
+		t.Errorf("ACL violation or bad error for private session: %+v", batch.Items[1])
+	}
+	if batch.Items[2].SessionID != "sess_bob_own" || batch.Items[2].Result == nil {
+		t.Errorf("item[2] = %+v, want sess_bob_own result", batch.Items[2])
+	}
+	if batch.Items[3].SessionID != "sess_does_not_exist" || batch.Items[3].Error != "session not found" {
+		t.Errorf("item[3] = %+v, want indistinguishable session not found", batch.Items[3])
+	}
+	if !batch.BudgetTruncated {
+		t.Errorf("expected budget_truncated=true under tight 2000-char cap")
+	}
+
+	// 2. Empty or >10 IDs rejected cleanly.
+	tooMany := make([]string, maxMCPBatchSessionIDs+1)
+	for i := range tooMany {
+		tooMany[i] = "sess_alice_shared"
+	}
+	for _, ids := range [][]string{{}, tooMany} {
+		errRes, err := bob.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "get_sessions",
+			Arguments: map[string]any{"session_ids": ids},
+		})
+		if err != nil {
+			t.Fatalf("get_sessions invalid ids: %v", err)
+		}
+		if !errRes.IsError {
+			t.Errorf("expected IsError=true for %d session_ids", len(ids))
+		}
+	}
+}
+
+func TestMCP_ListSessionsKeysetCursorPagination(t *testing.T) {
+	ts, store := newTestMCPServerEnv(t, nil, nil)
+	ctx := t.Context()
+	base := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+
+	// Seed 5 sessions for Alice, including two sharing an identical CreatedAt timestamp
+	// to verify deterministic (created_at DESC, id DESC) cursor tie-breaking.
+	seeded := []struct {
+		id string
+		at time.Time
+	}{
+		{"sess_p5", base.Add(3 * time.Hour)},
+		{"sess_p4_b", base.Add(2 * time.Hour)},
+		{"sess_p4_a", base.Add(2 * time.Hour)}, // same timestamp as sess_p4_b
+		{"sess_p2", base.Add(1 * time.Hour)},
+		{"sess_p1", base},
+	}
+	for _, s := range seeded {
+		if err := store.SaveSession(ctx, &Session{
+			ID:         s.id,
+			OwnerUID:   "uid-alice",
+			OwnerEmail: "alice@example.com",
+			Title:      "Title " + s.id,
+			Status:     StatusCompleted,
+			StartedAt:  s.at,
+			CreatedAt:  s.at,
+		}); err != nil {
+			t.Fatalf("SaveSession %s: %v", s.id, err)
+		}
+	}
+
+	alice := connectMCPClient(t, ts.URL, "tok-alice")
+	var gotIDs []string
+	cursor := ""
+	pages := 0
+	for {
+		args := map[string]any{"limit": 2}
+		if cursor != "" {
+			args["cursor"] = cursor
+		}
+		res, err := alice.CallTool(ctx, &mcp.CallToolParams{Name: "list_sessions", Arguments: args})
+		if err != nil {
+			t.Fatalf("list_sessions page %d: %v", pages, err)
+		}
+		if res.IsError {
+			t.Fatalf("list_sessions page %d error: %+v", pages, res.Content)
+		}
+		var page mcpListSessionsOutput
+		decodeMCPToolText(t, res, &page)
+		for _, s := range page.Sessions {
+			gotIDs = append(gotIDs, s.ID)
+		}
+		pages++
+		if !page.HasMore {
+			if page.NextCursor != "" {
+				t.Errorf("last page should omit next_cursor, got %q", page.NextCursor)
+			}
+			break
+		}
+		if page.NextCursor == "" {
+			t.Fatalf("page %d has_more=true but empty next_cursor", pages)
+		}
+		cursor = page.NextCursor
+		if pages > 5 {
+			t.Fatalf("pagination did not terminate")
+		}
+	}
+
+	wantOrder := []string{"sess_p5", "sess_p4_b", "sess_p4_a", "sess_p2", "sess_p1"}
+	if pages != 3 || len(gotIDs) != len(wantOrder) {
+		t.Fatalf("pages=%d got=%v, want 3 pages / %v", pages, gotIDs, wantOrder)
+	}
+	for i := range wantOrder {
+		if gotIDs[i] != wantOrder[i] {
+			t.Errorf("gotIDs[%d] = %q, want %q (all=%v)", i, gotIDs[i], wantOrder[i], gotIDs)
+		}
+	}
+
+	// Malformed cursor returns tool error.
+	badCurRes, err := alice.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "list_sessions",
+		Arguments: map[string]any{"cursor": "!!!not-base64!!!"},
+	})
+	if err != nil {
+		t.Fatalf("bad cursor call: %v", err)
+	}
+	if !badCurRes.IsError {
+		t.Fatalf("expected IsError=true for malformed cursor")
+	}
+}
+
+type failingAuthStore struct {
+	*allowlistStore
+	failTokenLookup bool
+	failAllowlist   bool
+}
+
+func (f *failingAuthStore) GetMCPTokenByHash(ctx context.Context, tokenHash string) (*MCPToken, error) {
+	if f.failTokenLookup {
+		return nil, errors.New("firestore unavailable: deadline exceeded")
+	}
+	return f.allowlistStore.GetMCPTokenByHash(ctx, tokenHash)
+}
+
+func (f *failingAuthStore) GetAuthorizedUserRole(ctx context.Context, email string) (string, bool, error) {
+	if f.failAllowlist {
+		return "", false, errors.New("firestore unavailable: deadline exceeded")
+	}
+	return f.allowlistStore.GetAuthorizedUserRole(ctx, email)
+}
+
+func TestMCP_AuthStoreOutageReturns503Not401(t *testing.T) {
+	base := newAllowlistStore("alice@example.com")
+	store := &failingAuthStore{allowlistStore: base}
+
+	verifier := &mockTokenVerifier{
+		fn: func(_ context.Context, idToken string) (*auth.Token, error) {
+			if idToken == "tok-alice" {
+				return &auth.Token{
+					UID:    "uid-alice",
+					Claims: map[string]any{"email": "alice@example.com", "email_verified": true},
+				}, nil
+			}
+			return nil, errors.New("invalid token")
+		},
+	}
+	authenticator := &Authenticator{
+		authClient: verifier,
+		store:      store,
+		disabled:   false,
+		cache:      make(map[string]authCacheEntry),
+		lastFlush:  time.Now(),
+	}
+	spaTmpl, err := web.ParseTemplates()
+	if err != nil {
+		t.Fatalf("ParseTemplates: %v", err)
+	}
+	srv := NewServer(store, &NoopAudioStore{}, nil, nil, authenticator, spaTmpl, web.DefaultWebConfig)
+	srv.SetMCPEnabled(true)
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	// 1. Transient Firestore outage on PAT lookup must return 503 + Retry-After (never 401).
+	store.failTokenLookup = true
+	req1, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, ts.URL+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`))
+	req1.Header.Set("Authorization", "Bearer "+mcpPATPrefix+"valid-looking-token-during-outage")
+	req1.Header.Set("Content-Type", "application/json")
+	resp1, err := http.DefaultClient.Do(req1)
+	if err != nil {
+		t.Fatalf("PAT outage request: %v", err)
+	}
+	resp1.Body.Close()
+	if resp1.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("PAT store outage status = %d, want 503", resp1.StatusCode)
+	}
+	if resp1.Header.Get("Retry-After") == "" {
+		t.Errorf("PAT store outage missing Retry-After header")
+	}
+	if resp1.Header.Get("WWW-Authenticate") != "" {
+		t.Errorf("PAT store outage must not emit WWW-Authenticate, got %q", resp1.Header.Get("WWW-Authenticate"))
+	}
+
+	// 2. Transient Firestore outage on allowlist check must also return 503 + Retry-After.
+	store.failTokenLookup = false
+	store.failAllowlist = true
+	req2, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, ts.URL+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`))
+	req2.Header.Set("Authorization", "Bearer tok-alice")
+	req2.Header.Set("Content-Type", "application/json")
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatalf("allowlist outage request: %v", err)
+	}
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("allowlist store outage status = %d, want 503", resp2.StatusCode)
+	}
+	if resp2.Header.Get("Retry-After") == "" {
+		t.Errorf("allowlist store outage missing Retry-After header")
 	}
 }
