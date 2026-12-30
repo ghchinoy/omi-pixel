@@ -18,6 +18,7 @@ import (
 
 	"github.com/ghchinoy/mcpkit/authutil"
 	"github.com/ghchinoy/mcpkit/netsec"
+	mcpskills "github.com/ghchinoy/mcpkit/skills"
 	"github.com/ghchinoy/mcpkit/telemetry"
 	"github.com/ghchinoy/mcpkit/transport"
 	sdkauth "github.com/modelcontextprotocol/go-sdk/auth"
@@ -190,6 +191,12 @@ func isMCPPath(path string) bool {
 // buildMCPServer constructs the read-only Omi-Pixel MCP server backed by Store
 // and protected by mcpkit telemetry, panic recovery, and per-tool RequireScope.
 func (s *Server) buildMCPServer(logger *slog.Logger) *mcp.Server {
+	caps := &mcp.ServerCapabilities{
+		Tools:     &mcp.ToolCapabilities{},
+		Resources: &mcp.ResourceCapabilities{},
+	}
+	mcpskills.ApplyCapabilities(caps, omiSkillOptions())
+
 	srv := mcp.NewServer(
 		&mcp.Implementation{
 			Name:    "omi-pixel",
@@ -197,7 +204,8 @@ func (s *Server) buildMCPServer(logger *slog.Logger) *mcp.Server {
 			Version: Version,
 		},
 		&mcp.ServerOptions{
-			Logger: telemetry.StatelessServerLogger(logger),
+			Logger:       telemetry.StatelessServerLogger(logger),
+			Capabilities: caps,
 			Instructions: "Read-only access to the authenticated user's Omi-Pixel recorded sessions and speaker-diarized transcripts. " +
 				"For recency questions (today, yesterday, last week), call date-bounded list_sessions(after, before) and paginate with next_cursor when has_more is true; put dates in after/before, not in query. " +
 				"For topic or phrase lookups, call search_sessions and pass a snippet's segment_index as segment_offset to get_session to read surrounding context. " +
@@ -257,6 +265,12 @@ func (s *Server) buildMCPServer(logger *slog.Logger) *mcp.Server {
 		Description: "Formatted Markdown export of an Omi-Pixel recorded session including metadata, AI summary, Smart transcript, and speaker-labeled turns.",
 		MIMEType:    "text/markdown",
 	}, s.mcpReadSessionMarkdownResource)
+
+	if reg, err := loadOmiSkillRegistry(); err == nil && reg != nil {
+		if aerr := reg.Attach(srv); aerr != nil {
+			logger.Warn("failed to attach SEP-2640 skills to MCP server", "error", aerr)
+		}
+	}
 
 	return srv
 }
@@ -1380,7 +1394,7 @@ func (s *Server) mcpHandler() http.Handler {
 
 	var handler http.Handler = muxHandler
 	if s.auth != nil {
-		handler = s.auth.MCPMiddleware(handler, s.mcpGrantedScopes)
+		handler = s.auth.MCPMiddleware(handler, s.mcpGrantedScopes, s.mcpRequestBaseURL, s.mcpProtectedResourceMetadataURL)
 	} else {
 		handler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			respondJSON(w, http.StatusInternalServerError, map[string]string{
@@ -1421,9 +1435,9 @@ func (a *Authenticator) verifyMCPPersonalAccessToken(ctx context.Context, rawTok
 		if errors.Is(err, ErrMCPTokenNotFound) {
 			return nil, fmt.Errorf("%w: invalid or revoked personal access token", sdkauth.ErrInvalidToken)
 		}
-		// Transient store outage: never return ErrInvalidToken (401) so MCP clients
-		// do not discard valid credentials during a momentary Firestore hiccup.
-		return nil, fmt.Errorf("%w: %v", errMCPAuthStore, err)
+		// Transient store outage: return authutil.ErrTemporarilyUnavailable so
+		// RequireBearerTokenDynamic responds with HTTP 503 + Retry-After (never 401).
+		return nil, fmt.Errorf("%w: %v", authutil.ErrTemporarilyUnavailable, err)
 	}
 
 	now := a.now().UTC()
@@ -1456,20 +1470,41 @@ func (a *Authenticator) verifyMCPPersonalAccessToken(ctx context.Context, rawTok
 	}, nil
 }
 
-// MCPMiddleware enforces per-user Personal Access Tokens (omi_pat_...) and Firebase ID tokens
-// plus the Firestore authorized_users allowlist on MCP HTTP endpoints via go-sdk
-// auth.RequireBearerToken, bridging authenticated caller identity into both go-sdk
-// auth.TokenInfo (for authutil.RequireScope) and Omi-Pixel's ContextWithCaller.
-func (a *Authenticator) MCPMiddleware(next http.Handler, scopesOverride []string) http.Handler {
+// MCPMiddleware enforces OAuth 2.1 access tokens (omi_oat_...), per-user Personal
+// Access Tokens (omi_pat_...), and Firebase ID tokens plus the Firestore authorized_users
+// allowlist on MCP HTTP endpoints via mcpkit/authutil.RequireBearerTokenDynamic,
+// advertising dynamic per-request RFC 9728 resource_metadata URLs on 401 and translating
+// transient backing-store outages to HTTP 503 + Retry-After (never 401).
+func (a *Authenticator) MCPMiddleware(
+	next http.Handler,
+	scopesOverride []string,
+	baseURLFunc func(*http.Request) string,
+	resourceMetaURLFunc func(*http.Request) string,
+) http.Handler {
 	grantedScopes := slices.Clone(scopesOverride)
 	if len(grantedScopes) == 0 {
 		grantedScopes = []string{mcpScopeRead}
 	}
 
+	dynOpts := &authutil.DynamicBearerOptions{
+		ResourceMetadataURLFunc: resourceMetaURLFunc,
+		DefaultRetryAfter:       5 * time.Second,
+	}
+
+	resolveBase := func(r *http.Request) string {
+		if baseURLFunc != nil && r != nil {
+			return baseURLFunc(r)
+		}
+		return ""
+	}
+
 	if a.disabled {
-		devVerifier := func(ctx context.Context, token string, _ *http.Request) (*sdkauth.TokenInfo, error) {
+		devVerifier := func(ctx context.Context, token string, r *http.Request) (*sdkauth.TokenInfo, error) {
 			if strings.HasPrefix(token, mcpPATPrefix) {
 				return a.verifyMCPPersonalAccessToken(ctx, token)
+			}
+			if strings.HasPrefix(token, mcpOAuthAccessPrefix) {
+				return a.verifyMCPOAuthAccessToken(ctx, r, token, resolveBase(r))
 			}
 			return &sdkauth.TokenInfo{
 				UserID:     "dev-user-uid",
@@ -1482,7 +1517,7 @@ func (a *Authenticator) MCPMiddleware(next http.Handler, scopesOverride []string
 				},
 			}, nil
 		}
-		protected := sdkauth.RequireBearerToken(devVerifier, nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		protected := authutil.RequireBearerTokenDynamic(devVerifier, dynOpts)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			info := sdkauth.TokenInfoFromContext(r.Context())
 			uid := "dev-user-uid"
 			email := "dev-user@localhost"
@@ -1501,19 +1536,16 @@ func (a *Authenticator) MCPMiddleware(next http.Handler, scopesOverride []string
 				r = r.Clone(r.Context())
 				r.Header.Set("Authorization", "Bearer dev-bypass-token")
 			}
-			protected.ServeHTTP(&mcpWWWAuthWriter{ResponseWriter: w}, r)
+			protected.ServeHTTP(w, r)
 		})
 	}
 
 	verifier := func(ctx context.Context, token string, r *http.Request) (*sdkauth.TokenInfo, error) {
 		if strings.HasPrefix(token, mcpPATPrefix) {
-			info, err := a.verifyMCPPersonalAccessToken(ctx, token)
-			if errors.Is(err, errMCPAuthStore) && r != nil {
-				if flag, ok := r.Context().Value(mcpAuthStoreOutageKey{}).(*bool); ok && flag != nil {
-					*flag = true
-				}
-			}
-			return info, err
+			return a.verifyMCPPersonalAccessToken(ctx, token)
+		}
+		if strings.HasPrefix(token, mcpOAuthAccessPrefix) {
+			return a.verifyMCPOAuthAccessToken(ctx, r, token, resolveBase(r))
 		}
 		email, uid, err := a.VerifyToken(ctx, token)
 		if err != nil || strings.TrimSpace(uid) == "" {
@@ -1533,10 +1565,15 @@ func (a *Authenticator) MCPMiddleware(next http.Handler, scopesOverride []string
 	allowlistBridge := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		info := sdkauth.TokenInfoFromContext(r.Context())
 		if info == nil || strings.TrimSpace(info.UserID) == "" {
-			w.Header().Set("WWW-Authenticate", "Bearer")
-			respondJSON(w, http.StatusUnauthorized, map[string]string{
-				"error": "Unauthorized: missing caller identity",
-			})
+			metaURL := ""
+			if resourceMetaURLFunc != nil {
+				metaURL = resourceMetaURLFunc(r)
+			}
+			authutil.WriteBearerChallenge(w, http.StatusUnauthorized, authutil.BearerChallenge{
+				ResourceMetadataURL: metaURL,
+				Error:               "invalid_token",
+				ErrorDescription:    "missing caller identity",
+			}, "Unauthorized: missing caller identity")
 			return
 		}
 		email, _ := info.Extra["email"].(string)
@@ -1559,49 +1596,5 @@ func (a *Authenticator) MCPMiddleware(next http.Handler, scopesOverride []string
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 
-	protected := sdkauth.RequireBearerToken(verifier, nil)(allowlistBridge)
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		storeOutage := false
-		ctx := context.WithValue(r.Context(), mcpAuthStoreOutageKey{}, &storeOutage)
-		protected.ServeHTTP(&mcpWWWAuthWriter{ResponseWriter: w, storeOutage: &storeOutage}, r.WithContext(ctx))
-	})
-}
-
-type mcpAuthStoreOutageKey struct{}
-
-type mcpWWWAuthWriter struct {
-	http.ResponseWriter
-	wroteHeader bool
-	storeOutage *bool
-}
-
-func (w *mcpWWWAuthWriter) WriteHeader(code int) {
-	if !w.wroteHeader {
-		w.wroteHeader = true
-		if w.storeOutage != nil && *w.storeOutage && (code == http.StatusUnauthorized || code >= http.StatusInternalServerError) {
-			w.Header().Del("WWW-Authenticate")
-			w.Header().Set("Retry-After", "5")
-			code = http.StatusServiceUnavailable
-		} else if code == http.StatusUnauthorized && w.Header().Get("WWW-Authenticate") == "" {
-			w.Header().Set("WWW-Authenticate", "Bearer")
-		}
-	}
-	w.ResponseWriter.WriteHeader(code)
-}
-
-func (w *mcpWWWAuthWriter) Write(p []byte) (int, error) {
-	if !w.wroteHeader {
-		w.WriteHeader(http.StatusOK)
-	}
-	return w.ResponseWriter.Write(p)
-}
-
-func (w *mcpWWWAuthWriter) Flush() {
-	if f, ok := w.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-	}
-}
-
-func (w *mcpWWWAuthWriter) Unwrap() http.ResponseWriter {
-	return w.ResponseWriter
+	return authutil.RequireBearerTokenDynamic(verifier, dynOpts)(allowlistBridge)
 }

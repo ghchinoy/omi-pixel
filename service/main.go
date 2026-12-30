@@ -309,7 +309,13 @@ func main() {
 		server.SetMCPEnabled(true)
 		server.SetMCPTrustedProxyHops(trustedProxyHops)
 		server.SetMCPAllowLoopbackOrigins(authDisabled)
-		log.Printf("Read-only MCP server enabled on /mcp and /sse (trusted_proxy_hops=%d)", trustedProxyHops)
+		if pubBase := strings.TrimSpace(os.Getenv("PUBLIC_BASE_URL")); pubBase != "" {
+			server.SetMCPPublicBaseURL(pubBase)
+		}
+		if staticClients := parseStaticMCPOAuthClients(os.Getenv("MCP_OAUTH_CLIENTS_JSON")); len(staticClients) > 0 {
+			server.SetMCPStaticOAuthClients(staticClients)
+		}
+		log.Printf("Read-only MCP server + OAuth 2.1 AS enabled on /mcp, /sse, /oauth/*, and /.well-known/* (trusted_proxy_hops=%d)", trustedProxyHops)
 	}
 
 	var httpServer *http.Server

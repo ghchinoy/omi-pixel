@@ -52,3 +52,17 @@ func ParseTemplatesFromFS(fsys fs.FS) (*template.Template, error) {
 func ParseTemplates() (*template.Template, error) {
 	return ParseTemplatesFromFS(AssetsFS(""))
 }
+
+// ParseConsentTemplateFromFS parses the OAuth 2.1 consent HTML template (oauth-consent.html) from fsys.
+func ParseConsentTemplateFromFS(fsys fs.FS) (*template.Template, error) {
+	data, err := fs.ReadFile(fsys, "oauth-consent.html")
+	if err != nil {
+		return nil, fmt.Errorf("read oauth-consent.html: %w", err)
+	}
+	return template.New("oauth-consent").Parse(string(data))
+}
+
+// ParseConsentTemplate returns the parsed embedded OAuth 2.1 consent template.
+func ParseConsentTemplate() (*template.Template, error) {
+	return ParseConsentTemplateFromFS(AssetsFS(""))
+}

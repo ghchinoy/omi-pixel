@@ -23,6 +23,8 @@ import (
 	"time"
 
 	"omi-pixel-service/web"
+
+	"github.com/ghchinoy/mcpkit/authutil"
 )
 
 const (
@@ -88,13 +90,19 @@ type Server struct {
 	liveProxy               *LiveProxy
 	auth                    *Authenticator
 	spaTmpl                 *template.Template
+	oauthConsentTmpl        *template.Template
 	webConfig               web.WebConfig
 	webDevDir               string
 	allowedOrigins          []string
 	mcpEnabled              bool
 	mcpTrustedProxyHops     int
 	mcpAllowLoopbackOrigins bool
-	mcpGrantedScopes        []string // test/config hook for verifying scope enforcement
+	mcpPublicBaseURL        string
+	mcpStaticOAuthClients   map[string]authutil.ClientMetadata
+	mcpCIMDOnce             sync.Once
+	mcpCIMD                 *authutil.CIMDCache
+	mcpCIMDHTTPClient       *http.Client // optional test override for CIMD fetches
+	mcpGrantedScopes        []string     // test/config hook for verifying scope enforcement
 	bgWg                    sync.WaitGroup
 	asyncSem                chan struct{}
 	maxResolveDuplicateIDs  int
@@ -119,6 +127,17 @@ func (s *Server) SetMCPTrustedProxyHops(hops int) {
 // on /mcp and /sse when enabled.
 func (s *Server) SetMCPAllowLoopbackOrigins(allow bool) {
 	s.mcpAllowLoopbackOrigins = allow
+}
+
+// SetMCPPublicBaseURL configures an optional canonical external base URL (e.g. https://omi.ghc.wtf)
+// for RFC 9728 / RFC 8414 OAuth discovery metadata and RFC 8707 resource validation.
+func (s *Server) SetMCPPublicBaseURL(baseURL string) {
+	s.mcpPublicBaseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+}
+
+// SetMCPStaticOAuthClients configures optional static public OAuth 2.1 clients alongside CIMD.
+func (s *Server) SetMCPStaticOAuthClients(clients map[string]authutil.ClientMetadata) {
+	s.mcpStaticOAuthClients = clients
 }
 
 // SetAllowedOrigins configures explicit cross-origin browser origins permitted by CORS.
@@ -247,11 +266,12 @@ func (s *Server) Routes() http.Handler {
 	mux.Handle("/api/sessions/", protectedAPI)
 	mux.Handle("/api/live", protectedAPI)
 
-	// 3. Optional Read-Only MCP Server (Streamable HTTP on /mcp + legacy SSE on /sse)
+	// 3. Optional Read-Only MCP Server (Streamable HTTP on /mcp + legacy SSE on /sse + OAuth 2.1 AS)
 	if s.mcpEnabled {
 		mcpHTTP := s.mcpHandler()
 		mux.Handle("/mcp", mcpHTTP)
 		mux.Handle("/sse", mcpHTTP)
+		s.registerMCPOAuthRoutes(mux)
 	}
 
 	return withSecurityHeaders(s.withCORS(mux))
@@ -287,9 +307,9 @@ func addVaryHeader(h http.Header, value string) {
 
 func (s *Server) withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// MCP endpoints (/mcp, /sse) enforce their own MCP-aware netsec.OriginPolicy
-		// (supporting MCP-Protocol-Version / Mcp-Session-Id headers and 403 CSRF checks).
-		if s.mcpEnabled && isMCPPath(r.URL.Path) {
+		// MCP endpoints (/mcp, /sse) enforce their own MCP-aware netsec.OriginPolicy,
+		// and OAuth discovery/token endpoints manage their own public CORS headers.
+		if s.mcpEnabled && (isMCPPath(r.URL.Path) || isMCPOAuthPublicCORSPath(r.URL.Path)) {
 			next.ServeHTTP(w, r)
 			return
 		}

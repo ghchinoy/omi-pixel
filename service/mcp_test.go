@@ -203,8 +203,8 @@ func TestMCP_AuthAndOriginEnforcement(t *testing.T) {
 		if resp.StatusCode != http.StatusUnauthorized {
 			t.Fatalf("status = %d, want 401", resp.StatusCode)
 		}
-		if got := resp.Header.Get("WWW-Authenticate"); got != "Bearer" {
-			t.Errorf("WWW-Authenticate = %q, want %q", got, "Bearer")
+		if got := resp.Header.Get("WWW-Authenticate"); !strings.HasPrefix(got, "Bearer ") || !strings.Contains(got, "/.well-known/oauth-protected-resource/mcp") {
+			t.Errorf("WWW-Authenticate = %q, want Bearer challenge with RFC 9728 resource_metadata URL", got)
 		}
 	})
 

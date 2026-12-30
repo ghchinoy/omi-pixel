@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en" data-theme="system" class="lustrous-root">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Authorize MCP Client — Omi-Pixel</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🎙️</text></svg>" />
+
+  <!-- Lustrous Design System (@ghchinoy/lustrous-lit@0.8.0) -->
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@ghchinoy/lustrous-lit@0.8.0/fonts/lustrous-fonts.css" integrity="sha384-u2fpKkvxJ0PEIwzC8X4aOU+1bNwHVcG2qq35K85sjXeSmDCRm6K83MNcYHKNpv5q" crossorigin="anonymous" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@ghchinoy/lustrous-lit@0.8.0/dist/lustrous-theme.css" integrity="sha384-0UQ4sIAh3RTzRuziCY7tG0xHssKHtZ2AjRRx52GD8JlcXtbdQUQX8iBb0MbNaBiP" crossorigin="anonymous" />
+  <link rel="stylesheet" href="/static/app.css" />
+{{- if not .AuthDisabled}}
+
+  <!-- Firebase App & Auth SDKs (Compat) -->
+  <script defer src="https://www.gstatic.com/firebasejs/13.4.0/firebase-app-compat.js" integrity="sha384-vUeQRrZnYEGSJG28QTRheyEPzsOvJZ7eZtcwAXRYwqdXxbds3zzelpA5IkfJst4T" crossorigin="anonymous"></script>
+  <script defer src="https://www.gstatic.com/firebasejs/13.4.0/firebase-auth-compat.js" integrity="sha384-8vGoPNF0eSBQDVwYPTtpMBKGLPlwt3i4Fcm0S2n/yBS9Hm/K73f8BEbq5QVm8LGu" crossorigin="anonymous"></script>
+{{- end}}
+</head>
+<body>
+  <main class="oauth-consent-shell">
+    <section class="oauth-consent-card" aria-labelledby="oauth-consent-title">
+      <div class="oauth-consent-header">
+        <span class="oauth-consent-brand">🎙️ Omi-Pixel MCP</span>
+        <h1 id="oauth-consent-title" class="oauth-consent-title">Authorize read-only access</h1>
+        <p class="oauth-consent-subtitle">
+          <strong>{{.ClientName}}</strong> wants to connect to your Omi-Pixel MCP server.
+        </p>
+      </div>
+
+      <dl class="oauth-consent-meta">
+        <div>
+          <dt>Client host</dt>
+          <dd><code>{{.ClientHost}}</code>{{if .IsCIMD}} <span class="oauth-consent-badge">CIMD third-party app</span>{{end}}</dd>
+        </div>
+        <div>
+          <dt>Resource</dt>
+          <dd><code>{{.Resource}}</code></dd>
+        </div>
+        <div>
+          <dt>Permissions</dt>
+          <dd>
+            <code>{{.Scope}}</code> — Read-only access to your owned and shared sessions, AI summaries, and transcripts. Cannot delete sessions or change sharing.
+          </dd>
+        </div>
+      </dl>
+
+      <div id="oauth-auth-box" class="oauth-consent-auth" role="status" aria-live="polite">
+        Checking sign-in status…
+      </div>
+
+      <div id="oauth-error-box" class="oauth-consent-error" role="alert" hidden></div>
+
+      <div class="oauth-consent-actions">
+        <button id="oauth-signin-btn" type="button" class="oauth-btn oauth-btn-primary" hidden>Sign in with Google</button>
+        <button id="oauth-approve-btn" type="button" class="oauth-btn oauth-btn-primary" hidden>Approve Read-Only Access</button>
+        <button id="oauth-deny-btn" type="button" class="oauth-btn oauth-btn-secondary">Deny</button>
+      </div>
+    </section>
+  </main>
+
+  <script{{if .CSPNonce}} nonce="{{.CSPNonce}}"{{end}}>
+    window.__OMI_OAUTH__ = {
+      authDisabled: {{.AuthDisabled}},
+      firebaseConfig: {
+        apiKey: "{{.APIKey}}",
+        authDomain: "{{.AuthDomain}}",
+        projectId: "{{.ProjectID}}",
+        storageBucket: "{{.StorageBucket}}",
+        messagingSenderId: "{{.MessagingSenderID}}",
+        appId: "{{.AppID}}"
+      },
+      request: {
+        client_id: "{{.ClientID}}",
+        redirect_uri: "{{.RedirectURI}}",
+        state: "{{.State}}",
+        scope: "{{.Scope}}",
+        resource: "{{.Resource}}",
+        code_challenge: "{{.CodeChallenge}}",
+        code_challenge_method: "{{.CodeChallengeMethod}}"
+      }
+    };
+  </script>
+  <script type="module" src="/static/oauth-consent.js"{{if .CSPNonce}} nonce="{{.CSPNonce}}"{{end}}></script>
+</body>
+</html>

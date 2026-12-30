@@ -279,15 +279,21 @@ make release
 ```
 For local offline testing without Firebase Auth, run `MCP_ENABLED=true make run-local-noauth` and connect to `http://localhost:8080/mcp`.
 
-### 2. Mint a Personal Access Token in the Web UI
+### 2. Connect via OAuth 2.1 (Recommended — Zero Copy-Paste)
+Any OAuth 2.1 MCP client supporting **Client ID Metadata Documents (CIMD)** (such as Agent Workbench, Claude, or modern MCP clients) can connect directly to `https://<your-service>/mcp`:
+1. The client discovers `/.well-known/oauth-protected-resource/mcp` (RFC 9728) and `/.well-known/oauth-authorization-server` (RFC 8414).
+2. Your browser opens `/oauth/authorize` showing the requesting client's name, verified host, and `omi:read` scope.
+3. Sign in with your allowlisted Google account and click **Approve Read-Only Access**.
+4. Omi-Pixel issues short-lived opaque access tokens (`omi_oat_...`, 1h) and single-use rotating refresh tokens (`omi_ort_...`, 30d) bound to your server's RFC 8707 resource URL.
+
+### 3. Or Mint a Personal Access Token in the Web UI
+For CLI or legacy clients that prefer a static Bearer header:
 1. Open your deployed Web Review Dashboard (e.g., `https://<your-service>/`) and sign in with Google.
 2. Click **MCP Access** in the top header bar.
 3. Copy your **MCP Endpoint** URL (`https://<your-service>/mcp`).
 4. Enter a label (e.g. `Agent Workbench`), choose an expiration (`7`, `30`, `90`, or `365` days), and click **Generate Token**.
 5. Copy the `omi_pat_...` secret immediately—it is shown **only once** and scrubbed from the browser when the dialog closes.
 
-### 3. Connect Your MCP Client
-Point any Streamable HTTP MCP client (such as Agent Workbench, Claude Desktop, or Cursor) at your endpoint with a Bearer header:
 ```text
 URL:     https://<your-service>/mcp
 Header:  Authorization: Bearer omi_pat_<your-token>
@@ -296,16 +302,18 @@ Header:  Authorization: Bearer omi_pat_<your-token>
 ### Exposed Read-Only Surface (`omi:read`)
 | Type | Name / URI | Purpose |
 |---|---|---|
-| Tool | `get_whoami` | Returns caller UID, email, role, auth method (`pat` / `firebase`), token ID, scopes, and backend version |
+| Tool | `get_whoami` | Returns caller UID, email, role, auth method (`oauth` / `pat` / `firebase`), token ID, scopes, and backend version |
 | Tool | `list_sessions` | Lists caller's owned & shared sessions newest-first with optional `limit`, `status`, `include_shared`, `after`, `before`, and keyset `cursor` pagination (`next_cursor` / `has_more`) |
 | Tool | `search_sessions` | Server-side search across titles, summaries, speaker labels, diarized segments, and Smart transcripts with excerpt snippets and `segment_index` offsets |
 | Tool | `get_session` | Fetches session metadata, summary, speaker labels, and paginated diarized turns in compact `lines` (default, ~3× fewer tokens), `markdown`, or raw `segments` JSON format with `segment_offset`, `segment_limit`, and `max_chars` |
 | Tool | `get_sessions` | Batch-fetches up to 10 sessions in a single call with a shared `max_total_chars` serialized response budget (`lines` default) |
 | Resource | `omi://sessions/{id}/markdown` | Formatted `text/markdown` export matching the Web UI Markdown download |
+| Skill (SEP-2640) | `skill://omi-pixel/SKILL.md` | Embedded Agent Skill (`skills/list`, `skills/get`, `resources/read`) with tool-routing & prompt-injection guidance |
 
 ### Security Model
-- **Hashed & scoped:** Only `SHA-256(token)` is persisted in Firestore (`mcp_tokens`), scoped strictly to `omi:read` (max 20 active tokens per user). Revoking a token in **MCP Access** invalidates it immediately.
-- **Strict surface separation:** Personal access tokens work **only** on `/mcp` and `/sse`—they are rejected (`401`) on REST API routes (`/api/sessions`, `/api/mcp/tokens`, etc.) and always re-verify the Firestore `authorized_users` allowlist and per-session ownership/sharing ACLs.
+- **Hashed & scoped:** Only `SHA-256(token)` is persisted in Firestore (`mcp_tokens`, `mcp_oauth_codes`, `mcp_oauth_tokens`), scoped strictly to `omi:read`. OAuth codes and refresh tokens are redeemed atomically inside Firestore transactions, and PATs can be revoked immediately in **MCP Access**.
+- **Strict surface separation:** OAuth access tokens (`omi_oat_...`) and PATs (`omi_pat_...`) work **only** on `/mcp` and `/sse`—they are rejected (`401`) on REST API routes (`/api/sessions`, `/api/mcp/tokens`, etc.) and always re-verify the Firestore `authorized_users` allowlist and per-session ownership/sharing ACLs.
+- **Outage safety:** Transient Firestore failures during token or allowlist checks return `HTTP 503 Service Unavailable` + `Retry-After` (never `401`) so OAuth clients keep valid tokens and retry.
 - **No destructive MCP mutations:** Session deletion (`DELETE`) and sharing changes are intentionally excluded from MCP to mitigate indirect prompt injection from spoken transcripts.
 - **Origin enforcement:** Browser-based MCP clients (such as a local MCP Inspector targeting Cloud Run) require adding their exact origin to `ALLOWED_ORIGINS` in `infra/.env`; native/CLI MCP clients work without changing `ALLOWED_ORIGINS`.
 

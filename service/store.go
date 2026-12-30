@@ -227,6 +227,8 @@ type MemoryStore struct {
 	segments        map[string][]Segment
 	authorizedUsers map[string]string
 	mcpTokens       map[string]*MCPToken
+	oauthCodes      map[string]*MCPOAuthCode
+	oauthTokens     map[string]*MCPOAuthToken
 }
 
 func NewMemoryStore() *MemoryStore {
@@ -235,6 +237,8 @@ func NewMemoryStore() *MemoryStore {
 		segments:        make(map[string][]Segment),
 		authorizedUsers: make(map[string]string),
 		mcpTokens:       make(map[string]*MCPToken),
+		oauthCodes:      make(map[string]*MCPOAuthCode),
+		oauthTokens:     make(map[string]*MCPOAuthToken),
 	}
 }
 

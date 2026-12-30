@@ -297,18 +297,24 @@ To keep the Pixel companion featherweight and dependency-minimal, `app/` avoids 
   ```
   *(Pass `"status": "failed"` with empty `segments` to transition 0-audio captures cleanly out of `recording`.)*
 
-### Read-Only MCP Server & Scoped Personal Access Tokens (`MCP_ENABLED=true`)
-- **Endpoints**: `POST /mcp` (Streamable HTTP, stateless for Cloud Run `--min-instances=0`) and `/sse` (legacy SSE), mounted via `github.com/ghchinoy/mcpkit` when `MCP_ENABLED=true` (off by default).
+### Read-Only MCP Server, OAuth 2.1 AS & SEP-2640 Skill (`MCP_ENABLED=true`)
+- **Endpoints**: `POST /mcp` (Streamable HTTP, stateless for Cloud Run `--min-instances=0`) and `/sse` (legacy SSE), mounted via `github.com/ghchinoy/mcpkit@v0.5.0` when `MCP_ENABLED=true` (off by default).
+- **OAuth 2.1 Authorization Server (`service/mcp_oauth.go`, `service/web/assets/oauth-consent.{html,js}`)**:
+  - Discovery: `GET /.well-known/oauth-protected-resource` (plus `/mcp` and `/sse` aliases via `authutil.ProtectedResourceMetadataHandler`) and `GET /.well-known/oauth-authorization-server` (`authutil.AuthServerMetadataHandler`, advertising PKCE `S256`, RFC 9207 `iss`, and CIMD — no RFC 7591 DCR).
+  - Client resolution: SSRF-safe `authutil.CIMDCache` for HTTPS URL `client_id`s plus optional static allowlist via `MCP_OAUTH_CLIENTS_JSON`.
+  - Consent & Exchange: `GET/POST /oauth/authorize` (strict-CSP Firebase Google Sign-In consent enforcing `email_verified=true` + Firestore allowlist + `http.NewCrossOriginProtection()`) and `POST /oauth/token` (`authorization_code` + rotating `refresh_token`), redeeming codes and refresh tokens atomically inside Firestore transactions (`mcp_oauth_codes/{hash}`, `mcp_oauth_tokens/{hash}`).
 - **Auth & Security Boundaries**:
-  - Accepts either a **Personal Access Token (`omi_pat_...`)** or a **Firebase ID token** via `Authorization: Bearer <token>`, always re-verified against the Firestore `authorized_users` allowlist and per-session `canReadSession` ACLs.
+  - Uses `authutil.RequireBearerTokenDynamic` accepting OAuth 2.1 access tokens (`omi_oat_...`, RFC 8707 audience-bound), Personal Access Tokens (`omi_pat_...`), or Firebase ID tokens via `Authorization: Bearer <token>`, always re-verified against the Firestore `authorized_users` allowlist and per-session `canReadSession` ACLs.
+  - Transient Firestore outages return `HTTP 503 Service Unavailable` + `Retry-After` (omitting `WWW-Authenticate`) via `authutil.ErrTemporarilyUnavailable` so OAuth clients never discard valid credentials.
   - Protected by `mcpkit/netsec.OriginPolicy` (exact `ALLOWED_ORIGINS` allowlist; loopback allowed only when `AUTH_DISABLED=true`), `IPRateLimiter` (`TRUSTED_PROXY_HOPS=1` for Cloud Run behind Google Front End), 4 MiB body caps, and redacted structured telemetry.
-  - **PAT Lifecycle REST API** (strictly Firebase-authenticated via Web UI **MCP Access** dialog; never callable with a PAT):
+  - **PAT Lifecycle REST API** (strictly Firebase-authenticated via Web UI **MCP Access** dialog; never callable with a PAT or OAuth token):
     - `GET /api/mcp/tokens` — list caller's active tokens (prefix & metadata only).
     - `POST /api/mcp/tokens` — mint a bounded-TTL `omi:read` PAT (`omi_pat_...`), returning the plaintext secret once and persisting only `SHA-256(token)` in Firestore `mcp_tokens/{hash}` (max 20 active tokens per user).
     - `DELETE /api/mcp/tokens/{id}` — immediately revoke a token owned by the caller.
 - **Read-Only MCP Surface (`omi:read`)**:
-  - Tools: `get_whoami`, `list_sessions` (compact projection + `status` / `include_shared` / `after` / `before` filters + deterministic `(created_at DESC, id DESC)` keyset `cursor`/`next_cursor` pagination), `search_sessions` (bounded server-side search across titles, summaries, speaker labels, and diarized/Smart transcripts returning `segment_index` jump offsets), `get_session` (compact `lines` default with consecutive same-speaker turn merging, `markdown`, or raw `segments` JSON bounded by `segment_limit` and `max_chars`), and `get_sessions` (batch up to 10 IDs with shared `max_total_chars` serialized budget and ACL-isolated per-item results).
+  - Tools: `get_whoami`, `list_sessions` (compact projection + `status` / `include_shared` / `after` / `before` filters + deterministic `(created_at DESC, id DESC)` keyset `cursor`/`next_cursor` pagination), `search_sessions` (bounded server-side search across titles, summaries, speaker labels, and diarized/Smart transcripts returning `segment_index` jump offsets), `get_session` (compact `lines` default with consecutive same-speaker turn merging, `markdown`, or raw `segments` JSON bounded by `segment_limit` and `max_chars`), and `get_sessions` (batch up to 10 IDs with shared `max_total_chars` serialized budget and ACL-isolated per-item results). All tools emit concise 1-line `content` summaries alongside typed `structuredContent` to eliminate dual-emit overhead.
   - Resource Template: `omi://sessions/{id}/markdown` (`text/markdown`) — full formatted Markdown export with indistinguishable not-found responses on unauthorized IDs.
+  - Embedded SEP-2640 Skill (`service/mcp_skills.go`, `service/skills/omi-pixel/SKILL.md`): registered via `mcpkit/skills`, exposing `skills/list`, `skills/get`, `resources/directory/read`, and `skill://omi-pixel/SKILL.md` with SHA-256 digests.
   - Destructive session mutations (`DELETE`) and sharing changes are intentionally excluded from MCP to mitigate indirect prompt injection from spoken transcripts.
 
 ---
